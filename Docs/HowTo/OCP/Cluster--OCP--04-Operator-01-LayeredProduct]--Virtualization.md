@@ -853,12 +853,319 @@ Either install via GUI console or local terminal:
         Select-Object -Property @('Name', 'Status', 'StartType')
     ```
 </details>
+<details><summary>OS Update/Upgrade</summary>
+<details><summary>OS Update (Windows Cumulative Update)</summary>
+
+Run in PowerShell as `Administrator`:
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+
+    $execScript = @'
+. {
+    $ErrorActionPreference = 'Stop'
+
+    function GetWUAresCodeName {
+        param(
+            [Parameter(Mandatory)]
+            [int] $Code
+        )
+
+        switch ($Code) {
+            0       {'NotStarted'}
+            1       {'InProgress'}
+            2       {'Succeeded'}
+            3       {'SucceededWithErrors'}
+            4       {'Failed'}
+            5       {'Aborted'}
+            default {"Unknown($Code)"}
+        }
+    }
+
+    $wuaSes = New-Object -ComObject Microsoft.Update.Session
+    $wuaSes.ClientApplicationID = 'Windows Update Script'
+
+    # Scan for updates.
+    Write-Host "`nSearching for applicable updates..."
+    $wuaScanner = $wuaSes.CreateUpdateSearcher()
+    $scanRes = $wuaScanner.Search(
+        "IsInstalled=0 and IsHidden=0 and Type='Software'"
+    )
+    Write-Host "Search result: $(GetWUAresCodeName $scanRes.ResultCode)"
+    Write-Host "Updates found: $($scanRes.Updates.Count)"
+    if ($scanRes.Updates.Count -eq 0) {
+        Write-Host 'No applicable updates.'
+        return
+    }
+
+    $winUpds = New-Object -ComObject Microsoft.Update.UpdateColl
+    for ($i = 0; $i -lt $scanRes.Updates.Count; $i++) {
+        $upd = $scanRes.Updates.Item($i)
+        Write-Host "  Available [$($i + 1)/$($scanRes.Updates.Count)]:"
+        Write-Host "    $($upd.Title)"
+        Write-Host "    KB: $($upd.KBArticleIDs -join ', ')"
+        Write-Host "    Downloaded: $($upd.IsDownloaded)"
+        if (-not $upd.EulaAccepted) {$upd.AcceptEula()}
+        [void]$winUpds.Add($upd)
+    }
+
+    # Download updates.
+    Write-Host "`nDownloading $($winUpds.Count) updates..."
+    $wuaDL = $wuaSes.CreateUpdateDownloader()
+    $wuaDL.Updates = $winUpds
+    $dlRes = $wuaDL.Download()
+    Write-Host "Download result: $(GetWUAresCodeName $dlRes.ResultCode)"
+
+    for ($i = 0; $i -lt $winUpds.Count; $i++) {
+        $upd = $winUpds.Item($i)
+        $res = $dlRes.GetUpdateResult($i)
+        Write-Host "  Download [$($i + 1)/$($winUpds.Count)]:"
+        Write-Host "    $($upd.Title)"
+        Write-Host "    Result: $(GetWUAresCodeName $res.ResultCode)"
+        Write-Host "    HResult: 0x$('{0:X8}' -f ($res.HResult -band 0xffffffff))"
+    }
+
+    $dlErrCnt = 0
+    for ($i = 0; $i -lt $winUpds.Count; $i++) {
+        if ($dlRes.GetUpdateResult($i).ResultCode -notin @(2, 3)) {$dlErrCnt++}
+    }
+    if ($dlErrCnt) {
+        throw "There were ${dlErrCnt} updates that failed to download."
+    }
+
+    # Install updates.
+    Write-Host "`nInstalling $($winUpds.Count) updates..."
+    $wuaInst = $wuaSes.CreateUpdateInstaller()
+    $wuaInst.Updates = $winUpds
+    $instRes = $wuaInst.Install()
+    Write-Host "Install result: $(GetWUAresCodeName $instRes.ResultCode)"
+    Write-Host "Reboot required: $($instRes.RebootRequired)"
+
+    for ($i = 0; $i -lt $winUpds.Count; $i++) {
+        $upd = $winUpds.Item($i)
+        $res  = $instRes.GetUpdateResult($i)
+        Write-Host "  Install [$($i + 1)/$($winUpds.Count)]:"
+        Write-Host "    $($upd.Title)"
+        Write-Host "    Result: $(GetWUAresCodeName $res.ResultCode)"
+        Write-Host "    HResult: 0x$('{0:X8}' -f ($res.HResult -band 0xffffffff))"
+    }
+
+    $instErrCnt = 0
+    for ($i = 0; $i -lt $winUpds.Count; $i++) {
+        if ($instRes.GetUpdateResult($i).ResultCode -notin @(2, 3)) {$instErrCnt++}
+    }
+
+    if ($instErrCnt) {
+        throw "There were ${instErrCnt} updates that failed to install."
+    } else {
+        Write-Host "`nWindows Update installation completed successfully."
+    }
+
+    if ($instRes.RebootRequired) {
+        Write-Host 'A reboot is required.'
+    }
+} *> "${env:SystemRoot}\Temp\wua.log"
+'@
+
+    # Schedule a Task as `SYSTEM`.
+    $wuTask = 'WinUpd'
+    $wuLog = "${env:SystemRoot}\Temp\wua.log"
+    Unregister-ScheduledTask `
+        -Confirm:$false `
+        -TaskName $wuTask `
+        -ErrorAction SilentlyContinue
+    Remove-Item -Path $wuLog -Force -ErrorAction SilentlyContinue
+    Register-ScheduledTask `
+        -TaskName $wuTask `
+        -Action (
+            New-ScheduledTaskAction `
+                -Execute 'powershell.exe' `
+                -Argument (
+                    '-NoProfile ' +
+                    '-NonInteractive ' +
+                    '-WindowStyle Hidden ' +
+                    "-EncodedCommand $([Convert]::ToBase64String(
+                        [Text.Encoding]::Unicode.GetBytes($execScript)
+                    ))"
+                )
+        ) `
+        -Principal (
+            New-ScheduledTaskPrincipal `
+                -UserId 'SYSTEM' `
+                -LogonType ServiceAccount `
+                -RunLevel Highest
+        ) `
+        -Force 1> $null
+
+    Write-Host "[$(Get-Date -Format 'o')] Updating Windows..."
+    # Start the Task.
+    #   Use Task Scheduler COM API to run the Task without being queued during
+    #   Audit Mode (mimic `SCHTASKS /Run /I ...`).
+    $svc = New-Object -ComObject 'Schedule.Service'
+    $svc.Connect()
+    $task = $svc.GetFolder('\').GetTask($wuTask)
+    $task.RunEx(
+        $null,  # params
+        0x2,    # flags = (TASK_RUN_IGNORE_CONSTRAINTS)
+        0,      # sessionID
+        ''      # user
+    )
+    $nl = ''
+    do {
+        Start-Sleep -Seconds 15
+        $tskRes      =  (Get-ScheduledTaskInfo -TaskName $wuTask).LastTaskResult
+        $tskState    =  (Get-ScheduledTask -TaskName $wuTask).State
+        Write-Host "`r[$(
+            Get-Date -Format 'o'
+        )] Updating Windows: [${tskState}] ..." -NoNewline
+        $nl = "`n"
+    } until (
+        ($tskRes -notin @(0x41303, 0x41301)) -and
+        ($tskState -notin @('Queued', 'Running'))
+    )
+    Write-Host "${nl}[$(Get-Date -Format 'o')] Done."
+
+    # Remove the Task.
+    Unregister-ScheduledTask `
+        -Confirm:$false `
+        -TaskName $wuTask `
+        -ErrorAction SilentlyContinue
+    Get-Content -Path $wuLog -ErrorAction SilentlyContinue
+    Remove-Item -Path $wuLog -Force -ErrorAction SilentlyContinue
+    if ($tskRes) {
+        throw "Windows Update task failed with exit code: 0x$(
+            '{0:X8}' -f $tskRes
+        )"
+    }
+
+    # Reboot if required.
+    $wuRegRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
+    if (
+        (Test-Path -Path "${wuRegRoot}\WindowsUpdate\Auto Update\RebootRequired") -or
+        (Test-Path -Path "${wuRegRoot}\Component Based Servicing\RebootPending")
+    ) {Restart-Computer -Force}
+}
+```
+</details>
+<details><summary>OS Upgrade (Windows Feature Update)</summary>
+
+Invocation method:
+  - <details><summary>Using GUI</summary>
+
+    Login to a GUI Session with an Administrator Privileged User:
+     1. Open Windows `Settings`.
+     2. Go to `Windows Update`:
+         1. If necessary, click `Check for updates` button.
+         2. If there is new Feature Update available, e.g. `Windows 11, version 26H2 is available.`, click
+            `Download & install` button.
+         3. Wait until the system is rebooted.
+
+    **IMPORTANT!!!**
+        Read the `Notes` below! The actual installation continues running in the background AFTER reboot.
+    </details>
+  - <details><summary>Using CLI with ISO</summary>
+
+    **Pre-requisites:**
+      - Windows Installation ISO available at a publicly fetchable URL (e.g. S3 public bucket).
+
+    Run in PowerShell as `Administrator`:
+    ```powershell
+    & {
+        $isoPath = "${env:SystemDrive}\WinInstall.iso"
+
+        # Download ISO.
+        & {
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest `
+                -Uri '...isoS3Url...' `
+                -OutFile $isoPath
+        }
+
+        # Mount ISO and run in-place upgrade.
+        $isoDrv = (
+            Mount-DiskImage -ImagePath $isoPath -PassThru |
+            Get-Volume
+        ).DriveLetter
+        Start-Process `
+            -Wait -NoNewWindow `
+            -FilePath "${isoDrv}:\setup.exe" `
+            -ArgumentList @(
+                '/auto upgrade', '/quiet', '/eula accept',
+                '/compat ignorewarning', '/DynamicUpdate disable',
+                '/Telemetry Disable', '/ShowOOBE none'
+            )
+    }
+    ```
+    </details>
+**Notes:**
+  - **IMPORTANT!!!** Wait for the ACTUAL `setup` process to fully exit before proceeding (it may take a very long
+    time). **FAILURE TO DO THIS MAY LEAVE THE IMAGE BROKEN BEYOND REPAIR AND UNUSABLE!**
+    ```powershell
+    . {
+        $nl = ''
+        while (Get-Process setup -ErrorAction SilentlyContinue) {
+            Write-Host "`r[$(
+                Get-Date -Format 'o'
+            )] Waiting for setup to complete..." -NoNewline
+            $nl = "`n"
+            Start-Sleep -Seconds 30
+        }
+        Write-Host "${nl}[$(Get-Date -Format 'o')] Done."
+    }
+    ```
+  - Verify after reboot.
+    ```powershell
+    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
+        Select-Object -Property @('DisplayVersion', 'CurrentBuild')
+    ```
+</details>
+<details><summary>System CleanUp</summary>
+
+Run in PowerShell as `Administrator`:
+```powershell
+# Remove previous OS BackUp and Installation ISO.
+Remove-Item -Path @(
+    "${env:SystemDrive}\Windows.old",
+    "${env:SystemDrive}\WinInstall.iso"
+) -Recurse -Force -ErrorAction SilentlyContinue
+
+# Set `Update Session Orchestrator` Service to Manual.
+Set-Service -Name UsoSvc -StartupType Manual
+Stop-Service -Name UsoSvc -Force -ErrorAction SilentlyContinue
+
+# Clear Windows Update download cache.
+Stop-Service -Name wuauserv -Force
+Remove-Item `
+    -Path "${env:SystemRoot}\SoftwareDistribution\Download\*" `
+    -Recurse -Force -ErrorAction SilentlyContinue
+
+# Clear Shadow Copies.
+vssadmin.exe Delete Shadows /For=$env:SystemDrive /all /quiet
+
+# DISM Component Store cleanup.
+DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
+```
+</details>
+</details>
 <details><summary>SysPrep</summary>
+
+The expected workflow is to enter Audit Mode and make changes, then generalize the system.
+
+EXCEPT when OS upgrade (Feature Update, e.g. from `25H2` to `26H2`) is desired. In this case **DO NOT** do it while in
+Audit Mode. It is actually better to generate the VM Image Template from installation ISO instead, however if upgrade
+path is chosen, then **ALWAYS** perform OS upgrade in normal working Specialized state of the OS.
+
+While it is possible to perform OS update (Cumulative Update) inside Audit Mode, but for simplicity, it is recommended
+to do all OS update/upgrade procedure outside `sysprep` workflow.
+
 <details><summary>Enter Audit Mode</summary>
 
 **Notes:**
   - Do not create the Image Template at this stage. Must finalize to OOBE (Generalized) state.
   - The `Administrator` password during this mode is `win-adm`.
+
+**WARNING!!!**
+  - **DO NOT** Perform OS upgrade (Feature Update) in this mode!!!
 
 Run in PowerShell as `Administrator`:
 ```powershell
@@ -1705,334 +2012,96 @@ Remove-ItemProperty `
         -Force
     ```
     </details>
+  ---
+  - <details><summary>BSOD Policy</summary>
+
+    **Notes:**
+      - On BSOD, Windows writes an automatic memory dump to PageFile and halts.
+      - As per Microsoft
+        [documentation](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/how-to-determine-the-appropriate-page-file-size-for-64-bit-versions-of-windows#support-for-system-crash-dumps),
+        in order to be able to hold a complete memory dump, the PageFile should set to at least (RAM + 257) MiB. Hence the VMs using this image should not have
+        bigger RAM size than the VM used for preparing this image, without increasing the size of PageFile.
+
+    Run in PowerShell as `Administrator`:
+    ```powershell
+    & {
+        $ErrorActionPreference = 'Stop'
+
+        $cc      =  'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl'
+        $pfPath  =  "${env:SystemDrive}\pagefile.sys"
+
+        $ccKey = Get-Item -LiteralPath $cc
+        # PageFile size: (RAM + 257) MiB.
+        $cs  = Get-CimInstance -ClassName Win32_ComputerSystem
+        $ramSz = [int64]$cs.TotalPhysicalMemory
+        if ($ramSz -le 0) {throw 'Guest RAM size is unknown.'}
+        $pfSzMB = [int64][math]::Round((($ramSz + 257MB) / 1MB), 0)
+
+        # Remove `DedicatedDumpFile` setting.
+        if ($ccKey.GetValueNames() -contains 'DedicatedDumpFile') {
+            try {
+                [System.IO.File]::Delete($ccKey.GetValue('DedicatedDumpFile'))
+            } catch [System.IO.DirectoryNotFoundException] {}
+            Remove-ItemProperty -Path $cc -Name 'DedicatedDumpFile'
+        }
+
+        # Check OS Drive space for the PageFile.
+        $disk = (
+            Get-CimInstance `
+                -ClassName Win32_LogicalDisk `
+                -Filter "DeviceID = '${env:SystemDrive}'"
+        )
+        $freeMB = [math]::Floor(($disk.FreeSpace / 1MB))
+        $needMB = [math]::Max(0L, ($pfSzMB - [int64](
+            Get-CimInstance -ClassName Win32_PageFileUsage |
+            Where-Object -FilterScript {$_.Name -eq $pfPath}
+        ).AllocatedBaseSize))
+        if ($freeMB -lt $needMB) {
+            throw (
+                "OS drive only has ${freeMB} MiB free, so it can not grow " +
+                "the PageFile by ${needMB} MiB to ${pfSzMB} MiB."
+            )
+        }
+
+        # Crash Dump settings.
+        ([ordered]@{
+            CrashDumpEnabled     =  @('DWord', 7)   # Automatic memory dump.
+            AutoReboot           =  @('DWord', 0)   # Halt the system.
+            AlwaysKeepMemoryDump =  @('DWord', 1)   # Low disk space policy.
+            Overwrite            =  @('DWord', 1)   # Overwrite existing dump.
+            LogEvent             =  @('DWord', 1)   # Log it in the System Log.
+            DumpFile             =  @(
+                'ExpandString',
+                '%SystemRoot%\MEMORY.DMP'
+            )
+        }).GetEnumerator() | ForEach-Object -Process {
+            $type, $data = $_.Value
+            Set-ItemProperty -Path $cc -Name $_.Key -Type $type -Value $data
+        }
+
+        # Set PageFile to a fixed size on the OS drive.
+        $cs | Set-CimInstance -Property @{AutomaticManagedPagefile = $false}
+        $pfSize = @{
+            InitialSize = [uint32]$pfSzMB
+            MaximumSize = [uint32]$pfSzMB
+        }
+        #   Only the setting of this file is written; others stay as is.
+        $pfSet = (
+            Get-CimInstance -ClassName Win32_PageFileSetting |
+            Where-Object -FilterScript {$_.Name -eq $pfPath}
+        )
+        if ($pfSet) {$pfSet | Set-CimInstance -Property $pfSize} else {
+            New-CimInstance `
+                -CimClass (Get-CimClass -ClassName Win32_PageFileSetting) `
+                -Property (@{Name = $pfPath} + $pfSize) `
+                1> $null
+        }
+        Write-Host "PageFile ``${pfPath}``: ${pfSzMB} MiB."
+    }
+    ```
+    </details>
 </details>
 <details><summary>Targeted</summary>
-</details>
-</details>
-<details><summary>OS Update</summary>
-<details><summary>Windows Update</summary>
-
-Run in PowerShell as `Administrator`:
-```powershell
-& {
-    $ErrorActionPreference = 'Stop'
-
-    $execScript = @'
-. {
-    $ErrorActionPreference = 'Stop'
-
-    function GetWUAresCodeName {
-        param(
-            [Parameter(Mandatory)]
-            [int] $Code
-        )
-
-        switch ($Code) {
-            0       {'NotStarted'}
-            1       {'InProgress'}
-            2       {'Succeeded'}
-            3       {'SucceededWithErrors'}
-            4       {'Failed'}
-            5       {'Aborted'}
-            default {"Unknown($Code)"}
-        }
-    }
-
-    $wuaSes = New-Object -ComObject Microsoft.Update.Session
-    $wuaSes.ClientApplicationID = 'Windows Update Script'
-
-    # Scan for updates.
-    Write-Host "`nSearching for applicable updates..."
-    $wuaScanner = $wuaSes.CreateUpdateSearcher()
-    $scanRes = $wuaScanner.Search(
-        "IsInstalled=0 and IsHidden=0 and Type='Software'"
-    )
-    Write-Host "Search result: $(GetWUAresCodeName $scanRes.ResultCode)"
-    Write-Host "Updates found: $($scanRes.Updates.Count)"
-    if ($scanRes.Updates.Count -eq 0) {
-        Write-Host 'No applicable updates.'
-        return
-    }
-
-    $winUpds = New-Object -ComObject Microsoft.Update.UpdateColl
-    for ($i = 0; $i -lt $scanRes.Updates.Count; $i++) {
-        $upd = $scanRes.Updates.Item($i)
-        Write-Host "  Available [$($i + 1)/$($scanRes.Updates.Count)]:"
-        Write-Host "    $($upd.Title)"
-        Write-Host "    KB: $($upd.KBArticleIDs -join ', ')"
-        Write-Host "    Downloaded: $($upd.IsDownloaded)"
-        if (-not $upd.EulaAccepted) {$upd.AcceptEula()}
-        [void]$winUpds.Add($upd)
-    }
-
-    # Download updates.
-    Write-Host "`nDownloading $($winUpds.Count) updates..."
-    $wuaDL = $wuaSes.CreateUpdateDownloader()
-    $wuaDL.Updates = $winUpds
-    $dlRes = $wuaDL.Download()
-    Write-Host "Download result: $(GetWUAresCodeName $dlRes.ResultCode)"
-
-    for ($i = 0; $i -lt $winUpds.Count; $i++) {
-        $upd = $winUpds.Item($i)
-        $res = $dlRes.GetUpdateResult($i)
-        Write-Host "  Download [$($i + 1)/$($winUpds.Count)]:"
-        Write-Host "    $($upd.Title)"
-        Write-Host "    Result: $(GetWUAresCodeName $res.ResultCode)"
-        Write-Host "    HResult: 0x$('{0:X8}' -f ($res.HResult -band 0xffffffff))"
-    }
-
-    $dlErrCnt = 0
-    for ($i = 0; $i -lt $winUpds.Count; $i++) {
-        if ($dlRes.GetUpdateResult($i).ResultCode -notin @(2, 3)) {$dlErrCnt++}
-    }
-    if ($dlErrCnt) {
-        throw "There were ${dlErrCnt} updates that failed to download."
-    }
-
-    # Install updates.
-    Write-Host "`nInstalling $($winUpds.Count) updates..."
-    $wuaInst = $wuaSes.CreateUpdateInstaller()
-    $wuaInst.Updates = $winUpds
-    $instRes = $wuaInst.Install()
-    Write-Host "Install result: $(GetWUAresCodeName $instRes.ResultCode)"
-    Write-Host "Reboot required: $($instRes.RebootRequired)"
-
-    for ($i = 0; $i -lt $winUpds.Count; $i++) {
-        $upd = $winUpds.Item($i)
-        $res  = $instRes.GetUpdateResult($i)
-        Write-Host "  Install [$($i + 1)/$($winUpds.Count)]:"
-        Write-Host "    $($upd.Title)"
-        Write-Host "    Result: $(GetWUAresCodeName $res.ResultCode)"
-        Write-Host "    HResult: 0x$('{0:X8}' -f ($res.HResult -band 0xffffffff))"
-    }
-
-    $instErrCnt = 0
-    for ($i = 0; $i -lt $winUpds.Count; $i++) {
-        if ($instRes.GetUpdateResult($i).ResultCode -notin @(2, 3)) {$instErrCnt++}
-    }
-
-    if ($instErrCnt) {
-        throw "There were ${instErrCnt} updates that failed to install."
-    } else {
-        Write-Host "`nWindows Update installation completed successfully."
-    }
-
-    if ($instRes.RebootRequired) {
-        Write-Host 'A reboot is required.'
-    }
-} *> "${env:SystemRoot}\Temp\wua.log"
-'@
-
-    # Schedule a Task as `SYSTEM`.
-    $wuTask = 'WinUpd'
-    $wuLog = "${env:SystemRoot}\Temp\wua.log"
-    Unregister-ScheduledTask `
-        -Confirm:$false `
-        -TaskName $wuTask `
-        -ErrorAction SilentlyContinue
-    Remove-Item -Path $wuLog -Force -ErrorAction SilentlyContinue
-    Register-ScheduledTask `
-        -TaskName $wuTask `
-        -Action (
-            New-ScheduledTaskAction `
-                -Execute 'powershell.exe' `
-                -Argument (
-                    '-NoProfile ' +
-                    '-NonInteractive ' +
-                    '-WindowStyle Hidden ' +
-                    "-EncodedCommand $([Convert]::ToBase64String(
-                        [Text.Encoding]::Unicode.GetBytes($execScript)
-                    ))"
-                )
-        ) `
-        -Principal (
-            New-ScheduledTaskPrincipal `
-                -UserId 'SYSTEM' `
-                -LogonType ServiceAccount `
-                -RunLevel Highest
-        ) `
-        -Force 1> $null
-
-    # Start the Task.
-    #   Use Task Scheduler COM API to run the Task without being queued during
-    #   Audit Mode (mimic `SCHTASKS /Run /I ...`).
-    $svc = New-Object -ComObject 'Schedule.Service'
-    $svc.Connect()
-    $task = $svc.GetFolder('\').GetTask($wuTask)
-    $task.RunEx(
-        $null,  # params
-        0x2,    # flags = (TASK_RUN_IGNORE_CONSTRAINTS)
-        0,      # sessionID
-        ''      # user
-    )
-    while ((
-        Get-ScheduledTaskInfo -TaskName $wuTask
-    ).LastTaskResult -in @(0x41303, 0x41301)) {
-        Start-Sleep -Seconds 5
-    }
-    $wuRes = (Get-ScheduledTaskInfo -TaskName $wuTask).LastTaskResult
-
-    # Remove the Task.
-    Unregister-ScheduledTask `
-        -Confirm:$false `
-        -TaskName $wuTask `
-        -ErrorAction SilentlyContinue
-    Get-Content -Path $wuLog -ErrorAction SilentlyContinue
-    Remove-Item -Path $wuLog -Force -ErrorAction SilentlyContinue
-    if ($wuRes) {
-        throw "Windows Update task failed with exit code: 0x$(
-            '{0:X8}' -f $wuRes
-        )"
-    }
-
-    # Reboot if required.
-    $wuRegRoot = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
-    if (
-        (Test-Path -Path "${wuRegRoot}\WindowsUpdate\Auto Update\RebootRequired") -or
-        (Test-Path -Path "${wuRegRoot}\Component Based Servicing\RebootPending")
-    ) {Restart-Computer -Force}
-}
-```
-</details>
-<details><summary>Feature Update</summary>
-
-**Pre-requisites:**
-  - Windows Installation ISO available at a publicly fetchable URL (e.g. S3 public bucket).
-
-Run in PowerShell as `Administrator`:
-```powershell
-& {
-    $isoPath = "${env:SystemDrive}\WinInstall.iso"
-
-    # Download ISO.
-    & {
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest `
-            -Uri '...isoS3Url...' `
-            -OutFile $isoPath
-    }
-
-    # Mount ISO and run in-place upgrade.
-    $isoDrv = (
-        Mount-DiskImage -ImagePath $isoPath -PassThru |
-        Get-Volume
-    ).DriveLetter
-    Start-Process `
-        -Wait -NoNewWindow `
-        -FilePath "${isoDrv}:\setup.exe" `
-        -ArgumentList @(
-            '/auto upgrade', '/quiet', '/eula accept', '/compat ignorewarning',
-            '/DynamicUpdate disable', '/Telemetry Disable', '/ShowOOBE none'
-        )
-}
-```
-**Notes:**
-  - Verify after reboot.
-    ```powershell
-    Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' |
-        Select-Object -Property @('DisplayVersion', 'CurrentBuild')
-    ```
-  - Wait for post-upgrade `setup` process to fully exit before proceeding (it may take a very long time).
-    ```powershell
-    . {
-        while (Get-Process setup -ErrorAction SilentlyContinue) {
-            Write-Host "Waiting for setup to complete..."
-            Start-Sleep -Seconds 30
-        }
-        Write-Host "Setup completed at: $(
-            Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
-        )"
-    }
-    ```
-</details>
-<details><summary>System CleanUp</summary>
-
-Run in PowerShell as `Administrator`:
-```powershell
-# Remove previous OS BackUp and Installation ISO.
-Remove-Item -Path @(
-    "${env:SystemDrive}\Windows.old",
-    "${env:SystemDrive}\WinInstall.iso"
-) -Recurse -Force -ErrorAction SilentlyContinue
-
-# Set `Update Session Orchestrator` Service to Manual.
-Set-Service -Name UsoSvc -StartupType Manual
-Stop-Service -Name UsoSvc -Force -ErrorAction SilentlyContinue
-
-# Clear Windows Update download cache.
-Stop-Service -Name wuauserv -Force
-Remove-Item `
-    -Path "${env:SystemRoot}\SoftwareDistribution\Download\*" `
-    -Recurse -Force -ErrorAction SilentlyContinue
-
-# Clear Shadow Copies.
-vssadmin.exe Delete Shadows /For=$env:SystemDrive /all
-
-# DISM Component Store cleanup.
-DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
-
-# Complete Disk cleanup.
-& {
-    $ErrorActionPreference = 'Stop'
-
-    $handlers    =  Get-ChildItem -Path (
-                        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion' +
-                        '\Explorer\VolumeCaches'
-                    )
-    $flag        = 'StateFlags9999'
-    $tskName     = 'DiskCleanup9999'
-
-    try {
-        $handlers | ForEach-Object -Process {
-            New-ItemProperty `
-                -Path $_.PSPath `
-                -Name $flag `
-                -PropertyType DWord `
-                -Value 2 `
-                -Force 1> $null
-        }
-
-        Unregister-ScheduledTask `
-            -Confirm:$false `
-            -TaskName $tskName `
-            -ErrorAction SilentlyContinue
-        Register-ScheduledTask `
-            -TaskName $tskName `
-            -Action (
-                New-ScheduledTaskAction `
-                    -Execute 'cleanmgr.exe' `
-                    -Argument '/sagerun:9999'
-            ) `
-            -RunLevel Highest `
-            -User 'SYSTEM' `
-            -Force 1> $null
-
-        Write-Host "[$(Get-Date -Format 'o')] Cleaning up Disk..."
-        Start-ScheduledTask -TaskName $tskName
-        do {
-            Start-Sleep -Seconds 5
-            $tskRes      =  (Get-ScheduledTaskInfo -TaskName $tskName).LastTaskResult
-            $tskState    =  (Get-ScheduledTask    -TaskName $tskName).State
-        } until (
-            $tskRes -notin @(0x41303, 0x41301) -and
-            $tskState -notin @('Queued', 'Running')
-        )
-        if ($tskRes) {throw "The ``cleanmgr.exe`` failed: 0x$('{0:X8}' -f $tskRes)"}
-        Write-Host "[$(Get-Date -Format 'o')] Done."
-    } finally {
-        Unregister-ScheduledTask `
-            -Confirm:$false `
-            -TaskName $tskName `
-            -ErrorAction SilentlyContinue
-        $handlers | ForEach-Object -Process {
-            Remove-ItemProperty `
-                -Path $_.PSPath `
-                -Name $flag `
-                -ErrorAction SilentlyContinue
-        }
-    }
-}
-```
 </details>
 </details>
 <details><summary>Generalize</summary>
@@ -2092,9 +2161,7 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
                     ($pwd  -match '[+=._-]')
                 )
                 $pwd
-            } finally {
-                $rng.Dispose()
-            }
+            } finally {$rng.Dispose()}
         }
 
         # Administrator.
@@ -2208,7 +2275,7 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
         -Path $sysEnvRegPath `
         -Name 'Path' `
         -Type ExpandString -Value (
-            '%SystemDrive%\BIN;' + (Get-Item $sysEnvRegPath).GetValue(
+            '%SystemDrive%\BIN;' + (Get-Item -Path $sysEnvRegPath).GetValue(
                 'Path',
                 '',
                 [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
@@ -2462,8 +2529,8 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
             '{0:X8}' -f $tskRes
         ) [current state: ${tskState}]"
     } until (
-        $tskRes -notin @(0x41303, 0x41301) -and
-        $tskState -notin @('Queued', 'Running')
+        ($tskRes -notin @(0x41303, 0x41301)) -and
+        ($tskState -notin @('Queued', 'Running'))
     )
 
     # Remove the Task.
@@ -3474,6 +3541,7 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
             "${env:SystemRoot}\System32\Sysprep\Panther"    #   logs.
             "${env:SystemRoot}\SystemTemp"                  # System
             "${env:SystemRoot}\Temp"                        #   TEMP.
+            "${env:SystemRoot}\MEMORY.DMP"                  # Crash Dump.
         ) | ForEach-Object -Process {
             if (Test-Path -Path $_ -PathType Container) {
                 Get-ChildItem -Path $_ -Force |
@@ -3776,7 +3844,7 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
     </details>
     </details>
 **Post-Actions:**
-  - <details><summary>Optional: Minimize Image Size</summary>
+  - <details><summary>Minimize Image Size</summary>
 
     Run in PowerShell as `Administrator`:
     ```powershell
@@ -3800,6 +3868,103 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
         }
         Write-Host "${nl}[$(Get-Date -Format 'o')] Done."
     }
+
+    # Set `Update Session Orchestrator` Service to Manual.
+    Set-Service -Name UsoSvc -StartupType Manual
+    Stop-Service -Name UsoSvc -Force -ErrorAction SilentlyContinue
+
+    # Clear Windows Update download cache.
+    Stop-Service -Name wuauserv -Force
+    Remove-Item `
+        -Path "${env:SystemRoot}\SoftwareDistribution\Download\*" `
+        -Recurse -Force -ErrorAction SilentlyContinue
+
+    # Complete Disk cleanup.
+    & {
+        $ErrorActionPreference = 'Stop'
+
+        $handlers    =  Get-ChildItem -Path (
+                            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion' +
+                            '\Explorer\VolumeCaches'
+                        )
+        $flag        = 'StateFlags9999'
+        $tskName     = 'DiskCleanup9999'
+
+        try {
+            $handlers | ForEach-Object -Process {
+                New-ItemProperty `
+                    -Path $_.PSPath `
+                    -Name $flag `
+                    -PropertyType DWord `
+                    -Value 2 `
+                    -Force 1> $null
+            }
+
+            Unregister-ScheduledTask `
+                -Confirm:$false `
+                -TaskName $tskName `
+                -ErrorAction SilentlyContinue
+            Register-ScheduledTask `
+                -TaskName $tskName `
+                -Action (
+                    New-ScheduledTaskAction `
+                        -Execute 'cleanmgr.exe' `
+                        -Argument '/sagerun:9999'
+                ) `
+                -RunLevel Highest `
+                -User 'SYSTEM' `
+                -Force 1> $null
+
+            Write-Host "[$(Get-Date -Format 'o')] Cleaning up Disk..."
+            # Start the Task.
+            #   Use Task Scheduler COM API to run the Task without being queued
+            #   during Audit Mode (mimic `SCHTASKS /Run /I ...`).
+            $svc = New-Object -ComObject 'Schedule.Service'
+            $svc.Connect()
+            $task = $svc.GetFolder('\').GetTask($tskName)
+            $task.RunEx(
+                $null,  # params
+                0x2,    # flags = (TASK_RUN_IGNORE_CONSTRAINTS)
+                0,      # sessionID
+                ''      # user
+            )
+            $nl = ''
+            do {
+                Start-Sleep -Seconds 5
+                $tskRes      =  (
+                    Get-ScheduledTaskInfo -TaskName $tskName
+                ).LastTaskResult
+                $tskState    =  (Get-ScheduledTask -TaskName $tskName).State
+                Write-Host "`r[$(
+                    Get-Date -Format 'o'
+                )] Cleaning up Disk: [${tskState}] ..." -NoNewline
+                $nl = "`n"
+            } until (
+                ($tskRes -notin @(0x41303, 0x41301)) -and
+                ($tskState -notin @('Queued', 'Running'))
+            )
+            if ($tskRes) {
+                throw "The ``cleanmgr.exe`` failed: 0x$(
+                    '{0:X8}' -f $tskRes
+                )"
+            }
+            Write-Host "${nl}[$(Get-Date -Format 'o')] Done."
+        } finally {
+            Unregister-ScheduledTask `
+                -Confirm:$false `
+                -TaskName $tskName `
+                -ErrorAction SilentlyContinue
+            $handlers | ForEach-Object -Process {
+                Remove-ItemProperty `
+                    -Path $_.PSPath `
+                    -Name $flag `
+                    -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # Clear Shadow Copies.
+    vssadmin.exe Delete Shadows /For=$env:SystemDrive /all /quiet
 
     # Consolidate free space.
     Defrag.exe $env:SystemDrive /X /U /V
@@ -3853,8 +4018,40 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
             Write-Host "[$(Get-Date -Format 'o')] Done."
             $zStrm.Close()
             $zStrm.Dispose()
-            if (Test-Path -Path $zFile) {Remove-Item -Path $zFile -Force}
+
+            for ($i = 10; $i; $i--) {
+                if (-not (Test-Path -LiteralPath $zFile)) {break}
+                try {
+                    [System.IO.File]::Delete($zFile)
+                    break
+                } catch {Start-Sleep -Milliseconds 500}
+            }
+            if (Test-Path -LiteralPath $zFile) {
+                throw "Failed to delete ``${zFile}``."
+            }
+
+            # Wait for NTFS to finalize cluster deallocation.
+            $zDrv = (Split-Path -Path $zFile -Qualifier).TrimEnd(':')
+            for ($i = 20; $i; $i--) {
+                if (
+                    (Get-Volume -DriveLetter $zDrv).SizeRemaining -gt 1GB
+                ) {break}
+                Start-Sleep -Milliseconds 500
+            }
         }
+    }
+
+    # Display Drive space.
+    Get-Volume | Where-Object -FilterScript {
+        $_.DriveLetter -and ($_.DriveType -eq 'Fixed')
+    } | Sort-Object -Property DriveLetter | ForEach-Object -Process {
+        Write-Host (
+            'Drive {0}: {1:N2} / {2:N2} GiB' -f @(
+                $_.DriveLetter,
+                (($_.Size - $_.SizeRemaining) / 1GB),
+                ($_.Size / 1GB)
+            )
+        )
     }
     ```
     </details>
@@ -3916,6 +4113,19 @@ DISM.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
         "${env:TEMP}\*",
         (Get-PSReadLineOption).HistorySavePath
     ) -Recurse -Force -ErrorAction SilentlyContinue
+
+    # Display Drive space.
+    Get-Volume | Where-Object -FilterScript {
+        $_.DriveLetter -and ($_.DriveType -eq 'Fixed')
+    } | Sort-Object -Property DriveLetter | ForEach-Object -Process {
+        Write-Host (
+            'Drive {0}: {1:N2} / {2:N2} GiB' -f @(
+                $_.DriveLetter,
+                (($_.Size - $_.SizeRemaining) / 1GB),
+                ($_.Size / 1GB)
+            )
+        )
+    }
 
     # Shut down the System.
     shutdown /s /t 0
@@ -4042,12 +4252,20 @@ ocEOF
                 oc -n "${_VIRT__NS}" cp \
                     "$(which "${e}")" disk-img-tool:/ws/
             done
-            ##  Login to VM's OCP.
+            ### Login to VM's OCP.
             ( set +x
                 oc -n "${_VIRT__NS}" exec Pod/disk-img-tool \
                     -- /ws/oc login \
-                        --token="$(oc whoami --show-token)" \
-                        --server="$(oc whoami --show-server)"
+                        --certificate-authority=\
+/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                        --token="$(oc whoami --show-token 2> /dev/null)" \
+                        --server="$(oc whoami --show-server)" \
+                    2> /dev/null ||
+                # The `system:admin` do not have token, so copy over the used
+                #   `KUBECONFIG` file.
+                oc -n "${_VIRT__NS}" cp \
+                    "${KUBECONFIG:-${HOME}/.kube/config}" \
+                    disk-img-tool:/ws/kubeconfig
             true )
         true )
         ##  Sanity check.
@@ -4191,7 +4409,6 @@ _VIRT__VM__NAME='...vmName...' \
     _VIRT__VM__ARCH='arm64' \
     _VIRT__VM__ARCH='amd64' \
     bash -o pipefail -O inherit_errexit -euxc "$(cat - 0<<'cmdEOF'
-
         # Creating Containerized Disk Image.
         podman image build \
             -f - \
