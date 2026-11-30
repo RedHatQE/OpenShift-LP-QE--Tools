@@ -20,7 +20,7 @@ flowchart TB
 
     subgraph OCP["OpenShift cluster — ns: <your-namespace>"]
         subgraph BOT["Deployment: prow-analyzer-bot (single replica, non-root)"]
-            H["Socket-mode client + handler<br/>• filter chain (URL/bot/channel)<br/>• semaphore: max 5 concurrent"]
+            H["Socket-mode client + handler<br/>• filter chain (URL/bot/channel)<br/>• per-channel FIFO queues<br/>• global semaphore: max 25 concurrent"]
             A["analyzer (MCP client)<br/>• session init/recover<br/>• HAP guardrails*<br/>• compliance notices"]
         end
         SEC["Secret / env vars<br/>PROW_AN__MCP__TOKEN__SHIP_HELP<br/>PROW_AN__SLACK__BOT_TOKEN / PROW_AN__SLACK__APP_TOKEN"]
@@ -75,7 +75,7 @@ sequenceDiagram
 
     User->>Slack: Post message with Prow URL
     Slack-->>Bot: message.channels event (Socket Mode/WSS)
-    Bot->>Bot: Ack immediately; filter (URL? not-bot? channel?); acquire semaphore
+    Bot->>Bot: Ack immediately; filter (URL? not-bot? channel?); enqueue on channel queue; worker acquires global semaphore
     Bot->>MCP: initialize (Bearer token) → Mcp-Session-Id
     Bot->>MCP: tools/call ask_persona { prompt + job URL }
     MCP->>Data: Retrieve across Jira/GitHub/logs/etc.
@@ -115,14 +115,14 @@ flowchart LR
 | **Deployment manifests** | `apps/prow-analyzer/deploy/openshift/`, `deploy/slack/`                                                                | K8s resources + Slack app manifest                                                                                                                                                                | No                           |
 | **Runtime config store** | ConfigMap `prow-analyzer-config` in ns `<your-namespace>`, surfaced to the container as env vars via `configMapKeyRef` | `PROW_AN__MCP__URL__SHIP_HELP` (`mcp-url`), `PROW_AN__MONITORED_CHANNELS` (`monitored-channels`), `PROW_AN__PROMPT__TEMPLATE` (`prompt-template`); `PROW_AN__MONITOR__ALL` is a literal env value | No                           |
 | **Secrets store**        | K8s Secret / env in ns `<your-namespace>`                                                                              | `PROW_AN__MCP__TOKEN__SHIP_HELP`, `PROW_AN__SLACK__BOT_TOKEN`, `PROW_AN__SLACK__APP_TOKEN`                                                                                                        | **Yes**                      |
-| **Ephemeral state**      | In-memory only (MCP session ID, semaphore)                                                                             | No database; nothing persisted by the bot                                                                                                                                                         | No                           |
+| **Ephemeral state**      | In-memory only (MCP session ID, per-channel queues, global semaphore)                                                  | No database; nothing persisted by the bot                                                                                                                                                         | No                           |
 | **Logs**                 | Pod stdout (`oc logs`)                                                                                                 | Timing + error + (proposed) HAP-redaction counts                                                                                                                                                  | Low; avoid logging payloads  |
 | **Backend data stores**  | Inside **ship-help** (Jira, GitHub, logs, an internal triage system, etc.)                                             | Read by ship-help, **not** by the bot                                                                                                                                                             | Governed by ship-help        |
 
 **Key data-handling facts**
-- The bot is **stateless**: it holds only an in-memory MCP session ID and a
-  concurrency semaphore. It has **no database** and persists **no** analysis
-  content.
+- The bot is **stateless**: it holds only an in-memory MCP session ID, per-channel
+  request queues, and a global concurrency semaphore. It has **no database** and
+  persists **no** analysis content.
 - The bot has **no ingress**; all connections are outbound (Slack WSS + ship-help
   HTTPS/SSE).
 - The bot never reads the backend data sources directly — it only receives
