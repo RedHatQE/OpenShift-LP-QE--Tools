@@ -31,17 +31,25 @@ func (f doerFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
 // text and, when ok is false, makes PostMessage return an error so the caller's
 // post-error branch is exercised — all without opening a socket.
 type mockSlackDoer struct {
-	mu    sync.Mutex
-	texts []string
-	ok    bool
+	mu     sync.Mutex
+	texts  []string
+	ok     bool
+	posted chan string // optional: receives each posted text for channel-based test sync
 }
 
 func (m *mockSlackDoer) Do(req *http.Request) (*http.Response, error) {
 	if strings.Contains(req.URL.Path, "chat.postMessage") {
 		_ = req.ParseForm()
+		text := req.PostForm.Get("text")
 		m.mu.Lock()
-		m.texts = append(m.texts, req.PostForm.Get("text"))
+		m.texts = append(m.texts, text)
 		m.mu.Unlock()
+		if m.posted != nil {
+			select {
+			case m.posted <- text:
+			default:
+			}
+		}
 		if !m.ok {
 			return jsonResp(`{"ok":false,"error":"posting_error"}`), nil
 		}
@@ -419,14 +427,19 @@ func TestHandle_DuplicateSuppressed(t *testing.T) {
 }
 
 func TestHandle_QueueFull(t *testing.T) {
-	// Every concurrency slot taken: the request is acknowledged but dropped, the
-	// user is told the queue is full, and the dedup mark is forgotten. A failing
-	// Slack post also exercises the post-error branch.
+	// The target channel's queue is full: the request is acknowledged but dropped,
+	// the user is told the queue is full, and the dedup mark is forgotten. A failing
+	// Slack post also exercises the post-error branch. Pre-seed a saturated queue with
+	// no worker so the non-blocking send fails deterministically (nothing drains it).
 	client, doer := newMockSlack(false)
 	h := New(client, analyzer.NewAnalyzer("", "", ""), []string{"C123"}).(*handler)
-	for i := 0; i < cap(h.semaphore); i++ {
-		h.semaphore <- struct{}{}
+	fullQ := &channelQueue{ch: make(chan request, channelQueueSize)}
+	for i := 0; i < channelQueueSize; i++ {
+		fullQ.ch <- request{}
 	}
+	h.queuesMu.Lock()
+	h.queues["C123"] = fullQ
+	h.queuesMu.Unlock()
 
 	url := "https://prow.ci.openshift.org/view/gs/test/job/1"
 	cb := msgCallback(&slackevents.MessageEvent{Channel: "C123", TimeStamp: "123.456", Text: url})
@@ -466,6 +479,88 @@ func TestHandle_SpawnsAnalysis(t *testing.T) {
 	}
 }
 
+// --- per-channel queue dispatch ---
+
+// TestEnqueue_PerChannelIsolation is the core of the per-channel design: a saturated
+// queue for one channel must not block a different channel. Both channels are
+// pre-seeded with queues and no worker, so sends are non-blocking and deterministic.
+func TestEnqueue_PerChannelIsolation(t *testing.T) {
+	h := New(&slack.Client{}, analyzer.NewAnalyzer("", "", ""), []string{"C-A", "C-B"}).(*handler)
+
+	full := &channelQueue{ch: make(chan request, channelQueueSize)}
+	for i := 0; i < channelQueueSize; i++ {
+		full.ch <- request{}
+	}
+	empty := &channelQueue{ch: make(chan request, channelQueueSize)}
+	h.queuesMu.Lock()
+	h.queues["C-A"] = full
+	h.queues["C-B"] = empty
+	h.queuesMu.Unlock()
+
+	if h.enqueue("C-A", request{}) {
+		t.Error("Expected enqueue to a full channel queue to be rejected")
+	}
+	if !h.enqueue("C-B", request{}) {
+		t.Error("Expected enqueue to an idle channel queue to succeed despite another channel being full")
+	}
+}
+
+// TestEnqueue_CreatesWorkerAndDrains verifies the lazy worker: enqueueing to a new
+// channel spins up a worker that drains the queue, runs the analysis, and posts.
+func TestEnqueue_CreatesWorkerAndDrains(t *testing.T) {
+	client, doer := newMockSlack(true)
+	doer.posted = make(chan string, 1) // channel-based sync: signaled when the worker posts
+	h := New(client, successAnalyzer(), []string{"C123"}).(*handler)
+
+	// A "?pr=" URL matches the extractor but needs no separate outcome probe.
+	req := request{
+		ctx:     context.Background(),
+		msg:     &slackevents.MessageEvent{Channel: "C123", TimeStamp: "1"},
+		prowURL: "https://prow.ci.openshift.org/?pr=12345",
+		logger:  slog.Default(),
+	}
+	if !h.enqueue("C123", req) {
+		t.Fatal("Expected the first enqueue to a fresh channel to succeed")
+	}
+
+	select {
+	case <-doer.posted:
+	case <-time.After(2 * time.Second):
+		t.Error("Timed out waiting for the per-channel worker to drain the queue and post a response")
+	}
+}
+
+// TestWorker_RetiresWhenIdle verifies an idle worker retires and removes its queue
+// entry, so observed-but-quiet channels do not leak goroutines. Synchronized on the
+// handler's test-only `retired` channel rather than sleeping.
+func TestWorker_RetiresWhenIdle(t *testing.T) {
+	h := New(&slack.Client{}, analyzer.NewAnalyzer("", "", ""), []string{"C123"}).(*handler)
+	h.idleTimeout = time.Millisecond // retire almost immediately once the queue drains
+	h.retired = make(chan string, 1)
+
+	q := &channelQueue{ch: make(chan request, channelQueueSize)}
+	h.queuesMu.Lock()
+	h.queues["C123"] = q
+	h.queuesMu.Unlock()
+	go h.worker("C123", q) // empty queue: the worker should idle out and retire
+
+	select {
+	case got := <-h.retired:
+		if got != "C123" {
+			t.Errorf("Expected channel C123 to retire, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Timed out waiting for the idle worker to retire")
+	}
+
+	h.queuesMu.Lock()
+	_, stillRegistered := h.queues["C123"]
+	h.queuesMu.Unlock()
+	if stillRegistered {
+		t.Error("Expected the retired worker's queue entry to be removed from the map")
+	}
+}
+
 // --- analyzeAndRespond: every outcome/post branch, called directly ---
 
 func newHandler(t *testing.T, a *analyzer.Analyzer, ok bool) (*handler, *mockSlackDoer) {
@@ -475,9 +570,7 @@ func newHandler(t *testing.T, a *analyzer.Analyzer, ok bool) (*handler, *mockSla
 		client:            client,
 		analyzer:          a,
 		monitoredChannels: map[string]bool{"C123": true},
-		semaphore:         make(chan struct{}, 5),
 	}
-	h.semaphore <- struct{}{} // mimic Handle acquiring a slot before dispatch
 	return h, doer
 }
 

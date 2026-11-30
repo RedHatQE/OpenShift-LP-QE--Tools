@@ -192,8 +192,9 @@ happens **inside ship-help**, not in this agent.
   questions, general coding help, non-CI incidents, infra provisioning, etc.
 - **URL coverage:** only the three URL patterns above are recognized. Other CI
   systems or shortened/redirected links will be ignored.
-- **Latency and throughput:** 2-4 minutes per analysis; max 5 concurrent. During
-  bursts you may get a "queue full" reply.
+- **Latency and throughput:** 2-4 minutes per analysis; up to 25 concurrent across
+  all channels, each channel handled in order. During bursts you may get a "queue
+  full" reply.
 - **Non-determinism:** the same URL can yield differently worded analyses on
   different runs.
 
@@ -338,7 +339,7 @@ What actually gates access:
 | Bot doesn't reply at all                   | Bot not in the channel, or URL not recognized  | Confirm the bot is a member (`/invite @Prow Analyzer`); confirm the URL is one of the three supported patterns. |
 | Bot doesn't reply to your reply            | The message was from a bot, or had no Prow URL | Post the URL as a human message; messages from bots (including the analyzer's own replies) are ignored.         |
 | `Analysis failed. Please retry shortly...` | Backend/network/session error                  | Retry once. If it persists, escalate (the real error is in the pod logs).                                       |
-| `Analysis queue is currently full.`        | 5 concurrent analyses already running          | Wait a moment and retry.                                                                                        |
+| `Analysis queue is currently full.`        | That channel already has 5 requests queued     | Wait a moment and retry.                                                                                        |
 | CLI: `init request failed (HTTP 401)`      | Invalid/expired MCP token                      | Get a new token from the ship-help support channel.                                                             |
 | CLI: `init request failed (HTTP 403)`      | Token lacks permissions                        | Contact ship-help admins via the ship-help support channel.                                                     |
 | CLI: `send init request: <network error>`  | MCP URL unreachable                            | Check VPN/network/DNS and `SHIP_HELP_MCP_URL`.                                                                  |

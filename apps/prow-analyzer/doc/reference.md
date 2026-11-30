@@ -85,7 +85,7 @@ Analysis typically takes 2-4 minutes as ship-help searches across 9+ data source
 |  pkg/slack/handler/                                                 |
 |  +-- Filters: callback type, message type, bot msgs, channel ACL    |
 |  +-- Extracts Prow URL from message text                            |
-|  +-- Semaphore-gated async dispatch (max 5 concurrent)              |
+|  +-- Per-channel FIFO queue dispatch (global cap: 25 concurrent)    |
 |  +-- Posts analysis result (or error) as thread reply               |
 |                                                                     |
 |  pkg/analyzer/                                                      |
@@ -147,9 +147,9 @@ Implements the `PartialHandler` interface with `Handle` and `Identifier` methods
 4. Channel must be in the `monitoredChannels` map
 5. Message text must contain a recognized Prow URL
 
-If all filters pass, the handler attempts to acquire a semaphore slot (buffered channel of size 5). If acquired, `analyzeAndRespond` runs in a goroutine. If the semaphore is full, a "queue full" message is posted to the user immediately.
+If all filters pass, the handler enqueues the request onto the channel's own FIFO queue (buffered channel of size 5), creating the queue and a worker goroutine on first use for that channel. If that channel's queue is full, a "queue full" message is posted to the user immediately.
 
-`analyzeAndRespond` releases the semaphore slot on return via `defer`, calls `analyzer.AnalyzeFailure`, and posts the result (or a generic error message) as a thread reply using `slack.MsgOptionTS`.
+Each channel's worker drains its queue serially (FIFO within the channel) while a global semaphore (buffered channel of size 25) caps the total number of analyses running concurrently across all channels. The worker acquires a global slot, calls `analyzeAndRespond` (which calls `analyzer.AnalyzeFailure` and posts the result or a generic error as a thread reply via `slack.MsgOptionTS`), then releases the slot. Workers retire after an idle period so idle channels do not leak goroutines.
 
 **Container image** (`image/container/prow-analyzer/`)
 
@@ -235,7 +235,7 @@ If step 2 returns `HTTP 404` with `{"error":{"message":"Session not found"}}`, t
 
 **Socket Mode over webhooks.** The bot uses Slack's WebSocket-based Socket Mode instead of HTTP webhooks. This eliminates the need for a public ingress endpoint or route -- the bot runs behind the firewall with outbound-only connections. The tradeoff is a persistent WebSocket connection, but this is well-suited for a single-replica deployment.
 
-**Semaphore-gated concurrency.** A buffered channel of size 5 limits concurrent MCP requests. This prevents overwhelming ship-help when many Prow URLs are posted simultaneously. Excess requests are immediately rejected with a user-visible "queue full" message rather than queued indefinitely, so users know to retry.
+**Per-channel FIFO queues with a global concurrency cap.** Each monitored channel has its own buffered queue (size 5) drained serially by a dedicated worker, so requests within a channel are processed in order and one busy channel cannot starve others. A global semaphore (buffered channel of size 25) still caps total concurrent MCP requests across all channels, preventing ship-help overload when many Prow URLs are posted simultaneously. When a channel's own queue is full, that request is immediately rejected with a user-visible "queue full" message rather than queued indefinitely, so users know to retry. Idle workers retire after a timeout so observed-but-quiet channels do not leak goroutines.
 
 **Async analysis.** Each analysis runs in a goroutine spawned by the handler. The Slack event is acknowledged immediately so the 3-second Socket Mode ack deadline is never hit. The goroutine posts the result (or error) as a thread reply when complete.
 
@@ -419,7 +419,7 @@ If analysis fails, the user sees:
 Analysis failed. Please retry shortly or contact maintainers if this persists.
 ```
 
-If the analysis queue is full (5 concurrent analyses running), the user sees:
+If that channel's queue is full (5 requests already queued for the channel), the user sees:
 
 ```
 Analysis queue is currently full. Please retry in a moment.
@@ -754,8 +754,11 @@ Then delete the old pod so the deployment creates a new one with the correct ima
 Analysis queue is currently full. Please retry in a moment.
 ```
 
-All 5 concurrent analysis slots are occupied. Wait for in-progress analyses to complete and retry. If this happens frequently, the semaphore size can be increased by changing the buffer size in `New` (`pkg/slack/handler/handler.go:127`):
+That channel already has 5 requests queued (`channelQueueSize`). Wait for its in-progress/queued analyses to drain and retry. Two independent limits govern throughput, both in `pkg/slack/handler/handler.go`:
 
 ```go
-semaphore: make(chan struct{}, 5),  // increase this value
+const channelQueueSize = 5          // per-channel backlog before "queue full"
+semaphore: make(chan struct{}, 25), // global cap on concurrent analyses (in New)
 ```
+
+Raise `channelQueueSize` to let a single channel buffer more pending requests; raise the `semaphore` size to allow more analyses to run concurrently across all channels.

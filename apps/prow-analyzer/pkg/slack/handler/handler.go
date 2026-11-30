@@ -34,11 +34,43 @@ type handler struct {
 	monitorAll        bool            // when true, monitor every channel the bot is a member of (explicit opt-in via WithMonitorAll)
 	allowedBotIDs     map[string]bool // bot IDs (other than self) whose messages are analyzed
 	selfBotID         string          // this bot's own bot ID, always ignored to prevent loops
-	semaphore         chan struct{}   // Limit concurrent analyses
+	semaphore         chan struct{}   // global cap on total concurrent analyses across all channels
+
+	// Per-channel FIFO queues. Each monitored channel gets its own buffered queue
+	// drained serially by a single worker goroutine, so requests within a channel
+	// are processed in order while different channels run concurrently (still bounded
+	// in total by semaphore). Workers are created lazily and retired when idle.
+	queues      map[string]*channelQueue
+	queuesMu    sync.Mutex    // guards queues
+	idleTimeout time.Duration // how long a worker waits idle before retiring
+	retired     chan string   // test-only: nil in production; receives a channel ID when its worker retires
 
 	dedupTTL     time.Duration        // elapsed-time suppression window for a (channel|prowURL) pair
 	mu           sync.Mutex           // guards recentlySeen
 	recentlySeen map[string]time.Time // (channel|prowURL) -> last time analysis was triggered
+}
+
+// channelQueueSize is the per-channel backlog depth before new requests for that
+// channel are rejected with a "queue full" notice.
+const channelQueueSize = 5
+
+// defaultIdleTimeout is how long a per-channel worker waits with an empty queue
+// before retiring, so idle channels do not leak a goroutine each (important under
+// monitor-all, where any observed channel can spawn a worker).
+const defaultIdleTimeout = 10 * time.Minute
+
+// request carries everything analyzeAndRespond needs, captured at enqueue time so
+// it can be processed later by the channel's worker.
+type request struct {
+	ctx     context.Context
+	msg     *slackevents.MessageEvent
+	prowURL string
+	logger  *slog.Logger
+}
+
+// channelQueue is one channel's FIFO backlog, drained by a single worker.
+type channelQueue struct {
+	ch chan request
 }
 
 // Option configures optional handler behavior. Existing callers that pass only
@@ -141,15 +173,12 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 	ctx := audit.WithInteractionID(context.Background(), interactionID)
 	audit.Received(ctx, "slack", actorOf(msg), event.Channel, prowURL)
 
-	// Acquire semaphore before spawning goroutine to prevent unbounded buildup
-	select {
-	case h.semaphore <- struct{}{}:
-		go h.analyzeAndRespond(ctx, msg, prowURL, logger)
-	default:
-		// The request was not enqueued, so undo the dedup mark: otherwise the URL
-		// would stay "seen" for the full dedup window and a later Slack retry would
-		// be silently deduplicated (handled=true) with neither an analysis nor a
-		// "queue full" reply. Forgetting the key lets the retry try the queue again.
+	// Enqueue onto this channel's FIFO queue. A full queue means the request was
+	// not accepted, so undo the dedup mark: otherwise the URL would stay "seen" for
+	// the full dedup window and a later Slack retry would be silently deduplicated
+	// (handled=true) with neither an analysis nor a "queue full" reply. Forgetting
+	// the key lets the retry try the queue again.
+	if !h.enqueue(event.Channel, request{ctx: ctx, msg: msg, prowURL: prowURL, logger: logger}) {
 		h.forget(dedupKey)
 		logger.Info("Prow analyzer queue full, dropping request")
 		audit.Outcome(ctx, "rejected", "reason", "queue_full")
@@ -165,6 +194,65 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 	}
 
 	return true, nil
+}
+
+// enqueue routes req onto channel's own FIFO queue, lazily creating the queue and
+// its worker goroutine on first use. It returns false if that channel's backlog is
+// full. Safe for concurrent use.
+//
+// The queue map is guarded by queuesMu, and the non-blocking send happens while the
+// lock is held. This is the same lock a worker takes to retire itself, so an idle
+// worker can never delete a queue between a caller's lookup and its send: either the
+// caller sends first (worker sees a non-empty queue and keeps running) or the worker
+// deletes first (the next caller recreates the queue and a fresh worker).
+func (h *handler) enqueue(channel string, req request) bool {
+	h.queuesMu.Lock()
+	defer h.queuesMu.Unlock()
+
+	q, ok := h.queues[channel]
+	if !ok {
+		q = &channelQueue{ch: make(chan request, channelQueueSize)}
+		h.queues[channel] = q
+		go h.worker(channel, q)
+	}
+	select {
+	case q.ch <- req:
+		return true
+	default:
+		return false
+	}
+}
+
+// worker drains one channel's queue serially (FIFO within the channel) until the
+// queue stays empty for idleTimeout, then retires. The global semaphore still bounds
+// the total number of analyses running concurrently across all channels.
+func (h *handler) worker(channel string, q *channelQueue) {
+	for {
+		select {
+		case req := <-q.ch:
+			h.semaphore <- struct{}{} // global concurrency cap (blocks, does not drop)
+			h.analyzeAndRespond(req.ctx, req.msg, req.prowURL, req.logger)
+			<-h.semaphore
+		case <-time.After(h.idleTimeout):
+			// Retire if still idle. Re-check under the lock enqueue uses so a request
+			// that raced in between the timer firing and the lock is not stranded.
+			h.queuesMu.Lock()
+			retire := len(q.ch) == 0
+			if retire {
+				delete(h.queues, channel)
+			}
+			h.queuesMu.Unlock()
+			if retire {
+				if h.retired != nil {
+					select {
+					case h.retired <- channel:
+					default:
+					}
+				}
+				return
+			}
+		}
+	}
 }
 
 // actorOf returns a best-effort identifier of who triggered the message for audit
@@ -231,10 +319,9 @@ func (h *handler) Identifier() string {
 	return "prow-analyzer"
 }
 
+// analyzeAndRespond performs the analysis and posts the result. The caller (a
+// per-channel worker) owns the global semaphore slot for the duration of this call.
 func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.MessageEvent, prowURL string, logger *slog.Logger) {
-	// Release semaphore slot when done
-	defer func() { <-h.semaphore }()
-
 	overallStart := time.Now()
 	fmt.Printf("PROW-ANALYZER: Starting analysis for URL: %s\n", prowURL)
 
@@ -350,7 +437,9 @@ func New(client *slack.Client, a *analyzer.Analyzer, monitoredChannels []string,
 		monitoredChannels: channelMap,
 		monitorAll:        false, // fail-closed: monitor only the allow-list unless WithMonitorAll opts in
 		allowedBotIDs:     make(map[string]bool),
-		semaphore:         make(chan struct{}, 5), // Limit to 5 concurrent analyses
+		semaphore:         make(chan struct{}, 25), // global cap: 25 concurrent analyses across all channels
+		queues:            make(map[string]*channelQueue),
+		idleTimeout:       defaultIdleTimeout,
 		dedupTTL:          dedupTTL,
 		recentlySeen:      make(map[string]time.Time),
 	}

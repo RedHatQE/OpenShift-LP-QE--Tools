@@ -256,11 +256,9 @@ func TestAnalyzeAndRespond_WithMockServer(t *testing.T) {
 		client:            slackClient,
 		analyzer:          anal,
 		monitoredChannels: map[string]bool{"C123": true},
-		semaphore:         make(chan struct{}, 5),
 	}
 	event := &slackevents.MessageEvent{Channel: "C123", TimeStamp: "123.456"}
 
-	h.semaphore <- struct{}{}
 	h.analyzeAndRespond(context.Background(), event, "https://prow.ci.openshift.org/view/test", slog.Default())
 
 	select {
@@ -303,11 +301,9 @@ func TestAnalyzeAndRespond_PostError(t *testing.T) {
 		client:            slackClient,
 		analyzer:          anal,
 		monitoredChannels: map[string]bool{"C123": true},
-		semaphore:         make(chan struct{}, 5),
 	}
 	event := &slackevents.MessageEvent{Channel: "C123", TimeStamp: "123"}
 
-	h.semaphore <- struct{}{}
 	h.analyzeAndRespond(context.Background(), event, "https://prow.ci.openshift.org/view/test", slog.Default())
 
 	select {
