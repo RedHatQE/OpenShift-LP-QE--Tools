@@ -2,10 +2,10 @@
 
 PowerShell scripts that run **inside the Windows guest**. Paths are relative to `apps/bsod-detector/`.
 
-| Script | Purpose | How it runs |
-|---|---|---|
-| `configure--OS.ps1` | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again. | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it. |
-| `configure-dumps.ps1` | Apply `src/data/crash-control.json` before a crash test and report the values preflight checks before arming. | `src/scripts/host/preflight-rhov.sh` through `guest-agent.py psfile` (see [Guest-agent communication](#guest-agent-communication)). |
+| Script                | Purpose                                                                                                                                                   | How it runs                                                                                                                           |
+|-----------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| `configure--OS.ps1`   | Prepare the golden image: crash-dump registry values, page file and, optionally, the VirtIO storage drivers and the QEMU Guest Agent. Safe to run again.  | By hand in an elevated PowerShell session inside the guest. No script in this repository calls it.                                    |
+| `configure-dumps.ps1` | Apply `src/data/crash-control.json` before a crash test and report the values preflight checks before arming.                                             | `src/scripts/host/preflight-rhov.sh` through `guest-agent.py psfile` (see [Guest-agent communication](#guest-agent-communication)).   |
 
 `configure--OS.ps1` replaces the earlier separate pre-reboot and post-reboot golden-image scripts, which are no longer
 in this directory. Unlike those scripts, it does not install pvpanic, change the Windows recovery settings, set
@@ -39,10 +39,10 @@ If the execution policy blocks the direct call, run it under the execution polic
 
 `-task` is an integer bit map (default `0x00`); other bits are ignored.
 
-| Bit | Extra task |
-|---|---|
-| `0x01` | Install the `viostor` (VirtIO block) and `vioscsi` (VirtIO SCSI) drivers from the ISO with `pnputil /add-driver <inf> /install`. The script looks for `<driver>\w11\amd64\<driver>.inf` first, then for the first `amd64` copy of that `.inf` anywhere on the ISO. |
-| `0x02` | Install `guest-agent\qemu-ga-x86_64.msi` from the ISO (`msiexec /i ... /quiet /norestart`), then require the `QEMU-GA` service, set it to start automatically, start it if needed and wait up to 30 seconds for it to run; the run fails if it does not. |
+| Bit       | Extra task                                                                                                                                                                                                                                                            |
+|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `0x01`    | Install the `viostor` (VirtIO block) and `vioscsi` (VirtIO SCSI) drivers from the ISO with `pnputil /add-driver <inf> /install`. The script looks for `<driver>\w11\amd64\<driver>.inf` first, then for the first `amd64` copy of that `.inf` anywhere on the ISO.    |
+| `0x02`    | Install `guest-agent\qemu-ga-x86_64.msi` from the ISO (`msiexec /i ... /quiet /norestart`), then require the `QEMU-GA` service, set it to start automatically, start it if needed and wait up to 30 seconds for it to run; the run fails if it does not.              |
 
 ### What it does
 
@@ -51,14 +51,14 @@ If the execution policy blocks the direct call, run it under the execution polic
 2. Compares each `CrashControl` value (`HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl`) with the value below
    and writes only those whose data differs:
 
-   | Value | Data | Type |
-   |---|---|---|
-   | `CrashDumpEnabled` | `7` (automatic memory dump) | `DWord` |
-   | `AutoReboot` | `0` | `DWord` |
-   | `AlwaysKeepMemoryDump` | `1` | `DWord` |
-   | `Overwrite` | `1` | `DWord` |
-   | `LogEvent` | `1` | `DWord` |
-   | `DumpFile` | `%SystemRoot%\MEMORY.DMP` | `ExpandString` |
+   | Value                  | Data                          | Type              |
+   |------------------------|-------------------------------|-------------------|
+   | `CrashDumpEnabled`     | `7` (automatic memory dump)   | `DWord`           |
+   | `AutoReboot`           | `0`                           | `DWord`           |
+   | `AlwaysKeepMemoryDump` | `1`                           | `DWord`           |
+   | `Overwrite`            | `1`                           | `DWord`           |
+   | `LogEvent`             | `1`                           | `DWord`           |
+   | `DumpFile`             | `%SystemRoot%\MEMORY.DMP`     | `ExpandString`    |
 
 3. Deletes `C:\DedicatedDump.sys` if it exists and removes the `DedicatedDumpFile` value.
 4. Turns off automatic page-file management (`Win32_ComputerSystem.AutomaticManagedPagefile`) and replaces
@@ -79,11 +79,11 @@ Progress is written with `Write-Host`: section headers, a `Downloading ...` line
 `WARN:`. A failure is written as `FAIL: <message>` to the error stream. The last line, also written with
 `Write-Host`, is a compact JSON object (key order is not fixed):
 
-| Field | Meaning |
-|---|---|
-| `success` | `false` when a step failed; the script then exits with status 1. |
-| `needReboot` | `true` when something the run changed or found needs a restart (see below). |
-| `note` | ``Reboot and re-run WITHOUT `-task TASK` to verify.``, `All settings verified.`, or the failure message. |
+| Field         | Meaning                                                                                                   |
+|---------------|-----------------------------------------------------------------------------------------------------------|
+| `success`     | `false` when a step failed; the script then exits with status 1.                                          |
+| `needReboot`  | `true` when something the run changed or found needs a restart (see below).                               |
+| `note`        | ``Reboot and re-run WITHOUT `-task TASK` to verify.``, `All settings verified.`, or the failure message.  |
 
 Driver and MSI installation problems are reported as `WARN:` lines and do not set `success` to `false`. A download or
 mount failure, a missing `QEMU-GA` service, or a service that is not running within 30 seconds does.
@@ -149,17 +149,17 @@ not checked.
 
 Values from `crash-control.json` on this branch, compared with `configure--OS.ps1`:
 
-| Value | `crash-control.json` (`configure-dumps.ps1`) | `configure--OS.ps1` |
-|---|---|---|
-| `CrashDumpEnabled` | `7` (`automatic`) | `7` |
-| `AutoReboot` | `0` | `0` |
-| `AlwaysKeepMemoryDump` | `1` | `1` |
-| `Overwrite` | `1` | `1` |
-| `LogEvent` | `1` | `1` |
-| `DumpFile` | `%SystemRoot%\MEMORY.DMP` | `%SystemRoot%\MEMORY.DMP` |
-| `MinidumpDir` | `%SystemRoot%\Minidump` | Not managed |
-| `DedicatedDumpFile` | `C:\DedicatedDump.sys` (file pre-created) | Removed, file deleted |
-| Page file | Not changed | `pagefile.sys` of at least RAM + 257 MiB |
+| Value                     | `crash-control.json` (`configure-dumps.ps1`)  | `configure--OS.ps1`                       |
+|---------------------------|-----------------------------------------------|-------------------------------------------|
+| `CrashDumpEnabled`        | `7` (`automatic`)                             | `7`                                       |
+| `AutoReboot`              | `0`                                           | `0`                                       |
+| `AlwaysKeepMemoryDump`    | `1`                                           | `1`                                       |
+| `Overwrite`               | `1`                                           | `1`                                       |
+| `LogEvent`                | `1`                                           | `1`                                       |
+| `DumpFile`                | `%SystemRoot%\MEMORY.DMP`                     | `%SystemRoot%\MEMORY.DMP`                 |
+| `MinidumpDir`             | `%SystemRoot%\Minidump`                       | Not managed                               |
+| `DedicatedDumpFile`       | `C:\DedicatedDump.sys` (file pre-created)     | Removed, file deleted                     |
+| Page file                 | Not changed                                   | `pagefile.sys` of at least RAM + 257 MiB  |
 
 **Reboot detection**: `rebootRequired` is `true` only when `CrashDumpEnabled` changed. Preflight stops when it is
 `true` and asks for `virtctl stop` and `virtctl start` followed by a re-run.
