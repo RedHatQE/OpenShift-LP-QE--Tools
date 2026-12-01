@@ -159,9 +159,25 @@ gawk '
     BEGIN{RS="<!\\[CDATA\\[|]]>"}
     {
         if (NR%2) {
-            gsub(/\n\s*/,"")
-            printf("%s",gensub(/(<\/a(c:link)?>)([^<;:,.!?])/,"\\1 \\3","g"))
+            #  1. Add space BEFORE inline tag: `text\n  <tag>` -> `text <tag>`
+            #     e.g. `Env. Var.\n  <code>FOO</code>` -> `Env. Var. <code>FOO</code>`
+            $0 = gensub(/([^>[:space:]])[ \t]*\n[ \t]*(<(code|a(c:link)?|strong|em|span|b|i)[ >])/,"\\1 \\2","g",$0)
+            #  2. Add space AFTER inline tag across lines: `</tag>\n  text` -> `</tag> text`
+            #     e.g. `<code>aws</code>\n  CLI` -> `<code>aws</code> CLI`
+            $0 = gensub(/(<\/(code|a(c:link)?|strong|em|span|b|i)>)[ \t]*\n[ \t]*([^<[:space:]])/,"\\1 \\4","g",$0)
+            #  3. Add space between words wrapped across lines: `word1\n  word2` -> `word1 word2`
+            #     e.g. `install\n  OCP` -> `install OCP`
+            $0 = gensub(/([^>[:space:]])[ \t]*\n[ \t]*([^<[:space:]])/,"\\1 \\2","g",$0)
+            #  4. Remove all remaining newlines + indent (only structural block tags remain at this point):
+            #     e.g. `<p>\n  Text\n</p>` -> `<p>Text</p>`
+            gsub(/[ \t]*\n[ \t]*/,"",$0)
+            #  5. Add space after inline tag glued to text on SAME line by tidy: `</tag>word` -> `</tag> word`
+            #     e.g. `<code>aws</code>CLI` -> `<code>aws</code> CLI`
+            $0 = gensub(/(<\/(code|a(c:link)?|strong|em|span|b|i)>)([^]<;:,.!?()[:space:]])/,"\\1 \\4","g",$0)
+            # Print final result.
+            printf("%s",$0)
         } else {
+            # Verbatim `CDATA` block: preserve all white-spaces exactly as-is.
             printf("<![CDATA[%s]]>",$0)
         }
     }

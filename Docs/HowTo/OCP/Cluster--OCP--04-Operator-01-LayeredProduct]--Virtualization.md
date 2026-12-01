@@ -269,7 +269,7 @@ __SHELL=0 \
       vaultInfo:
         name: note.AWS--IAMuser--S3vmImgWin--Chaos
         subField: cred.u-ieng--s3--vm-img--windows--ro
-    url: https://s3.us-east-1.amazonaws.com/ieng--vm-image--windows--us-east-1/win11/dist/win11-25H2--template--base.qcow2
+    url: https://s3.us-east-1.amazonaws.com/ieng--vm-image--windows--us-east-1/win11/dist/win11-26H2--template--base.qcow2
 # ---
 # CDI:
 #   type: AWS-S3

@@ -59,7 +59,7 @@
                 "vEV--_SVC__TUN__DP_PORT--defVal":         "8443",
                 "vEV--_BW__NOTE_NAME__BMC":                "...bwNoteNameForBMCdefaultCredentials...",
                 "vEV--_BW__NOTE_NAME__SVC__TUN":           "...bwNoteNameForTunnelServiceCredentials...",
-                "vEV--_BW__NOTE_NAME__OCP__KCFG":          "...bwNoteNameForOCPkubeconfig...",
+                "vEV--_BW__NOTE_NAME__OCP__KCFG":          "...bwNoteNameForOCPkubeconfig..."
             }
         }
     </script>
@@ -554,7 +554,7 @@ eval '( set -euxo pipefail; shopt -s inherit_errexit
                         {
                             RedfishAPIcall "${bmcInfo}" "${bmcURL}" GET \
                                 "Managers/${bmcMgrId}/VirtualMedia/CD" |
-                            jq -e '.Inserted' &gt; /dev/null
+                            jq -e '.Inserted == true' 1&gt; /dev/null
                         } &amp;&amp; {
                             RedfishAPIcall "${bmcInfo}" "${bmcURL}" POST \
                                 "Managers/${bmcMgrId}/VirtualMedia/CD/Actions/VirtualMedia.EjectMedia" \
@@ -1023,7 +1023,7 @@ pyEOF
                             map(select(.name != $fn__c)) +
                             [{name: $fn__c, value: $fv__c, type: 1}]
                         ))' \
-                    0&lt;&lt;&lt;"${bwData}")"
+                    0&lt; &lt;(bw get item "${_BW__NOTE_NAME__OCP__KCFG}"))"
                     bw encode 0&lt;&lt;&lt;"${bwData}" | bw edit item "${bwItemID}" 1&gt; /dev/null
                 true )
             }
