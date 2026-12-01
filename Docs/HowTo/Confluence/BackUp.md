@@ -161,7 +161,7 @@ gawk '
         if (NR%2) {
             #  1. Add space BEFORE inline tag: `text\n  <tag>` -> `text <tag>`
             #     e.g. `Env. Var.\n  <code>FOO</code>` -> `Env. Var. <code>FOO</code>`
-            $0 = gensub(/([^>[:space:]])[ \t]*\n[ \t]*(<(code|a(c:link)?|strong|em|span|b|i)[ >])/,"\\1 \\2","g",$0)
+            $0 = gensub(/([^]>([{\"\047/[:space:]])[ \t]*\n[ \t]*(<(code|a(c:link)?|strong|em|span|b|i)[ >])/,"\\1 \\2","g",$0)
             #  2. Add space AFTER inline tag across lines: `</tag>\n  text` -> `</tag> text`
             #     e.g. `<code>aws</code>\n  CLI` -> `<code>aws</code> CLI`
             $0 = gensub(/(<\/(code|a(c:link)?|strong|em|span|b|i)>)[ \t]*\n[ \t]*([^<[:space:]])/,"\\1 \\4","g",$0)
