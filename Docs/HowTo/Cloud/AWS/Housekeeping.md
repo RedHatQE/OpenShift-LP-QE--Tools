@@ -195,7 +195,7 @@ __SHELL=0 \
             (
                 typeset url=
                 while true; do
-                    if [[ -f "${ssoInfo}/url" ]]; then
+                    if [ -f "${ssoInfo}/url" ]; then
                         url="$(0< "${ssoInfo}/url")"
                         rm -f "${ssoInfo}/url"
                         case ${url} in
