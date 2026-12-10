@@ -31,18 +31,30 @@ func (f doerFunc) Do(r *http.Request) (*http.Response, error) { return f(r) }
 // text and, when ok is false, makes PostMessage return an error so the caller's
 // post-error branch is exercised — all without opening a socket.
 type mockSlackDoer struct {
-	mu     sync.Mutex
-	texts  []string
-	ok     bool
-	posted chan string // optional: receives each posted text for channel-based test sync
+	mu        sync.Mutex
+	texts     []string
+	threadTSs []string // thread_ts of each post, in arrival order (for FIFO assertions)
+	ok        bool
+	posted    chan string // optional: receives each posted text for channel-based test sync
+	panicOnce bool        // when true, panic on the first chat.postMessage, then behave normally
+	panicked  bool
 }
 
 func (m *mockSlackDoer) Do(req *http.Request) (*http.Response, error) {
 	if strings.Contains(req.URL.Path, "chat.postMessage") {
+		m.mu.Lock()
+		if m.panicOnce && !m.panicked {
+			m.panicked = true
+			m.mu.Unlock()
+			panic("mock postMessage panic") // exercises the worker's panic recovery
+		}
+		m.mu.Unlock()
 		_ = req.ParseForm()
 		text := req.PostForm.Get("text")
+		ts := req.PostForm.Get("thread_ts")
 		m.mu.Lock()
 		m.texts = append(m.texts, text)
+		m.threadTSs = append(m.threadTSs, ts)
 		m.mu.Unlock()
 		if m.posted != nil {
 			select {
@@ -61,6 +73,12 @@ func (m *mockSlackDoer) captured() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.texts...)
+}
+
+func (m *mockSlackDoer) capturedTS() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.threadTSs...)
 }
 
 func jsonResp(body string) *http.Response {
@@ -559,6 +577,128 @@ func TestWorker_RetiresWhenIdle(t *testing.T) {
 	if stillRegistered {
 		t.Error("Expected the retired worker's queue entry to be removed from the map")
 	}
+}
+
+// TestWorker_ProcessesInFIFOOrder locks in the PR's headline guarantee: a single
+// channel's requests are processed in insertion order. The queue is pre-seeded in a
+// known order before the worker starts, so the single worker drains it deterministically;
+// each request carries a distinct thread_ts, which the mock records in post order.
+// It defends the invariant against a future refactor (e.g. a slice/heap-backed queue)
+// silently breaking FIFO.
+func TestWorker_ProcessesInFIFOOrder(t *testing.T) {
+	client, doer := newMockSlack(true)
+	doer.posted = make(chan string, 3)
+	// passingJobAnalyzer makes analyzeAndRespond take the fast "job passed" post path,
+	// so each request resolves to exactly one deterministic PostMessage.
+	h := New(client, passingJobAnalyzer(), []string{"C123"}).(*handler)
+
+	q := &channelQueue{ch: make(chan request, channelQueueSize)}
+	mkReq := func(ts string) request {
+		return request{
+			ctx:     context.Background(),
+			msg:     &slackevents.MessageEvent{Channel: "C123", TimeStamp: ts},
+			prowURL: "https://prow.ci.openshift.org/view/gs/test/job/1",
+			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+	}
+	want := []string{"ts-1", "ts-2", "ts-3"}
+	for _, ts := range want {
+		q.ch <- mkReq(ts)
+	}
+	h.queuesMu.Lock()
+	h.queues["C123"] = q
+	h.queuesMu.Unlock()
+	go h.worker("C123", q)
+
+	for i := 0; i < len(want); i++ {
+		select {
+		case <-doer.posted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for post %d of %d", i+1, len(want))
+		}
+	}
+
+	got := doer.capturedTS()
+	if len(got) != len(want) {
+		t.Fatalf("expected %d posts, got %d: %v", len(want), len(got), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("per-channel FIFO order not preserved: got %v want %v", got, want)
+		}
+	}
+}
+
+// TestWorker_RecoversFromPanicAndKeepsServing locks in the panic-safety of the
+// worker's semaphore handling: a panic in one analysis must not leak the global
+// semaphore slot or tear down the channel's worker (which would strand every other
+// request already queued for that channel). The first request's post panics; the
+// worker must recover, free the slot, and still serve the second request.
+func TestWorker_RecoversFromPanicAndKeepsServing(t *testing.T) {
+	client, doer := newMockSlack(true)
+	doer.posted = make(chan string, 1)
+	doer.panicOnce = true // the first PostMessage panics
+	h := New(client, passingJobAnalyzer(), []string{"C123"}).(*handler)
+
+	q := &channelQueue{ch: make(chan request, channelQueueSize)}
+	mkReq := func(ts string) request {
+		return request{
+			ctx:     context.Background(),
+			msg:     &slackevents.MessageEvent{Channel: "C123", TimeStamp: ts},
+			prowURL: "https://prow.ci.openshift.org/view/gs/test/job/1",
+			logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+	}
+	q.ch <- mkReq("ts-panic") // this analysis panics mid-post
+	q.ch <- mkReq("ts-ok")    // this one must still be served
+	h.queuesMu.Lock()
+	h.queues["C123"] = q
+	h.queuesMu.Unlock()
+	go h.worker("C123", q)
+
+	select {
+	case <-doer.posted:
+		// The second request posted ⇒ the worker survived the panic and kept draining.
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not survive a panicking analysis; the second queued request was never served")
+	}
+
+	// The slot the panicking analysis acquired must have been released by the
+	// deferred recover, leaving the semaphore empty once the second request also
+	// released. Poll briefly: the second release happens just after its post.
+	deadline := time.Now().Add(time.Second)
+	for len(h.semaphore) != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(h.semaphore); n != 0 {
+		t.Errorf("semaphore slot leaked after a panicking analysis: len=%d, want 0", n)
+	}
+}
+
+// TestResetTimer covers both branches of the worker's timer-reuse helper: an active
+// timer (Stop returns true, no drain) and an already-fired timer with a pending tick
+// (Stop returns false, the drain path runs). Exercised directly so neither branch
+// depends on a timing race inside worker.
+func TestResetTimer(t *testing.T) {
+	// Active timer: Stop succeeds, the drain select is skipped, Reset rearms it.
+	active := time.NewTimer(time.Hour)
+	resetTimer(active, time.Hour)
+	if !active.Stop() {
+		t.Error("expected the reset active timer to still be running")
+	}
+
+	// Expired timer with a pending tick: Stop returns false and the drain runs.
+	fired := time.NewTimer(time.Millisecond)
+	<-fired.C // consume... then re-arm it to fire again so a tick is pending
+	fired.Reset(time.Millisecond)
+	time.Sleep(10 * time.Millisecond) // let it fire; tick now pending in fired.C
+	resetTimer(fired, time.Hour)      // exercises the !Stop() drain branch
+	select {
+	case <-fired.C:
+		t.Error("expected resetTimer to have drained the pending tick")
+	default:
+	}
+	fired.Stop()
 }
 
 // --- analyzeAndRespond: every outcome/post branch, called directly ---

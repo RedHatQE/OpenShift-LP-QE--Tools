@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -227,13 +228,20 @@ func (h *handler) enqueue(channel string, req request) bool {
 // queue stays empty for idleTimeout, then retires. The global semaphore still bounds
 // the total number of analyses running concurrently across all channels.
 func (h *handler) worker(channel string, q *channelQueue) {
+	// One reusable timer, reset each iteration. time.After would allocate a fresh
+	// timer every loop that cannot be collected until it fires (idleTimeout later),
+	// a footgun if the timeout is shortened or throughput rises.
+	// One reusable timer, reset after each analysis. time.After would allocate a
+	// fresh timer every loop that cannot be collected until it fires (idleTimeout
+	// later), a footgun if the timeout is shortened or throughput rises.
+	idle := time.NewTimer(h.idleTimeout)
+	defer idle.Stop()
 	for {
 		select {
 		case req := <-q.ch:
-			h.semaphore <- struct{}{} // global concurrency cap (blocks, does not drop)
-			h.analyzeAndRespond(req.ctx, req.msg, req.prowURL, req.logger)
-			<-h.semaphore
-		case <-time.After(h.idleTimeout):
+			h.runAnalysis(req)
+			resetTimer(idle, h.idleTimeout)
+		case <-idle.C:
 			// Retire if still idle. Re-check under the lock enqueue uses so a request
 			// that raced in between the timer firing and the lock is not stranded.
 			h.queuesMu.Lock()
@@ -251,8 +259,40 @@ func (h *handler) worker(channel string, q *channelQueue) {
 				}
 				return
 			}
+			// A request raced in after the timer fired but before the lock: fall
+			// through, and the next receive on q.ch re-arms the timer via resetTimer.
 		}
 	}
+}
+
+// resetTimer stops t, drains a pending tick without blocking (the timer may have
+// fired already), and rearms it for d. Only safe to call from the single goroutine
+// that owns t.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
+}
+
+// runAnalysis acquires one global-semaphore slot, runs the analysis, and releases
+// the slot. The release and a panic recovery both run from a defer, so a panic in
+// analyzeAndRespond cannot leak the slot or tear down the channel's worker (which
+// would strand every other request already queued for this channel): the slot is
+// freed, the panic is logged, and the worker keeps draining.
+func (h *handler) runAnalysis(req request) {
+	h.semaphore <- struct{}{} // global concurrency cap (blocks, does not drop)
+	defer func() {
+		<-h.semaphore
+		if r := recover(); r != nil {
+			req.logger.Error("prow-analyzer analysis panicked; worker recovered",
+				"panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	h.analyzeAndRespond(req.ctx, req.msg, req.prowURL, req.logger)
 }
 
 // actorOf returns a best-effort identifier of who triggered the message for audit
