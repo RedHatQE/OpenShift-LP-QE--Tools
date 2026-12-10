@@ -478,6 +478,31 @@ func TestHandle_QueueFull(t *testing.T) {
 	}
 }
 
+// TestHandle_QueuedBehindBacklogAck covers the ack posted when a request is accepted
+// behind an existing backlog. One request is pre-seeded with no worker, so the backlog
+// is deterministic (ahead == 1) and nothing drains it; a failing Slack post (ok=false)
+// also exercises the ack post-error branch.
+func TestHandle_QueuedBehindBacklogAck(t *testing.T) {
+	client, doer := newMockSlack(false)
+	h := New(client, analyzer.NewAnalyzer("", "", ""), []string{"C123"}).(*handler)
+	seeded := &channelQueue{ch: make(chan request, channelQueueSize)}
+	seeded.ch <- request{} // one request already waiting ⇒ the next is accepted with ahead == 1
+	h.queuesMu.Lock()
+	h.queues["C123"] = seeded
+	h.queuesMu.Unlock()
+
+	url := "https://prow.ci.openshift.org/view/gs/test/job/1"
+	cb := msgCallback(&slackevents.MessageEvent{Channel: "C123", TimeStamp: "123.456", Text: url})
+	handled, err := h.Handle(cb, slog.Default())
+	if !handled || err != nil {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	texts := doer.captured()
+	if len(texts) != 1 || !strings.Contains(texts[0], "queued behind 1 earlier request") {
+		t.Errorf("Expected a queued-behind-backlog ack, got %v", texts)
+	}
+}
+
 // Exercise async dispatch with in-memory transports; response branches are
 // tested directly below.
 func TestHandle_SpawnsAnalysis(t *testing.T) {
@@ -515,11 +540,13 @@ func TestEnqueue_PerChannelIsolation(t *testing.T) {
 	h.queues["C-B"] = empty
 	h.queuesMu.Unlock()
 
-	if h.enqueue("C-A", request{}) {
+	if _, ok := h.enqueue("C-A", request{}); ok {
 		t.Error("Expected enqueue to a full channel queue to be rejected")
 	}
-	if !h.enqueue("C-B", request{}) {
+	if ahead, ok := h.enqueue("C-B", request{}); !ok {
 		t.Error("Expected enqueue to an idle channel queue to succeed despite another channel being full")
+	} else if ahead != 0 {
+		t.Errorf("Expected an idle channel to report 0 requests ahead, got %d", ahead)
 	}
 }
 
@@ -537,7 +564,7 @@ func TestEnqueue_CreatesWorkerAndDrains(t *testing.T) {
 		prowURL: "https://prow.ci.openshift.org/?pr=12345",
 		logger:  slog.Default(),
 	}
-	if !h.enqueue("C123", req) {
+	if _, ok := h.enqueue("C123", req); !ok {
 		t.Fatal("Expected the first enqueue to a fresh channel to succeed")
 	}
 

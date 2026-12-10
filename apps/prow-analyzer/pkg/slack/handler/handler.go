@@ -179,7 +179,8 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 	// the full dedup window and a later Slack retry would be silently deduplicated
 	// (handled=true) with neither an analysis nor a "queue full" reply. Forgetting
 	// the key lets the retry try the queue again.
-	if !h.enqueue(event.Channel, request{ctx: ctx, msg: msg, prowURL: prowURL, logger: logger}) {
+	ahead, queued := h.enqueue(event.Channel, request{ctx: ctx, msg: msg, prowURL: prowURL, logger: logger})
+	if !queued {
 		h.forget(dedupKey)
 		logger.Info("Prow analyzer queue full, dropping request")
 		audit.Outcome(ctx, "rejected", "reason", "queue_full")
@@ -192,35 +193,54 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 		if postErr != nil {
 			logger.Error("Failed to post error message to user", "error", postErr)
 		}
+	} else if ahead > 0 {
+		// Accepted behind a backlog. Per-channel drain is serial and each analysis
+		// takes minutes, so without this ack a request queued behind others sits
+		// silent — and the dedup floor suppresses a repost of the same URL for most
+		// of that window. Tell the requester where they are in line.
+		_, _, postErr := h.client.PostMessage(
+			msg.Channel,
+			slack.MsgOptionText(analyzer.WithDisclaimer(fmt.Sprintf("⏳ Analysis queued behind %d earlier request(s) in this channel; the result will appear here when it completes.", ahead)), false),
+			slack.MsgOptionTS(msg.TimeStamp),
+		)
+		if postErr != nil {
+			logger.Error("Failed to post queued ack to user", "error", postErr)
+		}
 	}
 
 	return true, nil
 }
 
 // enqueue routes req onto channel's own FIFO queue, lazily creating the queue and
-// its worker goroutine on first use. It returns false if that channel's backlog is
-// full. Safe for concurrent use.
+// its worker goroutine on first use. It returns the number of requests already
+// queued ahead of this one (the request the worker is currently processing is not
+// counted) and whether the request was accepted; ok is false when the channel's
+// backlog is full. Safe for concurrent use.
 //
 // The queue map is guarded by queuesMu, and the non-blocking send happens while the
 // lock is held. This is the same lock a worker takes to retire itself, so an idle
 // worker can never delete a queue between a caller's lookup and its send: either the
 // caller sends first (worker sees a non-empty queue and keeps running) or the worker
 // deletes first (the next caller recreates the queue and a fresh worker).
-func (h *handler) enqueue(channel string, req request) bool {
+func (h *handler) enqueue(channel string, req request) (ahead int, ok bool) {
 	h.queuesMu.Lock()
 	defer h.queuesMu.Unlock()
 
-	q, ok := h.queues[channel]
-	if !ok {
+	q, exists := h.queues[channel]
+	if !exists {
 		q = &channelQueue{ch: make(chan request, channelQueueSize)}
 		h.queues[channel] = q
 		go h.worker(channel, q)
 	}
+	// Backlog at enqueue time, so the caller can tell the user how many requests are
+	// ahead. The request the worker is already processing has left the buffer, so it
+	// is not counted.
+	ahead = len(q.ch)
 	select {
 	case q.ch <- req:
-		return true
+		return ahead, true
 	default:
-		return false
+		return 0, false
 	}
 }
 
