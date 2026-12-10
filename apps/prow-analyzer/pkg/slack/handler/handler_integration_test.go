@@ -188,12 +188,16 @@ func TestHandle_DuplicateSuppressed(t *testing.T) {
 		t.Fatalf("second delivery: handled=%v err=%v", handled, err)
 	}
 
+	// The URL is tracked exactly once: while its analysis is in flight it lives in
+	// inFlight, and once the worker finishes it moves to recentlySeen (stamped on
+	// completion). The two sets are disjoint, so their combined size is a race-free
+	// proxy for "the duplicate was suppressed, not analyzed a second time".
 	hh := h.(*handler)
 	hh.mu.Lock()
-	seen := len(hh.recentlySeen)
+	tracked := len(hh.recentlySeen) + len(hh.inFlight)
 	hh.mu.Unlock()
-	if seen != 1 {
-		t.Errorf("Expected exactly 1 deduplicated entry, got %d", seen)
+	if tracked != 1 {
+		t.Errorf("Expected the URL to be tracked exactly once (inFlight ∪ recentlySeen), got %d", tracked)
 	}
 }
 
@@ -256,11 +260,9 @@ func TestAnalyzeAndRespond_WithMockServer(t *testing.T) {
 		client:            slackClient,
 		analyzer:          anal,
 		monitoredChannels: map[string]bool{"C123": true},
-		semaphore:         make(chan struct{}, 5),
 	}
 	event := &slackevents.MessageEvent{Channel: "C123", TimeStamp: "123.456"}
 
-	h.semaphore <- struct{}{}
 	h.analyzeAndRespond(context.Background(), event, "https://prow.ci.openshift.org/view/test", slog.Default())
 
 	select {
@@ -303,11 +305,9 @@ func TestAnalyzeAndRespond_PostError(t *testing.T) {
 		client:            slackClient,
 		analyzer:          anal,
 		monitoredChannels: map[string]bool{"C123": true},
-		semaphore:         make(chan struct{}, 5),
 	}
 	event := &slackevents.MessageEvent{Channel: "C123", TimeStamp: "123"}
 
-	h.semaphore <- struct{}{}
 	h.analyzeAndRespond(context.Background(), event, "https://prow.ci.openshift.org/view/test", slog.Default())
 
 	select {

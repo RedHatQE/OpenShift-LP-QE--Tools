@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -34,11 +35,64 @@ type handler struct {
 	monitorAll        bool            // when true, monitor every channel the bot is a member of (explicit opt-in via WithMonitorAll)
 	allowedBotIDs     map[string]bool // bot IDs (other than self) whose messages are analyzed
 	selfBotID         string          // this bot's own bot ID, always ignored to prevent loops
-	semaphore         chan struct{}   // Limit concurrent analyses
+	semaphore         chan struct{}   // global cap on total concurrent analyses across all channels
+
+	// Per-channel FIFO queues. Each monitored channel gets its own buffered queue
+	// drained serially by a single worker goroutine, so requests within a channel
+	// are processed in order while different channels run concurrently (still bounded
+	// in total by semaphore). Workers are created lazily and retired when idle.
+	queues       map[string]*channelQueue
+	queuesMu     sync.Mutex    // guards queues
+	idleTimeout  time.Duration // how long a worker waits idle before retiring
+	replyTimeout time.Duration // per-post deadline for analysis replies (skip/error/result)
+	retired      chan string   // test-only: nil in production; receives a channel ID when its worker retires
 
 	dedupTTL     time.Duration        // elapsed-time suppression window for a (channel|prowURL) pair
-	mu           sync.Mutex           // guards recentlySeen
-	recentlySeen map[string]time.Time // (channel|prowURL) -> last time analysis was triggered
+	mu           sync.Mutex           // guards recentlySeen and inFlight
+	recentlySeen map[string]time.Time // (channel|prowURL) -> time its analysis last completed
+	inFlight     map[string]bool      // (channel|prowURL) currently queued or running
+
+	// notices bounds the asynchronous senders for best-effort Slack notices
+	// (queue-full / queued-behind), so a slow PostMessage cannot wedge the single
+	// Socket Mode event loop; a notice is dropped when this is saturated.
+	notices chan struct{}
+}
+
+// channelQueueSize is the per-channel backlog depth before new requests for that
+// channel are rejected with a "queue full" notice.
+const channelQueueSize = 5
+
+// defaultIdleTimeout is how long a per-channel worker waits with an empty queue
+// before retiring, so idle channels do not leak a goroutine each (important under
+// monitor-all, where any observed channel can spawn a worker).
+const defaultIdleTimeout = 10 * time.Minute
+
+// noticeTimeout bounds a best-effort Slack notice so a slow post cannot leak its
+// sender goroutine.
+const noticeTimeout = 30 * time.Second
+
+// maxConcurrentNotices bounds the asynchronous notice senders; beyond this a notice
+// is dropped rather than spawned, since notices are best-effort.
+const maxConcurrentNotices = 16
+
+// defaultReplyTimeout bounds each analysis reply (skip / error / result) posted from a
+// worker, so a hung Slack post cannot hold the channel's worker and its global
+// semaphore slot indefinitely.
+const defaultReplyTimeout = 30 * time.Second
+
+// request carries everything analyzeAndRespond needs, captured at enqueue time so
+// it can be processed later by the channel's worker.
+type request struct {
+	ctx      context.Context
+	msg      *slackevents.MessageEvent
+	prowURL  string
+	logger   *slog.Logger
+	dedupKey string // (channel|prowURL); cleared from the in-flight set when the analysis ends
+}
+
+// channelQueue is one channel's FIFO backlog, drained by a single worker.
+type channelQueue struct {
+	ch chan request
 }
 
 // Option configures optional handler behavior. Existing callers that pass only
@@ -129,7 +183,7 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 	// this, Slack event retries and streaming bot edits would each re-trigger a
 	// full (and costly) analysis of the same URL.
 	dedupKey := event.Channel + "|" + prowURL
-	if h.seenRecently(dedupKey) {
+	if h.dedupStart(dedupKey) {
 		logger.Info("Skipping duplicate prow analysis request")
 		return true, nil
 	}
@@ -141,30 +195,180 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 	ctx := audit.WithInteractionID(context.Background(), interactionID)
 	audit.Received(ctx, "slack", actorOf(msg), event.Channel, prowURL)
 
-	// Acquire semaphore before spawning goroutine to prevent unbounded buildup
-	select {
-	case h.semaphore <- struct{}{}:
-		go h.analyzeAndRespond(ctx, msg, prowURL, logger)
-	default:
-		// The request was not enqueued, so undo the dedup mark: otherwise the URL
-		// would stay "seen" for the full dedup window and a later Slack retry would
-		// be silently deduplicated (handled=true) with neither an analysis nor a
-		// "queue full" reply. Forgetting the key lets the retry try the queue again.
-		h.forget(dedupKey)
+	// Enqueue onto this channel's FIFO queue. A full queue means the request was
+	// not accepted, so undo the in-flight mark: otherwise the URL would stay flagged
+	// and a later Slack retry would be silently deduplicated (handled=true) with
+	// neither an analysis nor a "queue full" reply. Cancelling lets the retry try
+	// the queue again.
+	ahead, queued := h.enqueue(event.Channel, request{ctx: ctx, msg: msg, prowURL: prowURL, logger: logger, dedupKey: dedupKey})
+	if !queued {
+		h.dedupCancel(dedupKey)
 		logger.Info("Prow analyzer queue full, dropping request")
 		audit.Outcome(ctx, "rejected", "reason", "queue_full")
-		// Inform the requester via Slack that the queue is full
-		_, _, postErr := h.client.PostMessage(
-			msg.Channel,
-			slack.MsgOptionText(analyzer.WithDisclaimer("⚠️ Analysis queue is currently full. Please retry in a moment."), false),
-			slack.MsgOptionTS(msg.TimeStamp),
-		)
-		if postErr != nil {
-			logger.Error("Failed to post error message to user", "error", postErr)
-		}
+		// Inform the requester via Slack that the queue is full. Posted off the event
+		// loop: a synchronous post here would block the single Socket Mode reader and
+		// stall intake for every other channel.
+		h.postNotice(msg.Channel, msg.TimeStamp,
+			"⚠️ Analysis queue is currently full. Please retry in a moment.", logger)
+	} else if ahead > 0 {
+		// Accepted behind a backlog. Per-channel drain is serial and each analysis
+		// takes minutes, so without this ack a request queued behind others sits
+		// silent — and the dedup window suppresses a repost of the same URL for most
+		// of that time. Tell the requester where they are in line (off the event loop,
+		// for the same reason as above).
+		h.postNotice(msg.Channel, msg.TimeStamp,
+			fmt.Sprintf("⏳ Analysis queued behind %d earlier request(s) in this channel; the result will appear here when it completes.", ahead),
+			logger)
 	}
 
 	return true, nil
+}
+
+// postNotice sends a best-effort informational Slack message off the Socket Mode
+// event loop, so Handle never blocks the single event reader on a slow PostMessage.
+// It is bounded two ways: the notices semaphore drops a notice rather than spawning
+// unboundedly, and each post carries noticeTimeout so a stuck post cannot leak its
+// goroutine.
+func (h *handler) postNotice(channel, threadTS, text string, logger *slog.Logger) {
+	select {
+	case h.notices <- struct{}{}:
+	default:
+		logger.Warn("Dropping Slack notice: too many concurrent notices in flight", "channel", channel)
+		return
+	}
+	go func() {
+		defer func() { <-h.notices }()
+		ctx, cancel := context.WithTimeout(context.Background(), noticeTimeout)
+		defer cancel()
+		if _, _, err := h.client.PostMessageContext(ctx, channel,
+			slack.MsgOptionText(analyzer.WithDisclaimer(text), false),
+			slack.MsgOptionTS(threadTS)); err != nil {
+			logger.Error("Failed to post notice to user", "error", err)
+		}
+	}()
+}
+
+// postReply posts an analysis reply (skip / error / result) synchronously — the worker
+// owns the semaphore slot for this analysis and should deliver before moving on — but
+// with a bounded deadline, so a hung Slack post cannot hold the worker and its slot
+// indefinitely. text is already composed (disclaimer applied by the caller). It returns
+// the post error for the caller to log and audit.
+func (h *handler) postReply(ctx context.Context, channel, threadTS, text string) error {
+	timeout := h.replyTimeout
+	if timeout <= 0 {
+		timeout = defaultReplyTimeout
+	}
+	postCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, _, err := h.client.PostMessageContext(postCtx, channel,
+		slack.MsgOptionText(text, false),
+		slack.MsgOptionTS(threadTS))
+	return err
+}
+
+// enqueue routes req onto channel's own FIFO queue, lazily creating the queue and
+// its worker goroutine on first use. It returns the number of requests already
+// queued ahead of this one (the request the worker is currently processing is not
+// counted) and whether the request was accepted; ok is false when the channel's
+// backlog is full. Safe for concurrent use.
+//
+// The queue map is guarded by queuesMu, and the non-blocking send happens while the
+// lock is held. This is the same lock a worker takes to retire itself, so an idle
+// worker can never delete a queue between a caller's lookup and its send: either the
+// caller sends first (worker sees a non-empty queue and keeps running) or the worker
+// deletes first (the next caller recreates the queue and a fresh worker).
+func (h *handler) enqueue(channel string, req request) (ahead int, ok bool) {
+	h.queuesMu.Lock()
+	defer h.queuesMu.Unlock()
+
+	q, exists := h.queues[channel]
+	if !exists {
+		q = &channelQueue{ch: make(chan request, channelQueueSize)}
+		h.queues[channel] = q
+		go h.worker(channel, q)
+	}
+	// Backlog at enqueue time, so the caller can tell the user how many requests are
+	// ahead. The request the worker is already processing has left the buffer, so it
+	// is not counted.
+	ahead = len(q.ch)
+	select {
+	case q.ch <- req:
+		return ahead, true
+	default:
+		return 0, false
+	}
+}
+
+// worker drains one channel's queue serially (FIFO within the channel) until the
+// queue stays empty for idleTimeout, then retires. The global semaphore still bounds
+// the total number of analyses running concurrently across all channels.
+func (h *handler) worker(channel string, q *channelQueue) {
+	// One reusable timer, reset after each analysis. time.After would allocate a
+	// fresh timer every loop that cannot be collected until it fires (idleTimeout
+	// later), a footgun if the timeout is shortened or throughput rises.
+	idle := time.NewTimer(h.idleTimeout)
+	defer idle.Stop()
+	for {
+		select {
+		case req := <-q.ch:
+			h.runAnalysis(req)
+			resetTimer(idle, h.idleTimeout)
+		case <-idle.C:
+			// Retire if still idle. Re-check under the lock enqueue uses so a request
+			// that raced in between the timer firing and the lock is not stranded.
+			h.queuesMu.Lock()
+			retire := len(q.ch) == 0
+			if retire {
+				delete(h.queues, channel)
+			}
+			h.queuesMu.Unlock()
+			if retire {
+				if h.retired != nil {
+					select {
+					case h.retired <- channel:
+					default:
+					}
+				}
+				return
+			}
+			// A request raced in after the timer fired but before the lock: fall
+			// through, and the next receive on q.ch re-arms the timer via resetTimer.
+		}
+	}
+}
+
+// resetTimer stops t, drains a pending tick without blocking (the timer may have
+// fired already), and rearms it for d. Only safe to call from the single goroutine
+// that owns t.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
+}
+
+// runAnalysis acquires one global-semaphore slot, runs the analysis, and releases
+// the slot. The release and a panic recovery both run from a defer, so a panic in
+// analyzeAndRespond cannot leak the slot or tear down the channel's worker (which
+// would strand every other request already queued for this channel): the slot is
+// freed, the panic is logged, and the worker keeps draining.
+func (h *handler) runAnalysis(req request) {
+	// Clear the in-flight mark and stamp completion once the analysis ends, even on
+	// panic, so a duplicate stays suppressed until this request actually finishes and
+	// a stuck key can never block the URL forever.
+	defer h.dedupDone(req.dedupKey)
+	h.semaphore <- struct{}{} // global concurrency cap (blocks, does not drop)
+	defer func() {
+		<-h.semaphore
+		if r := recover(); r != nil {
+			req.logger.Error("prow-analyzer analysis panicked; worker recovered",
+				"panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	h.analyzeAndRespond(req.ctx, req.msg, req.prowURL, req.logger)
 }
 
 // actorOf returns a best-effort identifier of who triggered the message for audit
@@ -197,33 +401,53 @@ func extractProwURL(msg *slackevents.MessageEvent) string {
 	return ""
 }
 
-// seenRecently reports whether key was already processed within dedupTTL. If not,
-// it records key as seen now. Safe for concurrent use.
-func (h *handler) seenRecently(key string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+// pruneRecentLocked drops recentlySeen entries older than dedupTTL so the map does
+// not grow unbounded. The caller must hold h.mu.
+func (h *handler) pruneRecentLocked() {
 	now := time.Now()
-	// Opportunistically drop stale entries so the map does not grow unbounded.
 	for k, t := range h.recentlySeen {
 		if now.Sub(t) > h.dedupTTL {
 			delete(h.recentlySeen, k)
 		}
 	}
-	if t, ok := h.recentlySeen[key]; ok && now.Sub(t) <= h.dedupTTL {
+}
+
+// dedupStart reports whether an analysis of key should be suppressed as a duplicate;
+// when it is not, key is marked in flight. A key is a duplicate while it is in flight
+// (queued or still running) OR while it was completed within dedupTTL. The in-flight
+// set closes the gap a time-only window leaves open: a long backlog can keep the
+// original queued past the window, after which a repost would otherwise start a second
+// analysis of the same URL. Safe for concurrent use.
+func (h *handler) dedupStart(key string) (suppress bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneRecentLocked()
+	if h.inFlight[key] {
 		return true
 	}
-	h.recentlySeen[key] = now
+	if t, ok := h.recentlySeen[key]; ok && time.Since(t) <= h.dedupTTL {
+		return true
+	}
+	h.inFlight[key] = true
 	return false
 }
 
-// forget removes key from the dedup set so a subsequent event for the same job
-// is treated as new. Used when a request that was marked seen could not actually
-// be enqueued (queue full), so a Slack retry is allowed to try again rather than
-// being silently deduplicated. Safe for concurrent use.
-func (h *handler) forget(key string) {
+// dedupDone clears key's in-flight mark and stamps it completed now, so a repost right
+// after completion stays suppressed for dedupTTL. Called when the analysis ends
+// (success, skip, or panic recovery). Safe for concurrent use.
+func (h *handler) dedupDone(key string) {
 	h.mu.Lock()
-	delete(h.recentlySeen, key)
+	delete(h.inFlight, key)
+	h.recentlySeen[key] = time.Now()
+	h.mu.Unlock()
+}
+
+// dedupCancel clears key's in-flight mark without recording a completion, for a request
+// that was marked but could not be enqueued (queue full), so a later retry is not
+// suppressed. Safe for concurrent use.
+func (h *handler) dedupCancel(key string) {
+	h.mu.Lock()
+	delete(h.inFlight, key)
 	h.mu.Unlock()
 }
 
@@ -231,10 +455,9 @@ func (h *handler) Identifier() string {
 	return "prow-analyzer"
 }
 
+// analyzeAndRespond performs the analysis and posts the result. The caller (a
+// per-channel worker) owns the global semaphore slot for the duration of this call.
 func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.MessageEvent, prowURL string, logger *slog.Logger) {
-	// Release semaphore slot when done
-	defer func() { <-h.semaphore }()
-
 	overallStart := time.Now()
 	fmt.Printf("PROW-ANALYZER: Starting analysis for URL: %s\n", prowURL)
 
@@ -245,11 +468,8 @@ func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.Mess
 		fmt.Printf("PROW-ANALYZER: Skipping analysis; job passed: %s\n", prowURL)
 		logger.Info("Prow job passed; skipping failure analysis")
 		audit.Outcome(ctx, "skipped", "reason", "job_passing")
-		_, _, postErr := h.client.PostMessage(
-			event.Channel,
-			slack.MsgOptionText(analyzer.WithDisclaimer("✅ This Prow job passed — no failure analysis needed."), false),
-			slack.MsgOptionTS(event.TimeStamp),
-		)
+		postErr := h.postReply(ctx, event.Channel, event.TimeStamp,
+			analyzer.WithDisclaimer("✅ This Prow job passed — no failure analysis needed."))
 		if postErr != nil {
 			logger.Error("Failed to post skip notice to user", "error", postErr)
 		}
@@ -270,11 +490,8 @@ func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.Mess
 		)
 		// Reply to user with error message (don't expose internal error details)
 		postStart := time.Now()
-		_, _, postErr := h.client.PostMessage(
-			event.Channel,
-			slack.MsgOptionText(analyzer.WithDisclaimer("❌ Analysis failed. Please retry shortly or contact maintainers if this persists."), false),
-			slack.MsgOptionTS(event.TimeStamp),
-		)
+		postErr := h.postReply(ctx, event.Channel, event.TimeStamp,
+			analyzer.WithDisclaimer("❌ Analysis failed. Please retry shortly or contact maintainers if this persists."))
 		if postErr != nil {
 			logger.Error("Failed to post error message to user", "error", postErr, "slackPost", time.Since(postStart))
 		}
@@ -286,11 +503,7 @@ func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.Mess
 	formatDur := time.Since(formatStart)
 
 	postStart := time.Now()
-	_, _, err = h.client.PostMessage(
-		event.Channel,
-		slack.MsgOptionText(message, false),
-		slack.MsgOptionTS(event.TimeStamp),
-	)
+	err = h.postReply(ctx, event.Channel, event.TimeStamp, message)
 	postDur := time.Since(postStart)
 
 	if err != nil {
@@ -350,9 +563,14 @@ func New(client *slack.Client, a *analyzer.Analyzer, monitoredChannels []string,
 		monitoredChannels: channelMap,
 		monitorAll:        false, // fail-closed: monitor only the allow-list unless WithMonitorAll opts in
 		allowedBotIDs:     make(map[string]bool),
-		semaphore:         make(chan struct{}, 5), // Limit to 5 concurrent analyses
+		semaphore:         make(chan struct{}, 25), // global cap: 25 concurrent analyses across all channels
+		queues:            make(map[string]*channelQueue),
+		idleTimeout:       defaultIdleTimeout,
+		replyTimeout:      defaultReplyTimeout,
 		dedupTTL:          dedupTTL,
 		recentlySeen:      make(map[string]time.Time),
+		inFlight:          make(map[string]bool),
+		notices:           make(chan struct{}, maxConcurrentNotices),
 	}
 	for _, opt := range opts {
 		opt(h)

@@ -88,7 +88,7 @@ The exported functions/constants that define the agent's behavior:
 | Symbol                                     | Kind   | Role                                                            |
 |--------------------------------------------|--------|-----------------------------------------------------------------|
 | `New(client, analyzer, monitoredChannels)` | func   | Builds the event handler; sets channel allowlist / monitor-all. |
-| `handler.Handle(callback, logger)`         | method | Filter chain + semaphore-gated async dispatch.                  |
+| `handler.Handle(callback, logger)`         | method | Filter chain + per-channel FIFO queue dispatch (global cap).    |
 | `handler.Identifier()`                     | method | Returns `"prow-analyzer"`.                                      |
 
 **Internal-only helpers** (not public API): `ensureSession`, `invalidateSession`,
@@ -144,8 +144,9 @@ service credentials, **not** by the requesting user.
 
 **Autonomous (no human needed):** detect a Prow URL in a monitored channel;
 call `ask_persona`; post the analysis/error/queue-full reply in-thread; recover a
-stale MCP session and retry once; run up to **5 concurrent** analyses (extras get
-a "queue full" reply).
+stale MCP session and retry once; queue requests per channel in FIFO order and run
+up to **25 concurrent** analyses across all channels (per-channel backlog beyond 5
+gets a "queue full" reply).
 
 **Requires a human:** any remediation (code, config, Jira, GitHub, retriggering
 CI); judging correctness; inviting/removing the bot from channels.
