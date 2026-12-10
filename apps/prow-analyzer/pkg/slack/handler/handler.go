@@ -228,9 +228,6 @@ func (h *handler) enqueue(channel string, req request) bool {
 // queue stays empty for idleTimeout, then retires. The global semaphore still bounds
 // the total number of analyses running concurrently across all channels.
 func (h *handler) worker(channel string, q *channelQueue) {
-	// One reusable timer, reset each iteration. time.After would allocate a fresh
-	// timer every loop that cannot be collected until it fires (idleTimeout later),
-	// a footgun if the timeout is shortened or throughput rises.
 	// One reusable timer, reset after each analysis. time.After would allocate a
 	// fresh timer every loop that cannot be collected until it fires (idleTimeout
 	// later), a footgun if the timeout is shortened or throughput rises.
