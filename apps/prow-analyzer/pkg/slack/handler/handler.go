@@ -41,10 +41,11 @@ type handler struct {
 	// drained serially by a single worker goroutine, so requests within a channel
 	// are processed in order while different channels run concurrently (still bounded
 	// in total by semaphore). Workers are created lazily and retired when idle.
-	queues      map[string]*channelQueue
-	queuesMu    sync.Mutex    // guards queues
-	idleTimeout time.Duration // how long a worker waits idle before retiring
-	retired     chan string   // test-only: nil in production; receives a channel ID when its worker retires
+	queues       map[string]*channelQueue
+	queuesMu     sync.Mutex    // guards queues
+	idleTimeout  time.Duration // how long a worker waits idle before retiring
+	replyTimeout time.Duration // per-post deadline for analysis replies (skip/error/result)
+	retired      chan string   // test-only: nil in production; receives a channel ID when its worker retires
 
 	dedupTTL     time.Duration        // elapsed-time suppression window for a (channel|prowURL) pair
 	mu           sync.Mutex           // guards recentlySeen and inFlight
@@ -73,6 +74,11 @@ const noticeTimeout = 30 * time.Second
 // maxConcurrentNotices bounds the asynchronous notice senders; beyond this a notice
 // is dropped rather than spawned, since notices are best-effort.
 const maxConcurrentNotices = 16
+
+// defaultReplyTimeout bounds each analysis reply (skip / error / result) posted from a
+// worker, so a hung Slack post cannot hold the channel's worker and its global
+// semaphore slot indefinitely.
+const defaultReplyTimeout = 30 * time.Second
 
 // request carries everything analyzeAndRespond needs, captured at enqueue time so
 // it can be processed later by the channel's worker.
@@ -240,6 +246,24 @@ func (h *handler) postNotice(channel, threadTS, text string, logger *slog.Logger
 			logger.Error("Failed to post notice to user", "error", err)
 		}
 	}()
+}
+
+// postReply posts an analysis reply (skip / error / result) synchronously — the worker
+// owns the semaphore slot for this analysis and should deliver before moving on — but
+// with a bounded deadline, so a hung Slack post cannot hold the worker and its slot
+// indefinitely. text is already composed (disclaimer applied by the caller). It returns
+// the post error for the caller to log and audit.
+func (h *handler) postReply(ctx context.Context, channel, threadTS, text string) error {
+	timeout := h.replyTimeout
+	if timeout <= 0 {
+		timeout = defaultReplyTimeout
+	}
+	postCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, _, err := h.client.PostMessageContext(postCtx, channel,
+		slack.MsgOptionText(text, false),
+		slack.MsgOptionTS(threadTS))
+	return err
 }
 
 // enqueue routes req onto channel's own FIFO queue, lazily creating the queue and
@@ -444,11 +468,8 @@ func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.Mess
 		fmt.Printf("PROW-ANALYZER: Skipping analysis; job passed: %s\n", prowURL)
 		logger.Info("Prow job passed; skipping failure analysis")
 		audit.Outcome(ctx, "skipped", "reason", "job_passing")
-		_, _, postErr := h.client.PostMessage(
-			event.Channel,
-			slack.MsgOptionText(analyzer.WithDisclaimer("✅ This Prow job passed — no failure analysis needed."), false),
-			slack.MsgOptionTS(event.TimeStamp),
-		)
+		postErr := h.postReply(ctx, event.Channel, event.TimeStamp,
+			analyzer.WithDisclaimer("✅ This Prow job passed — no failure analysis needed."))
 		if postErr != nil {
 			logger.Error("Failed to post skip notice to user", "error", postErr)
 		}
@@ -469,11 +490,8 @@ func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.Mess
 		)
 		// Reply to user with error message (don't expose internal error details)
 		postStart := time.Now()
-		_, _, postErr := h.client.PostMessage(
-			event.Channel,
-			slack.MsgOptionText(analyzer.WithDisclaimer("❌ Analysis failed. Please retry shortly or contact maintainers if this persists."), false),
-			slack.MsgOptionTS(event.TimeStamp),
-		)
+		postErr := h.postReply(ctx, event.Channel, event.TimeStamp,
+			analyzer.WithDisclaimer("❌ Analysis failed. Please retry shortly or contact maintainers if this persists."))
 		if postErr != nil {
 			logger.Error("Failed to post error message to user", "error", postErr, "slackPost", time.Since(postStart))
 		}
@@ -485,11 +503,7 @@ func (h *handler) analyzeAndRespond(ctx context.Context, event *slackevents.Mess
 	formatDur := time.Since(formatStart)
 
 	postStart := time.Now()
-	_, _, err = h.client.PostMessage(
-		event.Channel,
-		slack.MsgOptionText(message, false),
-		slack.MsgOptionTS(event.TimeStamp),
-	)
+	err = h.postReply(ctx, event.Channel, event.TimeStamp, message)
 	postDur := time.Since(postStart)
 
 	if err != nil {
@@ -552,6 +566,7 @@ func New(client *slack.Client, a *analyzer.Analyzer, monitoredChannels []string,
 		semaphore:         make(chan struct{}, 25), // global cap: 25 concurrent analyses across all channels
 		queues:            make(map[string]*channelQueue),
 		idleTimeout:       defaultIdleTimeout,
+		replyTimeout:      defaultReplyTimeout,
 		dedupTTL:          dedupTTL,
 		recentlySeen:      make(map[string]time.Time),
 		inFlight:          make(map[string]bool),

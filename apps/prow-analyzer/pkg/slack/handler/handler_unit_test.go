@@ -51,7 +51,13 @@ func (m *mockSlackDoer) Do(req *http.Request) (*http.Response, error) {
 		}
 		m.mu.Unlock()
 		if m.block != nil {
-			<-m.block // simulate a slow/blocked Slack post
+			// Simulate a slow/blocked Slack post, but honor the request context so a
+			// caller's deadline (reply/notice timeout) can still unblock it.
+			select {
+			case <-m.block:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
 		}
 		_ = req.ParseForm()
 		text := req.PostForm.Get("text")
@@ -648,6 +654,31 @@ func TestHandle_DuplicateSuppressedWhileInFlightPastWindow(t *testing.T) {
 	h.queuesMu.Unlock()
 	if created {
 		t.Error("a duplicate was enqueued while the original was still in flight past the dedup window")
+	}
+}
+
+// TestAnalyzeAndRespond_ReplyTimeout guards that a worker-side reply post carries a
+// deadline: a hung Slack post must not hold the worker (and its global semaphore slot)
+// forever. The mock post blocks but honors the request context, so a short replyTimeout
+// must release analyzeAndRespond.
+func TestAnalyzeAndRespond_ReplyTimeout(t *testing.T) {
+	h, doer := newHandler(t, passingJobAnalyzer(), true) // passing job ⇒ one skip reply
+	doer.block = make(chan struct{})                     // the reply post blocks until ctx fires
+	defer close(doer.block)
+	h.replyTimeout = 20 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() {
+		h.analyzeAndRespond(context.Background(),
+			&slackevents.MessageEvent{Channel: "C123", TimeStamp: "1"},
+			"https://prow.ci.openshift.org/view/gs/t/job/1",
+			slog.New(slog.NewTextHandler(io.Discard, nil)))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("analyzeAndRespond hung on a blocked reply post; the reply has no deadline")
 	}
 }
 
