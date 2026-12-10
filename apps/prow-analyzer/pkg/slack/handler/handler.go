@@ -47,8 +47,14 @@ type handler struct {
 	retired     chan string   // test-only: nil in production; receives a channel ID when its worker retires
 
 	dedupTTL     time.Duration        // elapsed-time suppression window for a (channel|prowURL) pair
-	mu           sync.Mutex           // guards recentlySeen
-	recentlySeen map[string]time.Time // (channel|prowURL) -> last time analysis was triggered
+	mu           sync.Mutex           // guards recentlySeen and inFlight
+	recentlySeen map[string]time.Time // (channel|prowURL) -> time its analysis last completed
+	inFlight     map[string]bool      // (channel|prowURL) currently queued or running
+
+	// notices bounds the asynchronous senders for best-effort Slack notices
+	// (queue-full / queued-behind), so a slow PostMessage cannot wedge the single
+	// Socket Mode event loop; a notice is dropped when this is saturated.
+	notices chan struct{}
 }
 
 // channelQueueSize is the per-channel backlog depth before new requests for that
@@ -60,13 +66,22 @@ const channelQueueSize = 5
 // monitor-all, where any observed channel can spawn a worker).
 const defaultIdleTimeout = 10 * time.Minute
 
+// noticeTimeout bounds a best-effort Slack notice so a slow post cannot leak its
+// sender goroutine.
+const noticeTimeout = 30 * time.Second
+
+// maxConcurrentNotices bounds the asynchronous notice senders; beyond this a notice
+// is dropped rather than spawned, since notices are best-effort.
+const maxConcurrentNotices = 16
+
 // request carries everything analyzeAndRespond needs, captured at enqueue time so
 // it can be processed later by the channel's worker.
 type request struct {
-	ctx     context.Context
-	msg     *slackevents.MessageEvent
-	prowURL string
-	logger  *slog.Logger
+	ctx      context.Context
+	msg      *slackevents.MessageEvent
+	prowURL  string
+	logger   *slog.Logger
+	dedupKey string // (channel|prowURL); cleared from the in-flight set when the analysis ends
 }
 
 // channelQueue is one channel's FIFO backlog, drained by a single worker.
@@ -162,7 +177,7 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 	// this, Slack event retries and streaming bot edits would each re-trigger a
 	// full (and costly) analysis of the same URL.
 	dedupKey := event.Channel + "|" + prowURL
-	if h.seenRecently(dedupKey) {
+	if h.dedupStart(dedupKey) {
 		logger.Info("Skipping duplicate prow analysis request")
 		return true, nil
 	}
@@ -175,40 +190,56 @@ func (h *handler) Handle(callback *slackevents.EventsAPIEvent, logger *slog.Logg
 	audit.Received(ctx, "slack", actorOf(msg), event.Channel, prowURL)
 
 	// Enqueue onto this channel's FIFO queue. A full queue means the request was
-	// not accepted, so undo the dedup mark: otherwise the URL would stay "seen" for
-	// the full dedup window and a later Slack retry would be silently deduplicated
-	// (handled=true) with neither an analysis nor a "queue full" reply. Forgetting
-	// the key lets the retry try the queue again.
-	ahead, queued := h.enqueue(event.Channel, request{ctx: ctx, msg: msg, prowURL: prowURL, logger: logger})
+	// not accepted, so undo the in-flight mark: otherwise the URL would stay flagged
+	// and a later Slack retry would be silently deduplicated (handled=true) with
+	// neither an analysis nor a "queue full" reply. Cancelling lets the retry try
+	// the queue again.
+	ahead, queued := h.enqueue(event.Channel, request{ctx: ctx, msg: msg, prowURL: prowURL, logger: logger, dedupKey: dedupKey})
 	if !queued {
-		h.forget(dedupKey)
+		h.dedupCancel(dedupKey)
 		logger.Info("Prow analyzer queue full, dropping request")
 		audit.Outcome(ctx, "rejected", "reason", "queue_full")
-		// Inform the requester via Slack that the queue is full
-		_, _, postErr := h.client.PostMessage(
-			msg.Channel,
-			slack.MsgOptionText(analyzer.WithDisclaimer("⚠️ Analysis queue is currently full. Please retry in a moment."), false),
-			slack.MsgOptionTS(msg.TimeStamp),
-		)
-		if postErr != nil {
-			logger.Error("Failed to post error message to user", "error", postErr)
-		}
+		// Inform the requester via Slack that the queue is full. Posted off the event
+		// loop: a synchronous post here would block the single Socket Mode reader and
+		// stall intake for every other channel.
+		h.postNotice(msg.Channel, msg.TimeStamp,
+			"⚠️ Analysis queue is currently full. Please retry in a moment.", logger)
 	} else if ahead > 0 {
 		// Accepted behind a backlog. Per-channel drain is serial and each analysis
 		// takes minutes, so without this ack a request queued behind others sits
-		// silent — and the dedup floor suppresses a repost of the same URL for most
-		// of that window. Tell the requester where they are in line.
-		_, _, postErr := h.client.PostMessage(
-			msg.Channel,
-			slack.MsgOptionText(analyzer.WithDisclaimer(fmt.Sprintf("⏳ Analysis queued behind %d earlier request(s) in this channel; the result will appear here when it completes.", ahead)), false),
-			slack.MsgOptionTS(msg.TimeStamp),
-		)
-		if postErr != nil {
-			logger.Error("Failed to post queued ack to user", "error", postErr)
-		}
+		// silent — and the dedup window suppresses a repost of the same URL for most
+		// of that time. Tell the requester where they are in line (off the event loop,
+		// for the same reason as above).
+		h.postNotice(msg.Channel, msg.TimeStamp,
+			fmt.Sprintf("⏳ Analysis queued behind %d earlier request(s) in this channel; the result will appear here when it completes.", ahead),
+			logger)
 	}
 
 	return true, nil
+}
+
+// postNotice sends a best-effort informational Slack message off the Socket Mode
+// event loop, so Handle never blocks the single event reader on a slow PostMessage.
+// It is bounded two ways: the notices semaphore drops a notice rather than spawning
+// unboundedly, and each post carries noticeTimeout so a stuck post cannot leak its
+// goroutine.
+func (h *handler) postNotice(channel, threadTS, text string, logger *slog.Logger) {
+	select {
+	case h.notices <- struct{}{}:
+	default:
+		logger.Warn("Dropping Slack notice: too many concurrent notices in flight", "channel", channel)
+		return
+	}
+	go func() {
+		defer func() { <-h.notices }()
+		ctx, cancel := context.WithTimeout(context.Background(), noticeTimeout)
+		defer cancel()
+		if _, _, err := h.client.PostMessageContext(ctx, channel,
+			slack.MsgOptionText(analyzer.WithDisclaimer(text), false),
+			slack.MsgOptionTS(threadTS)); err != nil {
+			logger.Error("Failed to post notice to user", "error", err)
+		}
+	}()
 }
 
 // enqueue routes req onto channel's own FIFO queue, lazily creating the queue and
@@ -301,6 +332,10 @@ func resetTimer(t *time.Timer, d time.Duration) {
 // would strand every other request already queued for this channel): the slot is
 // freed, the panic is logged, and the worker keeps draining.
 func (h *handler) runAnalysis(req request) {
+	// Clear the in-flight mark and stamp completion once the analysis ends, even on
+	// panic, so a duplicate stays suppressed until this request actually finishes and
+	// a stuck key can never block the URL forever.
+	defer h.dedupDone(req.dedupKey)
 	h.semaphore <- struct{}{} // global concurrency cap (blocks, does not drop)
 	defer func() {
 		<-h.semaphore
@@ -342,33 +377,53 @@ func extractProwURL(msg *slackevents.MessageEvent) string {
 	return ""
 }
 
-// seenRecently reports whether key was already processed within dedupTTL. If not,
-// it records key as seen now. Safe for concurrent use.
-func (h *handler) seenRecently(key string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+// pruneRecentLocked drops recentlySeen entries older than dedupTTL so the map does
+// not grow unbounded. The caller must hold h.mu.
+func (h *handler) pruneRecentLocked() {
 	now := time.Now()
-	// Opportunistically drop stale entries so the map does not grow unbounded.
 	for k, t := range h.recentlySeen {
 		if now.Sub(t) > h.dedupTTL {
 			delete(h.recentlySeen, k)
 		}
 	}
-	if t, ok := h.recentlySeen[key]; ok && now.Sub(t) <= h.dedupTTL {
+}
+
+// dedupStart reports whether an analysis of key should be suppressed as a duplicate;
+// when it is not, key is marked in flight. A key is a duplicate while it is in flight
+// (queued or still running) OR while it was completed within dedupTTL. The in-flight
+// set closes the gap a time-only window leaves open: a long backlog can keep the
+// original queued past the window, after which a repost would otherwise start a second
+// analysis of the same URL. Safe for concurrent use.
+func (h *handler) dedupStart(key string) (suppress bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pruneRecentLocked()
+	if h.inFlight[key] {
 		return true
 	}
-	h.recentlySeen[key] = now
+	if t, ok := h.recentlySeen[key]; ok && time.Since(t) <= h.dedupTTL {
+		return true
+	}
+	h.inFlight[key] = true
 	return false
 }
 
-// forget removes key from the dedup set so a subsequent event for the same job
-// is treated as new. Used when a request that was marked seen could not actually
-// be enqueued (queue full), so a Slack retry is allowed to try again rather than
-// being silently deduplicated. Safe for concurrent use.
-func (h *handler) forget(key string) {
+// dedupDone clears key's in-flight mark and stamps it completed now, so a repost right
+// after completion stays suppressed for dedupTTL. Called when the analysis ends
+// (success, skip, or panic recovery). Safe for concurrent use.
+func (h *handler) dedupDone(key string) {
 	h.mu.Lock()
-	delete(h.recentlySeen, key)
+	delete(h.inFlight, key)
+	h.recentlySeen[key] = time.Now()
+	h.mu.Unlock()
+}
+
+// dedupCancel clears key's in-flight mark without recording a completion, for a request
+// that was marked but could not be enqueued (queue full), so a later retry is not
+// suppressed. Safe for concurrent use.
+func (h *handler) dedupCancel(key string) {
+	h.mu.Lock()
+	delete(h.inFlight, key)
 	h.mu.Unlock()
 }
 
@@ -499,6 +554,8 @@ func New(client *slack.Client, a *analyzer.Analyzer, monitoredChannels []string,
 		idleTimeout:       defaultIdleTimeout,
 		dedupTTL:          dedupTTL,
 		recentlySeen:      make(map[string]time.Time),
+		inFlight:          make(map[string]bool),
+		notices:           make(chan struct{}, maxConcurrentNotices),
 	}
 	for _, opt := range opts {
 		opt(h)

@@ -35,9 +35,10 @@ type mockSlackDoer struct {
 	texts     []string
 	threadTSs []string // thread_ts of each post, in arrival order (for FIFO assertions)
 	ok        bool
-	posted    chan string // optional: receives each posted text for channel-based test sync
-	panicOnce bool        // when true, panic on the first chat.postMessage, then behave normally
+	posted    chan string   // optional: receives each posted text for channel-based test sync
+	panicOnce bool          // when true, panic on the first chat.postMessage, then behave normally
 	panicked  bool
+	block     chan struct{} // when non-nil, each chat.postMessage blocks until this is closed/sent
 }
 
 func (m *mockSlackDoer) Do(req *http.Request) (*http.Response, error) {
@@ -49,6 +50,9 @@ func (m *mockSlackDoer) Do(req *http.Request) (*http.Response, error) {
 			panic("mock postMessage panic") // exercises the worker's panic recovery
 		}
 		m.mu.Unlock()
+		if m.block != nil {
+			<-m.block // simulate a slow/blocked Slack post
+		}
 		_ = req.ParseForm()
 		text := req.PostForm.Get("text")
 		ts := req.PostForm.Get("thread_ts")
@@ -297,27 +301,84 @@ func TestExtractProwURL(t *testing.T) {
 	})
 }
 
-func TestSeenRecently(t *testing.T) {
-	h := &handler{dedupTTL: 10 * time.Minute, recentlySeen: make(map[string]time.Time)}
-
-	if h.seenRecently("k1") {
-		t.Error("First observation of a key must not be reported as seen")
-	}
-	if !h.seenRecently("k1") {
-		t.Error("Second observation within TTL must be reported as seen")
-	}
-	// A stale entry must expire and be dropped.
-	h.recentlySeen["k2"] = time.Now().Add(-2 * h.dedupTTL)
-	if h.seenRecently("k2") {
-		t.Error("An entry older than dedupTTL must not be reported as seen")
+func newDedupHandler() *handler {
+	return &handler{
+		dedupTTL:     10 * time.Minute,
+		recentlySeen: make(map[string]time.Time),
+		inFlight:     make(map[string]bool),
 	}
 }
 
-func TestForget(t *testing.T) {
-	h := &handler{recentlySeen: map[string]time.Time{"k": time.Now()}}
-	h.forget("k")
+func TestDedupStart(t *testing.T) {
+	h := newDedupHandler()
+
+	// First observation: accepted and marked in flight.
+	if h.dedupStart("k1") {
+		t.Error("First observation of a key must not be suppressed")
+	}
+	if !h.inFlight["k1"] {
+		t.Error("An accepted key must be marked in flight")
+	}
+	// While in flight, a duplicate is suppressed — regardless of any time window.
+	if !h.dedupStart("k1") {
+		t.Error("A key still in flight must be suppressed")
+	}
+
+	// A key completed within the window is suppressed even once it is no longer in
+	// flight.
+	h.dedupDone("k1") // clears in-flight, stamps completion now
+	if h.inFlight["k1"] {
+		t.Error("dedupDone must clear the in-flight mark")
+	}
+	if !h.dedupStart("k1") {
+		t.Error("A key completed within dedupTTL must be suppressed")
+	}
+
+	// A completion older than dedupTTL is pruned and no longer suppresses. Clear the
+	// in-flight mark dedupStart just set so only the stale stamp is under test.
+	h.dedupCancel("k1")
+	h.mu.Lock()
+	h.recentlySeen["k1"] = time.Now().Add(-2 * h.dedupTTL)
+	h.mu.Unlock()
+	if h.dedupStart("k1") {
+		t.Error("A completion older than dedupTTL must not suppress")
+	}
+	h.mu.Lock()
+	_, stale := h.recentlySeen["k1"]
+	h.mu.Unlock()
+	// The stale entry was replaced by the fresh in-flight acceptance; either way it
+	// must not linger as an expired completion stamp.
+	if stale && !h.inFlight["k1"] {
+		t.Error("A stale completion entry must be pruned")
+	}
+}
+
+func TestDedupCancel(t *testing.T) {
+	h := newDedupHandler()
+	if h.dedupStart("k") {
+		t.Fatal("expected first start to be accepted")
+	}
+	h.dedupCancel("k")
+	if h.inFlight["k"] {
+		t.Error("dedupCancel must clear the in-flight mark")
+	}
 	if _, ok := h.recentlySeen["k"]; ok {
-		t.Error("Expected forget to remove the key")
+		t.Error("dedupCancel must not record a completion (a retry must be allowed)")
+	}
+	if h.dedupStart("k") {
+		t.Error("after cancel, the key must be acceptable again")
+	}
+}
+
+func TestDedupDone(t *testing.T) {
+	h := newDedupHandler()
+	h.inFlight["k"] = true
+	h.dedupDone("k")
+	if h.inFlight["k"] {
+		t.Error("dedupDone must clear the in-flight mark")
+	}
+	if _, ok := h.recentlySeen["k"]; !ok {
+		t.Error("dedupDone must record a completion stamp")
 	}
 }
 
@@ -450,6 +511,7 @@ func TestHandle_QueueFull(t *testing.T) {
 	// Slack post also exercises the post-error branch. Pre-seed a saturated queue with
 	// no worker so the non-blocking send fails deterministically (nothing drains it).
 	client, doer := newMockSlack(false)
+	doer.posted = make(chan string, 1) // the queue-full notice is posted asynchronously
 	h := New(client, analyzer.NewAnalyzer("", "", ""), []string{"C123"}).(*handler)
 	fullQ := &channelQueue{ch: make(chan request, channelQueueSize)}
 	for i := 0; i < channelQueueSize; i++ {
@@ -466,15 +528,20 @@ func TestHandle_QueueFull(t *testing.T) {
 	if !handled || err != nil {
 		t.Errorf("handled=%v err=%v", handled, err)
 	}
+	select {
+	case <-doer.posted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the asynchronous queue-full notice")
+	}
 	texts := doer.captured()
 	if len(texts) != 1 || !strings.Contains(texts[0], "queue is currently full") {
 		t.Errorf("Expected a queue-full notice, got %v", texts)
 	}
 	h.mu.Lock()
-	_, stillSeen := h.recentlySeen["C123|"+url]
+	inFlight := h.inFlight["C123|"+url]
 	h.mu.Unlock()
-	if stillSeen {
-		t.Error("Expected the queue-full request to be forgotten from the dedup set")
+	if inFlight {
+		t.Error("Expected the queue-full request to be cleared from the in-flight set so a retry is allowed")
 	}
 }
 
@@ -484,6 +551,7 @@ func TestHandle_QueueFull(t *testing.T) {
 // also exercises the ack post-error branch.
 func TestHandle_QueuedBehindBacklogAck(t *testing.T) {
 	client, doer := newMockSlack(false)
+	doer.posted = make(chan string, 1) // the ack is posted asynchronously
 	h := New(client, analyzer.NewAnalyzer("", "", ""), []string{"C123"}).(*handler)
 	seeded := &channelQueue{ch: make(chan request, channelQueueSize)}
 	seeded.ch <- request{} // one request already waiting ⇒ the next is accepted with ahead == 1
@@ -497,9 +565,89 @@ func TestHandle_QueuedBehindBacklogAck(t *testing.T) {
 	if !handled || err != nil {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
+	select {
+	case <-doer.posted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the asynchronous queued-behind ack")
+	}
 	texts := doer.captured()
 	if len(texts) != 1 || !strings.Contains(texts[0], "queued behind 1 earlier request") {
 		t.Errorf("Expected a queued-behind-backlog ack, got %v", texts)
+	}
+}
+
+// TestPostNotice_DropsWhenSaturated covers the bounded notice path: once the notice
+// semaphore is saturated, a further notice is dropped (best-effort) rather than
+// spawning an unbounded goroutine.
+func TestPostNotice_DropsWhenSaturated(t *testing.T) {
+	client, doer := newMockSlack(true)
+	h := New(client, analyzer.NewAnalyzer("", "", ""), []string{"C123"}).(*handler)
+	for i := 0; i < maxConcurrentNotices; i++ {
+		h.notices <- struct{}{} // saturate the semaphore
+	}
+	h.postNotice("C123", "1", "dropped", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	time.Sleep(20 * time.Millisecond) // a wrongly-spawned goroutine would post in this window
+	if texts := doer.captured(); len(texts) != 0 {
+		t.Errorf("expected the notice to be dropped when saturated, but it posted: %v", texts)
+	}
+}
+
+// TestHandle_NoticeDoesNotBlockEventLoop is sg-rh's requested guard: a slow notice post
+// must not stall the single Socket Mode event loop. One channel's notice post blocks;
+// Handle must still return promptly for that channel and the next one. A synchronous
+// post (the prior behaviour) would wedge here until the test times out.
+func TestHandle_NoticeDoesNotBlockEventLoop(t *testing.T) {
+	client, doer := newMockSlack(true)
+	doer.block = make(chan struct{}) // every notice post blocks until closed
+	defer close(doer.block)
+	h := New(client, analyzer.NewAnalyzer("", "", ""), []string{"C-A", "C-B"}).(*handler)
+	for _, chID := range []string{"C-A", "C-B"} {
+		full := &channelQueue{ch: make(chan request, channelQueueSize)}
+		for i := 0; i < channelQueueSize; i++ {
+			full.ch <- request{}
+		}
+		h.queuesMu.Lock()
+		h.queues[chID] = full // pre-fill so each Handle takes the queue-full notice path
+		h.queuesMu.Unlock()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.Handle(msgCallback(&slackevents.MessageEvent{Channel: "C-A", TimeStamp: "1", Text: "https://prow.ci.openshift.org/view/gs/t/job/1"}), slog.Default())
+		h.Handle(msgCallback(&slackevents.MessageEvent{Channel: "C-B", TimeStamp: "2", Text: "https://prow.ci.openshift.org/view/gs/t/job/2"}), slog.Default())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle blocked the event loop while a notice post was in flight")
+	}
+}
+
+// TestHandle_DuplicateSuppressedWhileInFlightPastWindow is sg-rh's requested guard for
+// the in-flight dedup: the original is still queued/running and the time window has
+// already elapsed, yet a repost of the same URL must still be suppressed rather than
+// enqueued as a second analysis.
+func TestHandle_DuplicateSuppressedWhileInFlightPastWindow(t *testing.T) {
+	h := New(&slack.Client{}, analyzer.NewAnalyzer("", "", ""), []string{"C123"}).(*handler)
+	h.dedupTTL = time.Nanosecond // the time-based window is effectively already expired
+	url := "https://prow.ci.openshift.org/view/gs/test/job/1"
+	key := "C123|" + url
+	h.mu.Lock()
+	h.inFlight[key] = true // the original request is still in flight
+	h.mu.Unlock()
+
+	cb := msgCallback(&slackevents.MessageEvent{Channel: "C123", TimeStamp: "2", Text: url})
+	handled, err := h.Handle(cb, slog.Default())
+	if !handled || err != nil {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	// Suppressed before enqueue ⇒ no queue/worker was created for C123.
+	h.queuesMu.Lock()
+	_, created := h.queues["C123"]
+	h.queuesMu.Unlock()
+	if created {
+		t.Error("a duplicate was enqueued while the original was still in flight past the dedup window")
 	}
 }
 
