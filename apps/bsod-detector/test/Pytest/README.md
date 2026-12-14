@@ -6,6 +6,9 @@ validation, evidence-summary metadata, capture decisions and dump-write progress
 inert process stand-in. No cluster, VM, guest, network, credential, real crash dump or child process is used, and
 nothing is crashed or changed outside a temporary directory.
 
+Everything in this suite is offline. Watching a real test VM is a separate, opt-in run of `fxtBSODdet` from a consuming
+pytest project outside this suite; see [Live passive watch](#live-passive-watch-opt-in-outside-this-suite).
+
 This suite is separate from [`../run-tests.sh`](../run-tests.sh), which runs the unittest and Bats suites and does not
 run this one. This suite collects the `test--*.py` files in this directory and the fixture unit tests
 `test--unit/fixtures/test_<Fixture>.py`, never the lower-case `test_*.py` unittest modules next to this directory.
@@ -166,6 +169,119 @@ The reusable fixtures and their helpers have one source each: the `bsod_fixture.
 archive (laid out as `tar zc -C <dir> ./` writes it), never a top-level file, and the memory capture is a separate
 synthetic ELF core archive. This is a fixture contract, not a claim that every real run writes all 13 entries or no
 optional artifact.
+
+## Live passive watch (opt-in, outside this suite)
+
+The offline wrapper above never starts the runner: its guard refuses every process. To watch a real test VM, an
+operator runs `fxtBSODdet` from a separate consuming pytest project, as
+[`docs/guide--BSODdet.md`](docs/guide--BSODdet.md) describes. That run only watches. It starts the existing
+`bsod-runner.sh --mode watch`, which runs preflight and then the watcher, injects nothing and waits for a crash that
+happens on its own (see the runner README's [Passive Only](../../src/scripts/bsod-pipeline/README.md#passive-only)).
+
+Before you start:
+
+- **Cluster context**: a host shell whose `oc` is logged in to the cluster that runs the VM. The fixture passes this
+  environment to the runner apart from `BSOD_*` settings, and never reads, sets or logs credentials. The host tools
+  and permissions are those of the runner README's
+  [Prerequisites](../../src/scripts/bsod-pipeline/README.md#prerequisites).
+- **Target**: one disposable Windows test VM that you are authorized to watch and whose crash and stop are acceptable,
+  already Running (`runStrategy: Manual`, a responding QEMU guest agent) and prepared with `configure--OS.ps1`. Neither
+  the fixture nor the runner starts it.
+- **Storage**: an existing evidence directory, given as an absolute path that is not a symlink, which you can write to.
+  Preflight refuses an `overlay`, `tmpfs`, `ramfs` or `rootfs` filesystem and less than 20 GiB free (default). The
+  system-disk PVC and the snapshot class must be as the runner README lists.
+- **Side effects** (the runner README's [Effects](../../src/scripts/bsod-pipeline/README.md#effects)):
+  - Preflight creates the memory-dump and evidence PVCs when they are missing and keeps them. It runs and deletes a
+    probe Pod, and leaves the read-only validator and `crash-control.json` in the guest's `C:\Windows\Temp`.
+  - The runner patches the domain on a best-effort basis (`pvpanic`, `on_crash=preserve`).
+  - Only after a crash that happens on its own does the watcher capture evidence and stop the VM. Nothing restarts the
+    VM, so it stays Stopped.
+  - Without such a crash before the deadline, the run fails and the VM is not stopped.
+- **One watch at a time**: no other `Watch()` call, runner or watcher against the same VM, and no parallel test runs.
+
+An example, run from the repository root. The namespace, VM and evidence directory are the guide's example names:
+replace all three, and keep the test's target and `BSOD_DET__FXT__WATCH_TARGET` identical. Each run starts from a new
+consuming project with its own virtualenv and `--basetemp`.
+
+```bash
+bsodTestDir="$(pwd)/apps/bsod-detector/test"
+
+# A new consuming project outside the checkout for this run: its own virtualenv, conftest, test and --basetemp.
+projDir="$(mktemp -d)"
+python3 -m venv "${projDir}/venv"
+"${projDir}/venv/bin/python" -m pip install -r "${bsodTestDir}/Pytest/requirements--pytest.txt"
+cat > "${projDir}/conftest.py" <<'EOF'
+pytest_plugins = ('fixtures.BSODdet',)
+EOF
+cat > "${projDir}/test_watch.py" <<'EOF'
+import pytest
+
+
+@pytest.mark.parametrize('fxtBSODdet', [{
+    'ns': 'bsod-test', 'vmName': 'win-test-vm', 'evidenceDir': '/srv/bsod-evidence', 'armedTimeoutSec': 3600,
+}], indirect=True)
+def test_WatchAuthorizedVm(fxtBSODdet):
+    result = fxtBSODdet.bsodDet.Watch()
+    print(f'exitCode={result.exitCode} outDir={result.outDir} logPath={result.logPath}')
+    assert result.isPassed, result.logPath
+EOF
+baseTemp="${projDir}/basetemp"
+echo "basetemp: ${baseTemp}"
+
+# In a subshell: stop if the evidence directory is missing, not writable or a symlink; otherwise set the operator's
+#   opt-in for the same target and run pytest, whose exit status becomes the subshell's.
+(
+    [ -d /srv/bsod-evidence ] && [ -w /srv/bsod-evidence ] && [ ! -L /srv/bsod-evidence ] ||
+        { echo 'evidence directory /srv/bsod-evidence is missing, not writable or a symlink' >&2; exit 1; }
+    export BSOD_DET__FXT__WATCH_TARGET='bsod-test/win-test-vm' PYTHONDONTWRITEBYTECODE=1 \
+        PYTHONPATH="${bsodTestDir}/Pytest:${bsodTestDir}"
+    exec "${projDir}/venv/bin/python" -m pytest -v -s --rootdir "${projDir}" --basetemp "${baseTemp}" \
+        "${projDir}/test_watch.py"
+)
+```
+
+- `PYTHONPATH` puts both fixture packages on the import path, as the guide requires. `PYTHONDONTWRITEBYTECODE=1` keeps
+  bytecode out of the checkout. The opt-in exists only inside the subshell, for this run.
+- The subshell's exit status is pytest's, or 1 when the evidence directory check stopped it; `echo $?` right after it
+  shows the status.
+- Do not reuse a `--basetemp`: pytest empties an existing one when it starts, which deletes the earlier run's runner
+  log. For another run, start again from a new `mktemp -d` project instead of running pytest again in this one.
+- `Watch()` blocks until the runner exits. That covers preflight (bounded by `BSOD_DET__PREFLIGHT__TIMEOUT`, default
+  1800 seconds), the watcher's start (`BSOD_DET__READY__TIMEOUT`, default 300 seconds), the armed watch of up to
+  `armedTimeoutSec` and, after a crash, the capture and offline extraction; the fixture's `timeoutSec` bounds the whole
+  run. While it waits, pytest prints nothing new; `-s` shows the final `print`. Ctrl-C ends the test, and the fixture
+  then asks its runner to stop (the guide's [Lifecycle and Results](docs/guide--BSODdet.md#lifecycle-and-results)).
+
+To follow the run, open a second terminal and set `baseTemp` to the path the first one printed. The runner log
+(`logPath`) holds the runner's and the watcher's output, together with their shell trace:
+
+```bash
+baseTemp='<the basetemp path printed above>'
+until runnerLog="$(find "${baseTemp}" -name 'bsod-runner--*.log' -print -quit 2>/dev/null)" && [ -n "${runnerLog}" ]; do
+    sleep 5
+done
+tail -F "${runnerLog}"
+```
+
+The watcher also writes its own lines (each prefixed with a UTC time) to `watcher.log` in the run directory. Once the
+armed line below names the run ID, in the same second terminal:
+
+```bash
+runId="$(sed -n 's/^bsod-runner: watcher armed for .* (run \(.*\))\.$/\1/p' "${runnerLog}")"
+tail -F "/srv/bsod-evidence/${runId}/watcher.log"
+```
+
+| Line | Meaning |
+|---|---|
+| A trace line containing `preflight-rhov: ERROR: [<phase>] ...`, then `bsod-runner: ERROR: preflight failed with status N` | Preflight refused a check. Nothing was armed and the VM was not stopped; `Watch()` returns with `summary` `None`. |
+| `preflight passed; preparing watcher for <ns>/<vm> (run=<runId>, ...)` | Preflight passed. The watcher is starting but is not armed yet. |
+| `bridge--host-guest.py ping and event watch healthy; watcher armed` | The watcher's own readiness line. |
+| `bsod-runner: watcher armed for <ns>/<vm> (run <runId>).`, then `bsod-runner: watching passively; nothing is injected. ...` | Verified armed: the runner read this run's ID from the watcher's readiness file. The watcher is armed and observing the guest for a crash that happens on its own. A started test or a passed preflight does not mean the watcher is armed. |
+| No new lines | Normal while armed: the watcher pings the guest every 5 seconds and logs only `missed ping <n>/<m> (domstate=...)`. Silence alone does not establish a hang. |
+| `ERROR [detection]: armed observation phase exceeded <N>s without a crash`, then `bsod-runner: ERROR: watcher/recovery pipeline failed with status 1; ...` | No crash happened on its own before the deadline: exit status 1, `isPassed` false, and the VM is not stopped. |
+| `dump progress: <status> (<reason>, writes=<bytes>)` | Logged only after a crash was detected, and only while disk statistics are available: the guest writing its dump to disk. |
+| `download progress: <size>` | Logged every 30 seconds during the memory-dump download, only after a crash was detected; the download has no hard time limit. Slow progress alone does not establish a hang: check whether the reported size grows from one sample to the next and whether the evidence storage still has free space (for example `df -h /srv/bsod-evidence`). Check locally; do not share or attach the crash dumps, which may contain host-identifying data. |
+| `bsod-runner: evidence verified in <outDir>; VM <ns>/<vm> left Stopped.` | The run passed: exit status 0 and `isPassed` true. |
 
 ## Conventions
 
