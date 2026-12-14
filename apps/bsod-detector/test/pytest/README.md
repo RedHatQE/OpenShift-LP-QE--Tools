@@ -70,6 +70,32 @@ them. Nothing from them is re-imported: removed files stay removed, and only cur
 | #2: adds `extract--guest-os--crash-info.sh` and the recovery and mapping unittests, removes `extract-crash-info.sh` | The extractor (since changed by #3 and later pull requests), `test_recovery.py`, `test_recursive_mapping.py`; `extract-crash-info.sh` is absent. Its fixtures, container files, `test_container_contract.py` and `watch-crash.sh` were removed later | `test_recursive_mapping.py` (mapping, read-only copies, existing outputs), `test--artifacts.py` (file map, archive layout), `test--extraction.py` and `test--removed-paths.py`. `test_recovery.py` stays as it is, with its pre-existing failures from extractor changes; its superseded expectations (for example JSON stubs and checksum manifests) are not added again |
 | #3: the extractor manages its helper with `virtctl guestfs` and drops the guestfs Pod fixtures | Helper lifecycle in the extractor; the fixtures are absent | `test_guestfs_lifecycle.py` and `test_recursive_mapping.py` (lifecycle, no adoption of a foreign Pod, cleanup, with mocks; not duplicated here) and `test--removed-paths.py` |
 
+### Parity with the lp-chaos BSODdet unit cases
+
+`fxtBSODdet` follows the BSODdet fixture of public redhat-chaos/lp-chaos pull request #16 (commit `5631973`), adapted
+to a watch-only adapter of `bsod-runner.sh`. Each case of its `src/PyTest/test--unit/fixtures/test_BSODdet.py` maps
+to `test--bsoddet.py` as follows; the cases named *adapted* test the same intent against this fixture's contract.
+
+| Upstream case (parameters) | Here |
+|---|---|
+| `test__DEF__FXT_CFG_DefaultsToNoExtraWatcherOptionsOrEnvironment` | Adapted: `test_CfgBSODdet_DefaultsCarryNoOptionEnvironmentOrKubeconfigSetting` (exact fields and defaults) |
+| `test__DEF__FXT_CFG_ResolvesArtRootAtImport` (default, environment) | Adapted: `test_FxtBSODdet_TakesNothingFromTheEnvironment` (four variables, at setup and at import); a relative or empty evidence directory is refused, not resolved (`test_Watch_RefusesAnUnboundedOrInvalidSettingBeforeAnyStart`, `evidence-relative`, `evidence-empty`) |
+| `test__BD__VALID__WATCH_OPTS_ListsManagedAndIntentionalOptions` | Excluded: there is no watcher-option list; the runner always gets the fixed `--mode watch` (`test_RunnerContract_TheFixedEntryPointTakesTheFixtureArgumentsAndSettings`) |
+| `test_Init_StoresRequestAndInstanceParameters` | Adapted: `test_BSODdet_StoresItsSettingsAndKeepsConfigurationAndResultsFrozen` |
+| `test_Watch_RunsWatcherThenReturnsRunSummary` | Existing: `test_Watch_StartsOnlyTheFixedRunnerWithExactlyTheTargetSettings`, `test_Watch_ReturnsThisRunsDirectoryAndPassingSummary`; adapted: `test_Watch_ReadsTheSummaryOnlyAfterTheRunnerEndsAndLogsTheOutcome` |
+| `test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast` | Adapted: `test_Watch_AppliesOverridesToOneCallAndLeavesTheEnvironmentUnchanged`. Excluded: appended watcher options, caller environment overrides and kubeconfig handling, which the fixture refuses (`test_FxtBSODdet_RefusesSettingsItDoesNotSupportBeforeAnyStart`) or never sets (exact environment in the existing runner test) |
+| `test_Watch_ResolvesOverriddenArtRootForWatcherAndOutDir` | Existing: every `Watch` test passes the evidence directory for that call, which sets `BSOD_DET__EVIDENCE__DIR` and the run-directory lookup; relative paths are refused instead of resolved |
+| `test_Watch_ReturnsNoSummaryWhenWatcherWroteNone` | Existing: `test_Watch_ReportsAFailedOrUnprovenRunAsNotPassed` (`no-summary`, `no-run-directory`) |
+| `test_Watch_PropagatesOtherSummaryErrors` (read error, parse error) | Adapted to this fixture's contract, which returns `summary=None` with the exit status instead of raising after a long run: `test_Watch_ReturnsNoSummaryWhenTheSummaryCannotBeRead`, and the existing `summary-not-json`, `summary-not-an-object` and symlinked-summary cases |
+| `test_Watch_RejectsFixtureManagedOrIntentionalOptions` (8 option sets) | Adapted with inert values: `test_FxtBSODdet_RefusesSettingsItDoesNotSupportBeforeAnyStart` (eight settings refused at setup and per call, nothing started) and the existing `test_FxtBSODdet_RefusesUnknownSettingsBeforeAnyStart`. No option reaches the runner, so the target and run ID cannot be overridden |
+| `test_FxtBSODdet_YieldsFrozenObjectThenLogsTeardown` (four fields) | Adapted: `test_FxtBSODdet_GivesAFrozenObjectWhoseRunnerUsesItsConfiguration` (`cfg`, `bsodDet`); existing `test_FxtBSODdet_HasNoTeardown`: there is no teardown, so no teardown log |
+| `test_FxtBSODdet_UsesDefaultsWithoutParametrization` | Existing: `test_FxtBSODdet_IsRegisteredAndItsSetupStartsNothing` |
+
+Of that pull request's other files, the fixture and its guide correspond to `../bsod_fixture/libs/bsoddet.py` and
+`../bsod_fixture/README.md`, and its `conftest.py` registration to `FIXTURE_MODULES`. Not carried over: the setup script
+that downloads and installs the detector (this fixture uses the scripts of this checkout), and its CLI, VM, Krkn and ODF
+fixture, Krkn setup, roadmap and repository documentation changes, which are unrelated to this tool.
+
 ## Isolation
 
 The rules live in [`../bsod_fixture/libs/isolation.py`](../bsod_fixture/libs/isolation.py). They are checks against
