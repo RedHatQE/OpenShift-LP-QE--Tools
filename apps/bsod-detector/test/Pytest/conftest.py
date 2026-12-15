@@ -8,6 +8,8 @@ from pathlib import Path
 #   and imports this one first, so the paths are added here as well (each once).
 SUITE_DIR = Path(__file__).resolve().parent
 SUITE_CONFIG = SUITE_DIR / 'pytest--offline.ini'
+# The opt-in live watch; it runs only with its own live/pytest--live.ini, which keeps this file out.
+LIVE_DIR = SUITE_DIR / 'live'
 for importDir in (SUITE_DIR.parent, SUITE_DIR):
     if importDir not in {Path(entry).resolve() for entry in sys.path}:
         sys.path.insert(0, str(importDir))
@@ -24,10 +26,15 @@ for moduleName in FIXTURE_MODULES:
 
 def pytest_ignore_collect(collection_path, config):
     '''
-    A run pointed at a parent directory does not read pytest--offline.ini and collects only the unittest modules there,
-    as it always has: the fixture unit tests under test--unit/ (test_<Fixture>.py) belong to this suite's own runs.
+    The live watch in live/ is never collected through this file, so neither this suite nor a run pointed at a parent
+    directory imports it. A run pointed at a parent directory does not read pytest--offline.ini and collects only the
+    unittest modules there, as it always has: the fixture unit tests under test--unit/ (test_<Fixture>.py) belong to
+    this suite's own runs.
     '''
+    path = collection_path.resolve()
+    if path.is_relative_to(LIVE_DIR):
+        return True
     isSuiteRun = config.inipath is not None and Path(config.inipath).resolve() == SUITE_CONFIG
-    if not isSuiteRun and collection_path.resolve().is_relative_to(SUITE_DIR / 'test--unit'):
+    if not isSuiteRun and path.is_relative_to(SUITE_DIR / 'test--unit'):
         return True
     return None

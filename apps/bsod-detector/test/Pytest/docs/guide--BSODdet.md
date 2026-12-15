@@ -20,6 +20,7 @@ Paths are relative to the offline suite directory, `apps/bsod-detector/test/Pyte
 | [`fixtures/BSODdet.py`](../fixtures/BSODdet.py) | `fxtBSODdet`, the `BSODdet` runner wrapper, its configuration and result types |
 | [`test--unit/fixtures/test_BSODdet.py`](../test--unit/fixtures/test_BSODdet.py) | Its offline unit tests, with an inert process stand-in |
 | `docs/guide--BSODdet.md` | This guide |
+| [`live/`](../live/) | The packaged opt-in live watch: `pytest--live.ini`, `conftest.py` and `watch--BSODdet.py` |
 | [`conftest.py`](../conftest.py) | Registers every `fxt*` fixture of `FIXTURE_MODULES`, listed in [`../bsod_fixture/libs/__init__.py`](../../bsod_fixture/libs/__init__.py) |
 | `../bsod_fixture/libs/isolation.py`, `artifacts.py`, `components.py` | The offline suite's other fixtures (see the suite [README](../README.md)) |
 
@@ -139,6 +140,10 @@ its `pythonpath`; a suite with a `fixtures` package of its own must avoid that n
 imports `bsod_fixture.libs`, which sets `sys.dont_write_bytecode` for that pytest process. The offline suite in
 [`Pytest/`](../README.md) never runs the runner: its isolation refuses every process, and its tests use an inert
 stand-in.
+
+A packaged variant of this example, configured from the command line instead of literal names and asserting
+`isPassed`, is in [`live/`](../live/); the suite README's
+[Live passive watch](../README.md#live-passive-watch-opt-in-outside-this-suite) shows how to run it.
 
 | Key | Required | Meaning |
 |---|---|---|

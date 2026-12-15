@@ -6,8 +6,9 @@ validation, evidence-summary metadata, capture decisions and dump-write progress
 inert process stand-in. No cluster, VM, guest, network, credential, real crash dump or child process is used, and
 nothing is crashed or changed outside a temporary directory.
 
-Everything in this suite is offline. Watching a real test VM is a separate, opt-in run of `fxtBSODdet` from a consuming
-pytest project outside this suite; see [Live passive watch](#live-passive-watch-opt-in-outside-this-suite).
+Everything in this suite is offline. Watching a real test VM is a separate, opt-in run of the packaged `fxtBSODdet`
+watch in [`live/`](live/), which this suite never collects; see
+[Live passive watch](#live-passive-watch-opt-in-outside-this-suite).
 
 This suite is separate from [`../run-tests.sh`](../run-tests.sh), which runs the unittest and Bats suites and does not
 run this one. This suite collects the `test--*.py` files in this directory and the fixture unit tests
@@ -41,6 +42,14 @@ for failed tests (`tmp_path_retention_policy = failed`). A run without `PYTHONDO
 `__pycache__/` directories in this directory tree and under `../bsod_fixture/`; they are ignored by git and safe to
 delete.
 
+The synthetic artifact simulation alone runs the same way. It covers artifact validation, the representative run
+directory (with its `watcher-ready` readiness marker and `watcher.log`) and evidence summaries, all on synthetic files
+in temporary directories:
+
+```bash
+bash apps/bsod-detector/test/Pytest/run-tests--pytest.sh -v test--artifacts.py test--evidence-summary.py
+```
+
 ## Selection
 
 Arguments after the script name go to pytest:
@@ -59,14 +68,16 @@ Arguments after the script name go to pytest:
 | `test--decisions.py` | `decision` outcomes and precedence, `AdvanceProgress`, the `progress-step` state file, `ParseDomstats`, and `map-disk` on the shared samples in [`../fixtures/`](../fixtures/) |
 | `test--isolation.py` | The isolation rules below (inert self-tests), and that every fixture is registered |
 | `test--unit/fixtures/test_BSODdet.py` | The opt-in `fxtBSODdet` fixture with an inert process stand-in: registration, no start at setup and no teardown, the opt-in for exactly the configured target, target and setting bounds, the exact `bsod-runner.sh` path, arguments and environment (inherited `BSOD_*` and bash startup settings removed), a non-executable runner and a failed start, result, timeout, kill and interruption handling |
+| `test--live-watch.py` | The opt-in live watch package in `live/`, read as text or loaded as module copies and driven by stand-ins: never collected by this suite or a run pointed at a parent directory, its own configuration and a file name no other collector uses, only the fixture, three command-line options and three hooks, the target and evidence directory taken only from options typed on the command line (missing, malformed or untyped values refused, before collection too), indirect parametrization of the fixture only, and one `Watch()` call whose result the test asserts |
 | `test--guest-configuration.py` | `configure--OS.ps1` and `validate-crash-settings.ps1`, read as text only (no PowerShell runs): `configure--OS.ps1`'s CrashControl values and types, registry keys, page-file rule and removed values agree with `crash-control.json` and the validator's rules; its documented task bits and JSON result; it never restarts Windows. Both scripts are ASCII. The validator's documented parameters, result fields, issue names and failure shape match its code, its result carries the values preflight accepts, and the fixed page-file entry `configure--OS.ps1` writes is the one it accepts under the documented policy |
 | `test--extraction.py` | `extract--guest-os--crash-info.sh`, read as text only: the Stopped check comes before the `virtctl guestfs` helper, and every guestfish call opens the disk read-only with an allow-listed command set |
 | `test--removed-paths.py` | Paths removed by merged base pull requests stay removed, and no current code, test or data file refers to them |
 
 ### Coverage of merged base pull requests
 
-How the changes of public pull requests #60, #10, #19, #2 and #3 appear on this branch and which offline tests cover
-them. Nothing from them is re-imported: removed files stay removed, and only current, passive behaviour is tested.
+How the changes of public pull requests #60, #10, #19, #48, #2 and #3 appear on this branch and which offline tests
+cover them. Nothing from them is re-imported: removed files stay removed, and only current, passive behaviour is
+tested.
 
 | Pull request | On this branch | Offline coverage |
 |---|---|---|
@@ -74,6 +85,7 @@ them. Nothing from them is re-imported: removed files stay removed, and only cur
 | #19: removes `apps/bsod-detector/archieve/` and `image/container/bsod-detector/` (58 files) | All 58 files are absent | `test--removed-paths.py` (both directories absent, no reference from code, tests or data) |
 | #2: adds `extract--guest-os--crash-info.sh` and the recovery and mapping unittests, removes `extract-crash-info.sh` | The extractor (since changed by #3 and later pull requests), `test_recovery.py`, `test_recursive_mapping.py`; `extract-crash-info.sh` is absent. Its fixtures, container files, `test_container_contract.py` and the earlier standalone watcher were removed later | `test_recursive_mapping.py` (mapping, read-only copies, existing outputs), `test--artifacts.py` (file map, archive layout), `test--extraction.py` and `test--removed-paths.py`. `test_recovery.py` stays as it is, with its pre-existing failures from extractor changes; its superseded expectations (for example JSON stubs and checksum manifests) are not added again |
 | #3: the extractor manages its helper with `virtctl guestfs` and drops the guestfs Pod fixtures | Helper lifecycle in the extractor; the fixtures are absent | `test_guestfs_lifecycle.py` and `test_recursive_mapping.py` (lifecycle, no adoption of a foreign Pod, cleanup, with mocks; not duplicated here) and `test--removed-paths.py` |
+| #48: adopts the prow-analyzer-style sub-directory `.AI_README.md` | Present. Two of its notes named files this tree does not have (the archived `src/data/trigger-methods.json` and a `vm/` test harness); they are corrected | Not applicable: agent instructions, no behaviour to test |
 
 ### Parity with the lp-chaos BSODdet unit cases
 
@@ -140,7 +152,9 @@ local code.
 - All inputs are built by [`../bsod_fixture/libs/artifacts.py`](../bsod_fixture/libs/artifacts.py) (headers, chunk
   CRCs and ELF program headers only) or read from the shared samples in `../fixtures/`. The exceptions are scripts
   read as text only (never run) to check contracts: the extractor's file map and the producers' run-directory paths
-  (`test--artifacts.py`), and the runner's interface (`test--unit/fixtures/test_BSODdet.py`).
+  (`test--artifacts.py`), and the runner's interface (`test--unit/fixtures/test_BSODdet.py`). `test--live-watch.py`
+  also reads both ini files as text and loads module copies of `live/conftest.py`, `live/watch--BSODdet.py` and
+  `conftest.py`, which it drives with stand-ins only.
 
 ## Fixtures
 
@@ -173,10 +187,11 @@ optional artifact.
 ## Live passive watch (opt-in, outside this suite)
 
 The offline wrapper above never starts the runner: its guard refuses every process. To watch a real test VM, an
-operator runs `fxtBSODdet` from a separate consuming pytest project, as
-[`docs/guide--BSODdet.md`](docs/guide--BSODdet.md) describes. That run only watches. It starts the existing
-`bsod-runner.sh --mode watch`, which runs preflight and then the watcher, injects nothing and waits for a crash that
-happens on its own (see the runner README's [Passive Only](../../src/scripts/bsod-pipeline/README.md#passive-only)).
+operator runs the packaged watch in [`live/`](live/): a variant of the example in
+[`docs/guide--BSODdet.md`](docs/guide--BSODdet.md) that takes the target from the command line and asserts `isPassed`.
+That run only watches. It starts the existing `bsod-runner.sh --mode watch`, which runs preflight and then the
+watcher, injects nothing and waits for a crash that happens on its own (see the runner README's
+[Passive Only](../../src/scripts/bsod-pipeline/README.md#passive-only)).
 
 Before you start:
 
@@ -199,53 +214,57 @@ Before you start:
   - Without such a crash before the deadline, the run fails and the VM is not stopped.
 - **One watch at a time**: no other `Watch()` call, runner or watcher against the same VM, and no parallel test runs.
 
+The package has its own configuration and stays out of every other run:
+
+- [`live/pytest--live.ini`](live/pytest--live.ini) sets the import paths and collects only `watch--*.py`. Used as `-c`
+  with `live/` as the only path, it makes `live/` pytest's root, so this suite's `conftest.py` and its offline guards
+  are not loaded there. Spell both paths the same way, as the example below does.
+- [`live/conftest.py`](live/conftest.py) registers `fxtBSODdet` and configures it, through indirect parametrization,
+  from `--bsod-target <namespace>/<vm>`, `--bsod-evidence-dir <dir>` and, optionally, `--bsod-armed-timeout-sec
+  <seconds>`, typed on the command line. It never takes them from the environment (`PYTEST_ADDOPTS` included) or an
+  ini file; without them, pytest stops with a usage error before collecting anything.
+- [`live/watch--BSODdet.py`](live/watch--BSODdet.py) has one test: it calls `Watch()` once, prints the exit status,
+  `outDir` and `logPath`, and asserts `isPassed`.
+- This suite's `conftest.py` never collects `live/` when pytest walks a directory, so neither the offline wrapper, a
+  run pointed at a parent directory nor CI imports or runs it. A path inside `live/` named explicitly in such a run
+  also loads this suite's guards, which refuse any start. Nothing starts at import or collection, and `Watch()`
+  refuses to start the runner unless `BSOD_DET__FXT__WATCH_TARGET` names exactly the target given with
+  `--bsod-target`.
+
 An example, run from the repository root. The namespace, VM and evidence directory are the guide's example names:
-replace all three, and keep the test's target and `BSOD_DET__FXT__WATCH_TARGET` identical. Each run starts from a new
-consuming project with its own virtualenv and `--basetemp`.
+replace all three, and keep `--bsod-target` and `BSOD_DET__FXT__WATCH_TARGET` identical. Each run uses a new temporary
+directory with its own virtualenv and `--basetemp`.
 
 ```bash
 bsodTestDir="$(pwd)/apps/bsod-detector/test"
 
-# A new consuming project outside the checkout for this run: its own virtualenv, conftest, test and --basetemp.
-projDir="$(mktemp -d)"
-python3 -m venv "${projDir}/venv"
-"${projDir}/venv/bin/python" -m pip install -r "${bsodTestDir}/Pytest/requirements--pytest.txt"
-cat > "${projDir}/conftest.py" <<'EOF'
-pytest_plugins = ('fixtures.BSODdet',)
-EOF
-cat > "${projDir}/test_watch.py" <<'EOF'
-import pytest
-
-
-@pytest.mark.parametrize('fxtBSODdet', [{
-    'ns': 'bsod-test', 'vmName': 'win-test-vm', 'evidenceDir': '/srv/bsod-evidence', 'armedTimeoutSec': 3600,
-}], indirect=True)
-def test_WatchAuthorizedVm(fxtBSODdet):
-    result = fxtBSODdet.bsodDet.Watch()
-    print(f'exitCode={result.exitCode} outDir={result.outDir} logPath={result.logPath}')
-    assert result.isPassed, result.logPath
-EOF
-baseTemp="${projDir}/basetemp"
+# A new temporary directory outside the checkout for this run: its own virtualenv and --basetemp.
+runDir="$(mktemp -d)"
+python3 -m venv "${runDir}/venv"
+"${runDir}/venv/bin/python" -m pip install -r "${bsodTestDir}/Pytest/requirements--pytest.txt"
+baseTemp="${runDir}/basetemp"
 echo "basetemp: ${baseTemp}"
 
 # In a subshell: stop if the evidence directory is missing, not writable or a symlink; otherwise set the operator's
-#   opt-in for the same target and run pytest, whose exit status becomes the subshell's.
+#   opt-in for the same target and run the packaged watch, whose pytest exit status becomes the subshell's.
 (
     [ -d /srv/bsod-evidence ] && [ -w /srv/bsod-evidence ] && [ ! -L /srv/bsod-evidence ] ||
         { echo 'evidence directory /srv/bsod-evidence is missing, not writable or a symlink' >&2; exit 1; }
-    export BSOD_DET__FXT__WATCH_TARGET='bsod-test/win-test-vm' PYTHONDONTWRITEBYTECODE=1 \
-        PYTHONPATH="${bsodTestDir}/Pytest:${bsodTestDir}"
-    exec "${projDir}/venv/bin/python" -m pytest -v -s --rootdir "${projDir}" --basetemp "${baseTemp}" \
-        "${projDir}/test_watch.py"
+    unset PYTEST_ADDOPTS
+    export BSOD_DET__FXT__WATCH_TARGET='bsod-test/win-test-vm' PYTHONDONTWRITEBYTECODE=1
+    exec "${runDir}/venv/bin/python" -m pytest -c "${bsodTestDir}/Pytest/live/pytest--live.ini" \
+        "${bsodTestDir}/Pytest/live" -v -s --basetemp "${baseTemp}" \
+        --bsod-target bsod-test/win-test-vm --bsod-evidence-dir /srv/bsod-evidence
 )
 ```
 
-- `PYTHONPATH` puts both fixture packages on the import path, as the guide requires. `PYTHONDONTWRITEBYTECODE=1` keeps
-  bytecode out of the checkout. The opt-in exists only inside the subshell, for this run.
+- `PYTHONDONTWRITEBYTECODE=1` keeps bytecode out of the checkout, and `unset PYTEST_ADDOPTS` keeps options from the
+  environment out. The opt-in exists only inside the subshell, for this run.
+- To check the command without starting anything, add `--collect-only`: pytest lists the one test and exits.
 - The subshell's exit status is pytest's, or 1 when the evidence directory check stopped it; `echo $?` right after it
   shows the status.
 - Do not reuse a `--basetemp`: pytest empties an existing one when it starts, which deletes the earlier run's runner
-  log. For another run, start again from a new `mktemp -d` project instead of running pytest again in this one.
+  log. For another run, start again from a new `mktemp -d` directory instead of running pytest again in this one.
 - `Watch()` blocks until the runner exits. That covers preflight (bounded by `BSOD_DET__PREFLIGHT__TIMEOUT`, default
   1800 seconds), the watcher's start (`BSOD_DET__READY__TIMEOUT`, default 300 seconds), the armed watch of up to
   `armedTimeoutSec` and, after a crash, the capture and offline extraction; the fixture's `timeoutSec` bounds the whole
@@ -253,7 +272,8 @@ echo "basetemp: ${baseTemp}"
   then asks its runner to stop (the guide's [Lifecycle and Results](docs/guide--BSODdet.md#lifecycle-and-results)).
 
 To follow the run, open a second terminal and set `baseTemp` to the path the first one printed. The runner log
-(`logPath`) holds the runner's and the watcher's output, together with their shell trace:
+(`logPath`, `bsod-runner--<n>.log` in the test's directory under `--basetemp`) holds the runner's and the watcher's
+output, together with their shell trace:
 
 ```bash
 baseTemp='<the basetemp path printed above>'
@@ -276,7 +296,7 @@ tail -F "/srv/bsod-evidence/${runId}/watcher.log"
 | A trace line containing `preflight-rhov: ERROR: [<phase>] ...`, then `bsod-runner: ERROR: preflight failed with status N` | Preflight refused a check. Nothing was armed and the VM was not stopped; `Watch()` returns with `summary` `None`. |
 | `preflight passed; preparing watcher for <ns>/<vm> (run=<runId>, ...)` | Preflight passed. The watcher is starting but is not armed yet. |
 | `bridge--host-guest.py ping and event watch healthy; watcher armed` | The watcher's own readiness line. |
-| `bsod-runner: watcher armed for <ns>/<vm> (run <runId>).`, then `bsod-runner: watching passively; nothing is injected. ...` | Verified armed: the runner read this run's ID from the watcher's readiness file. The watcher is armed and observing the guest for a crash that happens on its own. A started test or a passed preflight does not mean the watcher is armed. |
+| `bsod-runner: watcher armed for <ns>/<vm> (run <runId>).`, then `bsod-runner: watching passively; nothing is injected. ...` | Verified armed: the runner read this run's ID from the watcher's readiness marker, `<evidence directory>/<runId>/watcher-ready` (see [`watcher-ready`](../../README.md#watcher-ready-42-b)). The watcher is armed and observing the guest for a crash that happens on its own. A started test or a passed preflight does not mean the watcher is armed. |
 | No new lines | Normal while armed: the watcher pings the guest every 5 seconds and logs only `missed ping <n>/<m> (domstate=...)`. Silence alone does not establish a hang. |
 | `ERROR [detection]: armed observation phase exceeded <N>s without a crash`, then `bsod-runner: ERROR: watcher/recovery pipeline failed with status 1; ...` | No crash happened on its own before the deadline: exit status 1, `isPassed` false, and the VM is not stopped. |
 | `dump progress: <status> (<reason>, writes=<bytes>)` | Logged only after a crash was detected, and only while disk statistics are available: the guest writing its dump to disk. |
@@ -297,5 +317,7 @@ tail -F "/srv/bsod-evidence/${runId}/watcher.log"
 - Naming follows the team Best Practices: test files `test--<area>.py` (fixture unit tests
   `test--unit/fixtures/test_<Fixture>.py`, as in lp-chaos), tests `test_<Subject>_<ExpectedBehavior>`,
   fixtures `fxt<Name>`, helper functions in PascalCase, variables in camelCase, single-quoted strings.
+- [`live/`](live/) holds only the opt-in live watch, with its own `pytest--live.ini`; `conftest.py` here never
+  collects it. Offline tests do not go there.
 - New tests use synthetic inputs and the fixtures above. Do not add tests that need a cluster, VM, guest, network,
   credentials or a real dump, or that start any process.
