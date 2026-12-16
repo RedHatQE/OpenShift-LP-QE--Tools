@@ -199,7 +199,8 @@ while IFS= read -r sig; do
                 }
             ] |
             {id: $id, count: length, relatedBugCheck: (if $related == "" then null else $related end), matches: .}
-        ' 1>> "${signalRecords}"
+        ' 1>> "${signalRecords}" \
+    || { echo "${scrName%.sh}: failed to write signal record for ${id}" >&2; exit 1; }
 done 0< <(jq -c '.kernelLogSignals[]' "${signalsFile}")
 splitLock="$(jq -s 'any(.[]; .id == "split-lock-trap" and .count > 0)' "${signalRecords}")"
 
@@ -244,7 +245,8 @@ if [ -n "${domainXml}" ]; then
             --arg r "${risk}" \
             --argjson p "${present}" \
             '{name: $n, state: $s, risk: $r, present: $p}' \
-            1>> "${featureRecords}"
+            1>> "${featureRecords}" \
+        || { echo "${scrName%.sh}: failed to write feature record for ${name}" >&2; exit 1; }
     done 0< <(jq -c '.hypervEnlightenments[]' "${signalsFile}")
 
     tlbState="$(jq -rs '.[] | select(.name=="tlbflush") | .state' "${featureRecords}")"
