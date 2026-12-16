@@ -14,14 +14,63 @@ This suite is separate from [`../run-tests.sh`](../run-tests.sh), which runs the
 run this one. This suite collects the `test--*.py` files in this directory and the fixture unit tests
 `test--unit/fixtures/test_<Fixture>.py`, never the lower-case `test_*.py` unittest modules next to this directory.
 
+## Paths
+
+From the repository root:
+
+| Path | Role |
+|---|---|
+| `apps/bsod-detector/test/Pytest/setup--fxt--BSODdet.sh.0` | Optional checkout-local virtualenv for this suite (see [Setup](#setup)) |
+| `apps/bsod-detector/test/Pytest/requirements--pytest.txt` | pytest, the suite's only test-only dependency |
+| `apps/bsod-detector/test/Pytest/run-tests--pytest.sh` | Offline suite runner |
+| `apps/bsod-detector/test/Pytest/pytest--offline.ini` | Offline suite configuration |
+| `apps/bsod-detector/test/Pytest/conftest.py` | Offline suite only: adds the import paths, registers every `fxt*` fixture of `FIXTURE_MODULES` (`fxtBSODdet` included) and never collects `live/` |
+| `apps/bsod-detector/test/Pytest/live/pytest--live.ini` | Live watch configuration; with it, `live/` is pytest's root |
+| `apps/bsod-detector/test/Pytest/live/conftest.py` | Live watch only: registers `fxtBSODdet` and takes its `--bsod-*` options; the offline guards are not loaded there |
+| `apps/bsod-detector/test/Pytest/fixtures/BSODdet.py` | The one definition of `fxtBSODdet`, registered by both conftest files |
+
+`conftest.py` and `live/conftest.py` are the tool's only conftest files, and each registers the fixtures for its own
+root: neither imports the other, and no `pytest_plugins` list or `-p` plugin option is used (`test--setup.py` checks
+this).
+
 ## Setup
 
-- Python 3.10 or later with pytest (the only test-only dependency):
-  ```bash
-  python3 -m venv /tmp/bsod-detector-pytest
-  . /tmp/bsod-detector-pytest/bin/activate
-  pip install -r apps/bsod-detector/test/Pytest/requirements--pytest.txt
-  ```
+Python 3.10 or later with pytest (the only test-only dependency). Either let the setup script prepare a virtualenv in
+this checkout:
+
+```bash
+bash apps/bsod-detector/test/Pytest/setup--fxt--BSODdet.sh.0
+. apps/bsod-detector/test/Pytest/.venv/bin/activate
+```
+
+or make one yourself:
+
+```bash
+python3 -m venv /tmp/bsod-detector-pytest
+. /tmp/bsod-detector-pytest/bin/activate
+pip install -r apps/bsod-detector/test/Pytest/requirements--pytest.txt
+```
+
+The setup script ([`setup--fxt--BSODdet.sh.0`](setup--fxt--BSODdet.sh.0); `-h` shows its usage):
+
+- creates the virtualenv `apps/bsod-detector/test/Pytest/.venv` (git-ignored) with `python3 -m venv`, or reuses a
+  complete one that is already there, and installs `requirements--pytest.txt` into it with pip from your configured
+  package index;
+- then lists each test file of this suite with its number of tests (`run-tests--pytest.sh --collect-only -qq`, run by
+  the virtualenv's Python); no test runs;
+- takes no argument but `-h` or `--help` and needs no root. It deletes nothing, and in the checkout it writes only
+  `.venv`; pip also uses its usual user cache and temporary files. A `.venv` that is a symlink or not a complete
+  virtualenv (`pyvenv.cfg`, `bin/python` and `bin/activate`, which `venv` writes last) is refused and left as it is, so
+  delete it yourself to start over;
+- contacts no cluster, downloads or copies no detector (the suite uses the scripts of this checkout) and starts neither
+  `bsod-runner.sh` nor the [live watch](#live-passive-watch-opt-in-outside-this-suite), whose terminal 1 makes its own
+  virtualenv for every run and does not use `.venv`.
+
+Its name, `.0` suffix included, is that of the setup script in public redhat-chaos/lp-chaos pull request #16 (commit
+`5631973`), whose `setup.sh` runs only `setup--fxt--*.sh` files: the suffix keeps the script out of such a loop, so it
+runs only when called by name. Unlike that script, it installs no detector. Its behaviour is tested with stand-ins (no
+pip, network or cluster) in [`../test-pytest-setup.bats`](../test-pytest-setup.bats), which `../run-tests.sh` runs, and
+its text in `test--setup.py`.
 
 ## Run
 
@@ -71,7 +120,8 @@ Arguments after the script name go to pytest:
 | `test--live-watch.py` | The opt-in live watch package in `live/`, read as text or loaded as module copies and driven by stand-ins: never collected by this suite or a run pointed at a parent directory, its own configuration and a file name no other collector uses, only the fixture, three command-line options and three hooks, the target and evidence directory taken only from options typed on the command line (missing, malformed or untyped values refused, before collection too), indirect parametrization of the fixture only, and one `Watch()` call whose result the test asserts |
 | `test--guest-configuration.py` | `configure--OS.ps1` and `validate-crash-settings.ps1`, read as text only (no PowerShell runs): `configure--OS.ps1`'s CrashControl values and types, registry keys, page-file rule and removed values agree with `crash-control.json` and the validator's rules; its documented task bits and JSON result; it never restarts Windows. Both scripts are ASCII. The validator's documented parameters, result fields, issue names and failure shape match its code, its result carries the values preflight accepts, and the fixed page-file entry `configure--OS.ps1` writes is the one it accepts under the documented policy |
 | `test--extraction.py` | `extract--guest-os--crash-info.sh`, read as text only: the Stopped check comes before the `virtctl guestfs` helper, and every guestfish call opens the disk read-only with an allow-listed command set |
-| `test--removed-paths.py` | Paths removed by merged base pull requests stay removed, and no current code, test or data file refers to them |
+| `test--removed-paths.py` | Paths removed by merged base pull requests stay removed, and no current code, test or data file refers to them (hidden directories such as the setup's `.venv` are skipped) |
+| `test--setup.py` | `setup--fxt--BSODdet.sh.0`, read as text only (it never runs here): its shell options and arguments; `python3 -m venv` only where no `.venv` exists, and pip installing only `requirements--pytest.txt` (named index packages only, no path, URL or editable install) into that git-ignored `.venv`; besides those, only `run-tests--pytest.sh --collect-only -qq`; no cluster, download, version-control, privilege, container, deletion or permission command and no `bsod-runner.sh`, watcher or live watch. The tool's conftest files, parsed: exactly the two above, one definition per registered fixture, no `pytest_plugins` and no `-p` plugin option in either ini file, neither imports the other. This README names their exact paths, and the live terminals keep their own virtualenv |
 
 ### Coverage of merged base pull requests
 
@@ -110,10 +160,11 @@ fixture's contract.
 | `test_FxtBSODdet_UsesDefaultsWithoutParametrization` | Existing: `test_FxtBSODdet_IsRegisteredAndItsSetupStartsNothing` |
 
 Of that pull request's other files, the fixture and its guide correspond to `fixtures/BSODdet.py` and
-`docs/guide--BSODdet.md` (the same relative names), and its `conftest.py` registration to `FIXTURE_MODULES`. Not carried
-over: the setup script that downloads and installs the detector (this fixture uses the scripts of this checkout), and
-its CLI, VM, Krkn and ODF fixture, Krkn setup, roadmap and repository documentation changes, which are unrelated to this
-tool.
+`docs/guide--BSODdet.md` (the same relative names), and its `conftest.py` registration to `FIXTURE_MODULES`. Its
+`setup--fxt--BSODdet.sh.0`, which downloads and installs the detector, gives only its name to this suite's setup
+script, which prepares the checkout-local virtualenv (see [Setup](#setup)); this fixture uses the scripts of this
+checkout. Not carried over: its CLI, VM, Krkn and ODF fixture, Krkn setup, roadmap and repository documentation
+changes, which are unrelated to this tool.
 
 ## Isolation
 
@@ -154,7 +205,9 @@ local code.
   read as text only (never run) to check contracts: the extractor's file map and the producers' run-directory paths
   (`test--artifacts.py`), and the runner's interface (`test--unit/fixtures/test_BSODdet.py`). `test--live-watch.py`
   also reads both ini files as text and loads module copies of `live/conftest.py`, `live/watch--BSODdet.py` and
-  `conftest.py`, which it drives with stand-ins only.
+  `conftest.py`, which it drives with stand-ins only. `test--setup.py` reads the setup script,
+  `requirements--pytest.txt`, both ini files, the tool's `.gitignore` and this README as text, and parses the Python
+  files of the tool's `test/` directory without running them.
 
 ## Fixtures
 
@@ -456,5 +509,8 @@ stays with the evidence.
   fixtures `fxt<Name>`, helper functions in PascalCase, variables in camelCase, single-quoted strings.
 - [`live/`](live/) holds only the opt-in live watch, with its own `pytest--live.ini`; `conftest.py` here never
   collects it. Offline tests do not go there.
+- [`setup--fxt--BSODdet.sh.0`](setup--fxt--BSODdet.sh.0) only prepares `.venv` from `requirements--pytest.txt`. Keep it
+  that way: no download or copy of the detector, no cluster call or crash tooling, and no start of `bsod-runner.sh`,
+  the watcher or the live watch.
 - New tests use synthetic inputs and the fixtures above. Do not add tests that need a cluster, VM, guest, network,
   credentials or a real dump, or that start any process.

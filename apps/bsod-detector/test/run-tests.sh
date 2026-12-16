@@ -30,4 +30,5 @@ bats \
   "${testDir}/test-cross-references.bats" \
   "${testDir}/test-host-signals.bats" \
   "${testDir}/test-json-validation.bats" \
+  "${testDir}/test-pytest-setup.bats" \
   "${testDir}/test-rhov-reliability.bats"

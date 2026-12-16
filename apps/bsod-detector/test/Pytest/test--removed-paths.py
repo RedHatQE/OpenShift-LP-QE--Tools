@@ -35,10 +35,12 @@ def test_RemovedPath_StaysRemoved(pullRequest, path):
 
 def test_RemovedPath_IsNotReferencedByCurrentCodeTestsOrData():
     thisFile = __file__.rsplit('/', 1)[-1]
+    # Hidden directories (the setup's git-ignored test/Pytest/.venv, tool caches) hold no current code.
     references = sorted(
         f'{path.relative_to(APP_DIR)}: {name}'
         for path in APP_DIR.rglob('*')
         if path.is_file() and not path.is_symlink() and path.suffix in CODE_SUFFIXES and path.name != thisFile
+        and not any(part.startswith('.') for part in path.relative_to(APP_DIR).parts[:-1])
         for name in REMOVED_NAMES if name in path.read_text(encoding='utf-8', errors='replace')
     )
     assert references == []

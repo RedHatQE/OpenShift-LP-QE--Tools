@@ -935,10 +935,13 @@ apps/bsod-detector/
     ├── bsod_fixture/libs/                     # Pytest fixture libraries (offline suite and live watch)
     └── Pytest/
         ├── README.md                          # Offline pytest suite; opt-in live watch in two terminals
+        ├── setup--fxt--BSODdet.sh.0           # Optional checkout-local .venv with requirements--pytest.txt
         ├── run-tests--pytest.sh               # Offline pytest suite runner
+        ├── conftest.py                        # Offline suite: fixture registration and guards; never collects live/
         ├── fixtures/BSODdet.py                # Opt-in fxtBSODdet fixture
         ├── docs/guide--BSODdet.md             # Fixture guide
         └── live/                              # Opt-in live passive watch, never collected offline
+            └── conftest.py                    # Live watch only: fxtBSODdet and its command-line options
 ```
 
 ---
