@@ -66,69 +66,77 @@ else
     warnings+=('journalctl not available; try --dmesg')
 fi
 
-typeset signalResults='[]' splitLock=false
-typeset sig='' id='' pattern='' related='' matches='' line=''
+jq -e '.kernelLogSignals | type == "array"' "${signalsFile}" >/dev/null || {
+    echo "${scrName%.sh}: host-signals.json: invalid .kernelLogSignals (not an array)" >&2
+    exit 1
+}
+jq -e '.hypervEnlightenments | type == "array"' "${signalsFile}" >/dev/null || {
+    echo "${scrName%.sh}: host-signals.json: invalid .hypervEnlightenments (not an array)" >&2
+    exit 1
+}
+typeset signalResultsFile=''; signalResultsFile="$(mktemp)"
+printf '[]' > "${signalResultsFile}"
+typeset sig='' id='' pattern='' related='' line=''
 typeset kvmThread='' trapAddr='' addrSpace=''
 typeset -i count=0
+typeset splitLock=false
 
 while IFS= read -r sig; do
     id="$(jq -r '.id' <<<"${sig}")"
     pattern="$(jq -r '.pattern' <<<"${sig}")"
     related="$(jq -r '.relatedBugCheck // empty' <<<"${sig}")"
-    matches='[]'
     count=0
+    typeset matchesFile=''; matchesFile="$(mktemp)"
+    printf '[]' > "${matchesFile}"
 
     if [ -n "${kernelLog}" ]; then
-        while IFS= read -r line; do
-            [ -n "${line}" ] || continue
-            kvmThread="$(grep -oPm1 'CPU\s+\d+/KVM/\d+' <<<"${line}" || true)"
-            trapAddr="$(grep -oPm1 'address:\s*\K0x[0-9a-fA-F]+' <<<"${line}" || true)"
-            addrSpace='unknown'
-            if [ -n "${trapAddr}" ]; then
-                # Windows kernel space = 0xfffff8…; anything else treated as user/other.
-                if [[ "${trapAddr}" == 0xfffff8* ]]; then
-                    addrSpace='kernel'
-                else
-                    addrSpace='user'
+        typeset grepOut='' grepStatus=0
+        grepOut="$(grep -P "${pattern}" <<<"${kernelLog}" 2>&1)" || grepStatus=$?
+        if ((grepStatus == 2)); then
+            echo "${scrName%.sh}: invalid PCRE pattern for signal ${id}: ${pattern}: ${grepOut}" >&2
+            rm -f "${matchesFile}" "${signalResultsFile}"
+            exit 1
+        fi
+        if ((grepStatus == 0)); then
+            while IFS= read -r line; do
+                [ -n "${line}" ] || continue
+                kvmThread="$(grep -oPm1 'CPU\s+\d+/KVM/\d+' <<<"${line}" || true)"
+                trapAddr="$(grep -oPm1 'address:\s*\K0x[0-9a-fA-F]+' <<<"${line}" || true)"
+                addrSpace='unknown'
+                if [ -n "${trapAddr}" ]; then
+                    if [[ "${trapAddr}" == 0xfffff8* ]]; then
+                        addrSpace='kernel'
+                    else
+                        addrSpace='user'
+                    fi
                 fi
-            fi
-            matches="$(
                 jq \
                     --arg raw "${line}" \
                     --arg t "${kvmThread}" \
                     --arg a "${trapAddr}" \
                     --arg s "${addrSpace}" \
-                    '. + [{
-                        raw: $raw,
-                        kvmThread: (if $t == "" then null else $t end),
-                        trapAddress: (if $a == "" then null else $a end),
-                        addressSpace: $s
-                    }]' \
-                    <<<"${matches}"
-            )"
-            count=$((count + 1))
-        done 0< <(grep -P "${pattern}" <<<"${kernelLog}" 2> /dev/null || true)
+                    '. + [{raw:$raw,kvmThread:(if $t=="" then null else $t end),trapAddress:(if $a=="" then null else $a end),addressSpace:$s}]' \
+                    "${matchesFile}" > "${matchesFile}.tmp" && mv "${matchesFile}.tmp" "${matchesFile}"
+                count=$((count + 1))
+            done <<<"${grepOut}"
+        fi
     fi
 
     if [ "${id}" = 'split-lock-trap' ] && ((count > 0)); then
         splitLock=true
     fi
 
-    signalResults="$(
-        jq \
-            --arg id "${id}" \
-            --argjson matches "${matches}" \
-            --argjson count "${count}" \
-            --arg related "${related}" \
-            '. + [{
-                id: $id,
-                count: $count,
-                relatedBugCheck: (if $related == "" then null else $related end),
-                matches: $matches
-            }]' \
-            <<<"${signalResults}"
-    )"
+    jq \
+        --arg id "${id}" \
+        --slurpfile matches "${matchesFile}" \
+        --argjson count "${count}" \
+        --arg related "${related}" \
+        '. + [{id:$id,count:$count,relatedBugCheck:(if $related=="" then null else $related end),matches:$matches[0]}]' \
+        "${signalResultsFile}" > "${signalResultsFile}.tmp" && mv "${signalResultsFile}.tmp" "${signalResultsFile}"
+    rm -f "${matchesFile}"
 done 0< <(jq -c '.kernelLogSignals[]' "${signalsFile}")
+typeset signalResults=''; signalResults="$(cat "${signalResultsFile}")"
+rm -f "${signalResultsFile}"
 
 typeset hypervFeatures='[]' mitigationApplied=false hypervInspected=false
 typeset domainXml='' feat='' name='' risk='' elem='' state=''

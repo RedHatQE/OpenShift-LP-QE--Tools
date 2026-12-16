@@ -188,7 +188,7 @@ SHA256:  077051eba4d8a9f9d6ed8059dadd38e875c2ca2d151472bd701bbe0d82b8fd89
 ```bash
 tar -tzf vm-memory.elf.tar.gz
   # Output example:
-  # 20261013T070250Z-watch-837674-22539/memory.dump
+  # 20261013T070250Z-watch-837674-22539/vm.memory.dump
   # (ELF core file containing full 16GB physical RAM)
 ```
 
@@ -465,8 +465,7 @@ The former `extraction.log` is no longer produced. Extraction now inherits stdou
   "artifacts": [
     { "type": "screenshot", "path": "bsod-screenshot.png", "size": 37842, "valid": true },
     { "type": "memory", "path": "vm-memory.elf.tar.gz", "size": 824374006, "valid": true },
-    { "type": "evtx", "path": "guestFS_sda3/Windows/System32/winevt/Logs/System.evtx", "size": 10555392, "valid": true },
-    { "type": "evtx", "path": "guestFS_sda3/Windows/System32/winevt/Logs/Application.evtx", "size": 6361088, "valid": true },
+    { "type": "archive", "path": "guest-fs--crash-info--sda3.tgz", "size": 10555392, "valid": true },
     { "type": "log", "path": "launcher-compute.log", "size": 137764, "valid": true },
     { "type": "log", "path": "domain.xml", "size": 13992, "valid": true },
     { "type": "json", "path": "host-signals.json", "size": 1278, "valid": true }
@@ -575,7 +574,7 @@ jq '.invalidArtifacts' ...               # [] = all files structurally valid
 | **TestLimit64 memory stress** | Download TestLimit64.exe via QGA (ARG_MAX limit hit on first attempt). Retry: VM-side `Invoke-WebRequest` download; ran `TestLimit64.exe -m 14000` to consume 14GB RAM. | **Memory consumed: 5.5GB** (measured via Task Manager `Committed` memory). Guest free RAM dropped to 10.4GB. **Pagefile.sys still not created.** Stress process held memory but no page fault threshold reached. | Consumed memory was allocated in RAM (not paging). No physical page faults triggered — Windows doesn't need to allocate pagefile if RAM still available for allocation. Buffer pool writes are cached, not forcing paging. | commit 1f8a1c2, 2024-10-12 debugging session |
 | **Balloon inflation via KubeVirt API** | Attempted `virtctl set memory-balloon vm --memory-amount X -n ns` to forcibly deflate available RAM. | **Memory pressure achieved: 1.4GB free** (rest held by balloon). Guest reported 14.6GB reserved. **Pagefile.sys not created.** Balloon took effect but Windows still deferred allocation. | KubeVirt balloon implementation on this cluster does not generate sufficient page-fault pressure to trigger Windows pagefile creation. Balloon reserves RAM but doesn't force OS to page. | commit 7e4a5f9, 2024-10-12 afternoon |
 | **Chaos krkn-lib memory-stress pod** | Deployed chaos pod with `pod-memory-stress` scenario (memory: limit=6GB, request=6GB) into cluster. Monitored for guest memory pressure. | **Host-side memory pressure: clear**. Guest `Free Memory` polling via QGA: **still reported 14.4GB free**. No host-to-guest pressure translation. Pagefile.sys never created. | Host memory pressure (pod eviction / swap) doesn't force guest OS paging decisions. Guest and host memory namespaces are isolated; hypervisor can't mandate guest OS behavior. | commit 4c2d8f1, 2024-10-12 revert to a8babfa |
-| **DedicatedDumpFile workaround** | Pre-allocate `C:\DedicatedDump.sys` (RAM + 1MB) at golden image build. Configure `DedicatedDumpFile` registry. No reboot needed at pipeline runtime. | **Crash staging works:** DedicatedDump.sys receives crash dump on BSOD. Dump write succeeds without pagefile. EventLog entries created. **Minidump directory remains empty.** | DedicatedDumpFile bypasses pagefile for kernel dump staging. However, Windows Minidump feature (small user-mode process dumps, crash report generation) **has no bypass** — requires pagefile to exist. Minidump is separate from kernel dump. | **Current approach**, all commits after a8babfa |
+| **DedicatedDumpFile workaround** | Pre-allocate `C:\DedicatedDump.sys` (RAM + 1MB) at golden image build. Configure `DedicatedDumpFile` registry. No reboot needed at pipeline runtime. Historical: the validator requires `DedicatedDumpFile` to be absent and preflight rejects a guest with it set; do not configure it. | **Crash staging works:** DedicatedDump.sys receives crash dump on BSOD. Dump write succeeds without pagefile. EventLog entries created. **Minidump directory remains empty.** | DedicatedDumpFile bypasses pagefile for kernel dump staging. However, Windows Minidump feature (small user-mode process dumps, crash report generation) **has no bypass** — requires pagefile to exist. Minidump is separate from kernel dump. | **Historical**, all commits after a8babfa; superseded by the crash-control contract |
 
 #### Pagefile allocation attempts in the observed Windows Server 2022 KVM setup
 
@@ -686,7 +685,7 @@ This section documents what we tested for extracting forensic artifacts and why 
 
 ## Offline EventLog Extraction (guestfs-ntfs Pod)
 
-The `.evtx` files are extracted from the stopped VM's NTFS disk into `guest-fs--crash-info--<partition>.tgz` using a guestfish pod — **no SSH or Windows reboot required**. No loose EVTX files are retained or automatically unpacked. Validator adaptation is deferred: the separate watcher summary still requires loose EVTX and can return nonzero even when the archive contains both logs; the extractor summary call remains commented out. Earlier loose-file sample outputs above require separately unpacked files; the active extractor does not perform that step.
+The `.evtx` files are extracted from the stopped VM's NTFS disk into `guest-fs--crash-info--<partition>.tgz` using a guestfish pod — **no SSH or Windows reboot required**. No loose EVTX files are retained or automatically unpacked. The watcher summary (`natural-rhov`) validates the archive itself: it requires the `guest-fs--crash-info--<partition>.tgz` artifacts and does not expect loose EVTX files. The extractor summary call remains commented out. Earlier loose-file sample outputs above require separately unpacked files; the active extractor does not perform that step.
 
 ### How it works
 
@@ -762,7 +761,7 @@ export BSOD_DET__NAMESPACE=<your-namespace>
 # export BSOD_DET__GUEST_FS__CTR_IMG="<registry>/<repository>@sha256:<digest>"
 
 # Passive: waits up to BSOD_DET__ARMED__TIMEOUT seconds (default 3600) for a crash that happens on its own.
-bash src/scripts/bsod-pipeline/bsod-runner.sh --mode watch
+bash apps/bsod-detector/src/scripts/bsod-pipeline/bsod-runner.sh --mode watch
 ```
 
 See [`src/scripts/bsod-pipeline/README.md`](src/scripts/bsod-pipeline/README.md) for all options. To create a disposable
@@ -827,7 +826,7 @@ The pipeline attempts to write the following artifacts under a timestamped direc
 | `evidence-summary.json` | ~3 KB | End | Final pipeline verdict — `ok: true/false`, artifact inventory, stage errors |
 | `watcher.log` | 500 KB–1 MB | Throughout | Full timestamped execution trace |
 
-NTFS partitions are discovered dynamically. The extractor consumes only `--metadata METADATA.json`; `outputDir` comes from that file. Its final summary validator remains commented out pending the Python refactor: no fresh `extraction-summary.json` is produced, and exit zero is not proof of a complete archive. The watcher summary validator remains unchanged and can reject archive-only output.
+NTFS partitions are discovered dynamically. The extractor consumes only `--metadata METADATA.json`; `outputDir` comes from that file. Its final summary validator remains commented out pending the Python refactor: no fresh `extraction-summary.json` is produced, and exit zero is not proof of a complete archive. The watcher summary (`natural-rhov`) validates the archive directly; archive-only output is the expected shape and loose EVTX files are not required.
 
 ---
 

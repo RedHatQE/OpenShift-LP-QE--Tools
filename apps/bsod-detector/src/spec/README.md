@@ -27,10 +27,10 @@ Changes from that source:
 ## Prerequisites
 
 - OpenShift Virtualization (KubeVirt) whose `VirtualMachine` API has `domain.devices.panicDevices`, and CDI.
-- A storage class that provides Block-mode volumes and CSI cloning. The detector's preflight also requires a
+- A storage class that provides Block-mode volumes and CSI cloning with `volumeBindingMode: Immediate`. The detector's preflight also requires a
   VolumeSnapshot class whose driver matches this storage class's provisioner (default
   `ocs-storagecluster-rbdplugin-snapclass`); see
-  [`../scripts/bsod-pipeline/README.md`](../scripts/bsod-pipeline/README.md).
+  [`../scripts/bsod-pipeline/README.md`](../scripts/bsod-pipeline/README.md). A `WaitForFirstConsumer` class leaves the DataVolumes unbound (CDI v1.60.5 `storage.usePopulator: "true"` does not bypass this), so the `oc wait --for=condition=Ready=True` steps below time out; use an Immediate class or arrange immediate binding before waiting.
 - A Windows golden image in an S3 bucket, prepared with `configure--OS.ps1` (see [Golden image](#golden-image)).
 - Least-privilege, read-only credentials for that image, provisioned by your organization and kept in a Secret in the
   same namespace (see [S3 credentials](#s3-credentials)).
@@ -85,7 +85,7 @@ Example values (adjust to your cluster):
 ```bash
 export NAMESPACE=bsod-detector VM_NAME=win-bsod-vm SOURCE_DV=win-golden-dv
 export SOURCE_DV_SIZE=200Gi STORAGE_SIZE=200Gi STORAGE_CLASS=ocs-storagecluster-ceph-rbd-virtualization
-export S3_IMAGE_URL='https://<bucket>.s3.<region>.amazonaws.com/<path>/windows-golden.qcow2'
+export S3_IMAGE_URL='https://s3.<region>.amazonaws.com/<bucket>/<path>/windows-golden.qcow2'
 export S3_SECRET_REF=s3-credentials
 export CPU_CORES=8 CPU_SOCKETS=1 CPU_THREADS=1 VM_MEMORY=16Gi
 # Substitute only these names, so no other `$` text in a manifest is ever expanded.

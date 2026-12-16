@@ -47,7 +47,7 @@ def LiveWatchCfg(config) -> dict:
         raise pytest.UsageError(f'{TARGET_OPTION} must be <namespace>/<vm> (got: {target!r})')
     cfg = {'ns': ns, 'vmName': vmName, 'evidenceDir': evidenceDir}
     armedTimeoutSec = config.getoption(ARMED_TIMEOUT_OPTION)
-    if armedTimeoutSec is not None:
+    if armedTimeoutSec is not None and IsTyped(args, ARMED_TIMEOUT_OPTION):
         cfg['armedTimeoutSec'] = armedTimeoutSec
     return cfg
 

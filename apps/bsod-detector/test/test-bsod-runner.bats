@@ -86,7 +86,7 @@ case "$1 ${2:-}" in
           case "$(<"$CALL_LOG.last-exec")" in
             validator)
               out='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,'
-              out+='"current":{"AutoReboot":0},"pageFile":{"adequate":true}}' ;;
+              out+='"current":{"AutoReboot":0},"pageFile":{"configured":"C:\\pagefile.sys 2048 4096","adequate":true}}' ;;
             paths) out='{"windows":true,"dumpParent":true}' ;;
             inventory) out='[]' ;;
           esac
@@ -136,10 +136,10 @@ MakeStubTree() {
   cat > "$stubHost/preflight-rhov.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+trap 'printf "preflight TERM\n" >> "$CALL_LOG"; exit 143' TERM
 printf 'preflight %s\n' "$*" >> "$CALL_LOG"
 printf 'preflight-image %s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" >> "$CALL_LOG"
 printf 'preflight-legacy %s %s\n' "${BSOD_DET__RECOVERY__IMAGE-<unset>}" "${BSOD_DET__GUESTFS__NTFS_IMAGE-<unset>}" >> "$CALL_LOG"
-trap 'printf "preflight TERM\n" >> "$CALL_LOG"; exit 143' TERM
 metadata=''; run=''
 while (($#)); do
   case "$1" in

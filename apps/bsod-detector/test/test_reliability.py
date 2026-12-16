@@ -34,7 +34,8 @@ def PngBytes():
     def Chunk(kind, payload):
         return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xFFFFFFFF)
 
-    return b'\x89PNG\r\n\x1a\n' + Chunk(b'IHDR', struct.pack('>II5B', 1, 1, 8, 2, 0, 0, 0)) + Chunk(b'IEND', b'')
+    scanline = b'\x00' + bytes(3)
+    return b'\x89PNG\r\n\x1a\n' + Chunk(b'IHDR', struct.pack('>II5B', 1, 1, 8, 2, 0, 0, 0)) + Chunk(b'IDAT', zlib.compress(scanline)) + Chunk(b'IEND', b'')
 
 
 def ElfBytes():

@@ -19,14 +19,16 @@ PAGEDU64_HEADER_SIZE = 0x2000
 
 
 def PngBytes(width: int = 1, height: int = 1, isCrcCorrupt: bool = False) -> bytes:
-    '''A minimal PNG: signature, one IHDR chunk and IEND, with real chunk CRCs unless `isCrcCorrupt`.'''
+    '''A minimal PNG: signature, one IHDR chunk, one IDAT chunk and IEND, with real chunk CRCs unless `isCrcCorrupt`.'''
     def Chunk(kind: bytes, payload: bytes) -> bytes:
         crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
         return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', crc)
     ihdr = Chunk(b'IHDR', struct.pack('>II5B', width, height, 8, 2, 0, 0, 0))
+    scanline = b'\x00' + bytes(3 * max(width, 1) * max(height, 1))
+    idat = Chunk(b'IDAT', zlib.compress(scanline))
     if isCrcCorrupt:
         ihdr = ihdr[:-1] + bytes([ihdr[-1] ^ 0xFF])
-    return b'\x89PNG\r\n\x1a\n' + ihdr + Chunk(b'IEND', b'')
+    return b'\x89PNG\r\n\x1a\n' + ihdr + idat + Chunk(b'IEND', b'')
 
 
 def Pagedu64Bytes(*, size: int = PAGEDU64_HEADER_SIZE, signature: bytes = b'PAGEDU64') -> bytes:

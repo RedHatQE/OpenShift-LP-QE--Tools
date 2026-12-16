@@ -146,8 +146,14 @@ if [ -z "${evidenceRoot}" ]; then
         Die "watch mode needs an absolute HOME for its default evidence directory, or set BSOD_DET__EVIDENCE__DIR (got HOME: '${HOME:-}')"
     evidenceRoot="${HOME%/}/bsod-evidence"; isEvidenceCreatable=1
 fi
-# Without trailing slashes, the symlink test below checks the link itself rather than its target.
-while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
+# Without trailing slashes or `/.` components, the symlink test below checks the link itself rather than its target.
+while [[ "${evidenceRoot}" == ?*/ ]] || [[ "${evidenceRoot}" == ?*/. ]]; do
+    if [[ "${evidenceRoot}" == ?*/ ]]; then
+        evidenceRoot="${evidenceRoot%/}"
+    else
+        evidenceRoot="${evidenceRoot%/.}"
+    fi
+done
 
 # Everything below up to `mkdir` fails closed before any file, cluster or guest change.
 [[ "${vm}" =~ ${dnsLabelRe} && "${ns}" =~ ${dnsLabelRe} ]] ||

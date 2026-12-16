@@ -5,7 +5,7 @@
 # Setup, selection and the isolation rules: README.md next to this script.
 set -euxo pipefail; shopt -s inherit_errexit
 
-typeset suiteDir=''; suiteDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+typeset suiteDir=''; suiteDir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 python3 -c 'import pytest' || { echo 'ERROR: pytest is not installed; see requirements--pytest.txt' >&2; exit 1; }
 

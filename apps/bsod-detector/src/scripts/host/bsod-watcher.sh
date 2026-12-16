@@ -70,6 +70,7 @@ typeset progressPid=''              # Background dump progress monitor.
 typeset -i isMemoryAssociated=0     # A KubeVirt memory dump is associated with the VM; removed on exit.
 typeset createdExport=''            # VirtualMachineExport this run created, and the UID the API server assigned to it:
 typeset createdExportUid=''         # the only export the run ever deletes (see DeleteCreatedExport).
+typeset downloadPid=''              # PID of the running virtctl vmexport download, if any.
 
 # ==== Common helpers ====
 function Die () { echo "bsod-watcher: ERROR: $*" >&2; exit 1; }
@@ -103,6 +104,14 @@ function Fatal () {
     exit 1
 }
 function Cleanup () {
+    if [[ -n "${downloadPid}" ]]; then
+        kill "${downloadPid}" 2>/dev/null || true
+        typeset -i dlDeadline=$((SECONDS + 5))
+        while kill -0 "${downloadPid}" 2>/dev/null && ((SECONDS < dlDeadline)); do sleep 0.2; done
+        kill -9 "${downloadPid}" 2>/dev/null || true
+        wait "${downloadPid}" 2>/dev/null || true
+        downloadPid=''
+    fi
     StopProgressMonitor
     StopEventWatch
     DeleteCreatedExport 1>&2
@@ -346,6 +355,10 @@ function Watch () {
             oc --request-timeout=30s get pod "${metaArr[launcherPod]}" -n "${cfgArr[ns]}" >/dev/null 2>&1 && flagArr+=(--pod-present)
             decision="$(RunTimed 20 python3 "${scriptDir}/reliability.py" decision "${flagArr[@]}")" ||
                 Fatal detection 'ambiguous or unavailable crash evidence'
+            if ((SECONDS >= deadline)); then
+                nextPhaseRef='expired'
+                return 0
+            fi
             if [[ "$(jq -r .decision <<<"${decision}")" == capture ]]; then
                 StopEventWatch
                 crashStateRef="${state}"; nextPhaseRef='respond'
@@ -383,7 +396,10 @@ function CaptureScreenshot () {
     if ! result="$(RunTimed 30 python3 "${scriptDir}/reliability.py" validate-artifact --type screenshot --path "${temporary}")"; then
         rm -f "${temporary}"; RecordError screenshot 'screenshot is structurally invalid'; return 1
     fi
-    format="$(jq -r .format <<<"${result}")"; target="${outDir}/bsod-screenshot.${format}"; mv -f "${temporary}" "${target}"
+    format="$(jq -r .format <<<"${result}")"; target="${outDir}/bsod-screenshot.${format}"
+    if ! mv -fT "${temporary}" "${target}"; then
+        RecordError screenshot 'screenshot could not be published from its temporary file'; return 1
+    fi
     Log "validated screenshot: $(basename "${target}")"
 }
 function RequestMemoryDump () {
@@ -439,7 +455,7 @@ function DownloadMemoryDump () {
     # Exports the memory-dump PVC through a VirtualMachineExport created by this run and downloads it to the given file.
     typeset target="${1:?}"
     typeset exportName="bsod-memdump-${runId,,}"; exportName="${exportName:0:63}"; exportName="${exportName%-}"
-    typeset -i downloadPid=0 downloadStatus=0
+    typeset -i downloadStatus=0
     # `create`, not `apply`: an export of that name that already exists is not this run's, so it is neither changed nor deleted.
     # Only a successful create returns the UID that DeleteCreatedExport requires.
     createdExport="${exportName}"
@@ -469,6 +485,7 @@ function DownloadMemoryDump () {
         [[ -f "${target}" ]] && Log "download progress: $(numfmt --to=iec-i --suffix=B "$(stat -c%s "${target}" 2>/dev/null || echo 0)" 2>/dev/null)"
     done
     wait "${downloadPid}" 2>/dev/null || downloadStatus=$?
+    downloadPid=''
     DeleteCreatedExport >>"${pipelineLog}" 2>&1
     ((downloadStatus == 0)) || { RecordError memory 'virtctl vmexport download failed'; return 1; }
 }
@@ -481,7 +498,9 @@ function CaptureMemory () {
     if ! RunTimed 60 python3 "${scriptDir}/reliability.py" validate-artifact --type memory --path "${temporary}" >/dev/null; then
         rm -f "${temporary}"; RecordError memory 'downloaded memory dump is not a structurally valid ELF file'; return 1
     fi
-    mv -f "${temporary}" "${target}"
+    if ! mv -fT "${temporary}" "${target}"; then
+        RecordError memory 'memory dump could not be published from its temporary file'; return 1
+    fi
     RunTimed 60 virtctl memory-dump remove "${cfgArr[vm]}" -n "${cfgArr[ns]}" >>"${pipelineLog}" 2>&1 ||
         { RecordError memory 'memory-dump association cleanup failed'; return 1; }
     isMemoryAssociated=0; Log "validated KubeVirt memory dump: $(basename "${target}")"

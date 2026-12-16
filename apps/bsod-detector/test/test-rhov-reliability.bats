@@ -35,7 +35,7 @@ EOF
 }
 
 # Default validator JSON accepted by the guest jq checks.
-PREFLIGHT_OK_JSON='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}'
+PREFLIGHT_OK_JSON='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"configured":"C:\\pagefile.sys 2048 4096","adequate":true}}'
 
 # MakePreflightMocks: inert stand-ins for every external command preflight runs. The cluster `oc` (oc-cluster) answers
 #   preflight's own calls from the fixtures and exits 92 for anything else. Preflight reaches the guest only through

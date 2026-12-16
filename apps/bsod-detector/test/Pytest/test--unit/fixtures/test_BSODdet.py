@@ -269,7 +269,8 @@ def test_Watch_RefusesATargetThatIsNotTwoDnsLabels(fxtBSODdet, fxtOptedIn, monke
     pytest.param('evidenceDir', 'missing', 'evidenceDir', id='evidence-missing'),
     pytest.param('evidenceDir', 'file', 'evidenceDir', id='evidence-file'),
     pytest.param('evidenceDir', 'symlink', 'evidenceDir', id='evidence-symlink'),
-    pytest.param('evidenceDir', 'read-only', 'evidenceDir', id='evidence-not-writable'),
+    pytest.param('evidenceDir', 'read-only', 'evidenceDir', id='evidence-not-writable',
+                 marks=pytest.mark.skipif(os.geteuid() == 0, reason='root bypasses 0500 permissions')),
     pytest.param('evidenceDir', b'/bytes/path', 'evidenceDir', id='evidence-bytes'),
     pytest.param('guestFsImage', 'quay.io/example/guestfs:latest', 'guestFsImage', id='image-unpinned'),
     pytest.param('guestFsImage', 'quay.io/example/guestfs@sha256:abc', 'guestFsImage', id='image-short-digest'),
@@ -303,7 +304,7 @@ def test_Watch_StartsOnlyTheFixedRunnerWithExactlyTheTargetSettings(fxtBSODdet, 
                                                                     waitBound):
     expectedEnv = {
         name: value for (name, value) in os.environ.items()
-        if not name.startswith('BSOD_') and name not in AMBIENT_SHELL_ENV
+        if not (name.startswith('BSOD_') or name.startswith('BASH_FUNC_') or name in AMBIENT_SHELL_ENV)
     }
     fake = FakeRunner(outcomes=(1,))
     StartWatch(fxtBSODdet, fake, fxtOptedIn, **overrides)

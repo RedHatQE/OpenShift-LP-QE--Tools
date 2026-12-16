@@ -21,6 +21,7 @@ setup() {
   typeset -ga armArgArr=()
   # A client that escaped the mocks would find no cluster: neither a kubeconfig nor the in-cluster settings of a pod.
   export KUBECONFIG="${BATS_TMPDIR}/no-kubeconfig"; unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
+  unset "${!BSOD_DET__@}" || true
   REAL_TIMEOUT="$(command -v timeout)"; export REAL_TIMEOUT
   REAL_PYTHON="$(command -v python3)"; export REAL_PYTHON
   mkdir -p "${MOCK_BIN}" "${MOCK_DIR}"

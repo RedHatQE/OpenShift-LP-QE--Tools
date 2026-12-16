@@ -41,6 +41,14 @@ EOF
   </features>
 </domain>
 EOF
+  unset BSOD_DET__HOST_SIGNALS__FILE || true
+  mkdir -p "$BATS_TMPDIR/mockbin"
+  cat > "$BATS_TMPDIR/mockbin/virsh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$BATS_TMPDIR/mockbin/virsh"
+  export PATH="$BATS_TMPDIR/mockbin:$PATH"
 }
 
 teardown() {

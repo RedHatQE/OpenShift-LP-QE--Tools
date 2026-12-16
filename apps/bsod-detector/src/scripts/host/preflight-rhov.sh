@@ -352,16 +352,20 @@ for verb in get create delete; do
 done
 typeset -a permArr=(
   'get virtualmachines.kubevirt.io' 'update virtualmachines.kubevirt.io'
-  'get virtualmachineinstances.kubevirt.io' 'update virtualmachines/stop.subresources.kubevirt.io'
-  'update virtualmachines/start.subresources.kubevirt.io' 'get pods' 'create pods' 'delete pods'
-  'create pods/exec' 'get pods/log' 'get events' 'watch events' 'get persistentvolumeclaims'
-  'create persistentvolumeclaims' 'delete persistentvolumeclaims'
+  'get virtualmachineinstances.kubevirt.io' 'update virtualmachines/stop' 'update virtualmachines/start'
+  'get pods' 'create pods' 'delete pods' 'create pods/exec' 'get pods/log' 'get events' 'watch events'
+  'get persistentvolumeclaims' 'create persistentvolumeclaims' 'delete persistentvolumeclaims'
   'create volumesnapshots.snapshot.storage.k8s.io' 'get volumesnapshots.snapshot.storage.k8s.io'
   'delete volumesnapshots.snapshot.storage.k8s.io'
 )
 for item in "${permArr[@]}"; do
     read -r verb resource <<<"${item}"
-    [[ "$(oc --request-timeout=30s auth can-i "${verb}" "${resource}" -n "${cfgArr[ns]}")" == yes ]] || Die "RBAC denies '${verb} ${resource}'"
+    if [[ "${resource}" == */* ]]; then
+        typeset base="${resource%%/*}" sub="${resource#*/}"; sub="${sub%%.*}"
+        [[ "$(oc --request-timeout=30s auth can-i "${verb}" "${base}" --subresource="${sub}" -n "${cfgArr[ns]}")" == yes ]] || Die "RBAC denies '${verb} ${base} --subresource=${sub}'"
+    else
+        [[ "$(oc --request-timeout=30s auth can-i "${verb}" "${resource}" -n "${cfgArr[ns]}")" == yes ]] || Die "RBAC denies '${verb} ${resource}'"
+    fi
 done
 
 phase=recovery-image
@@ -405,6 +409,8 @@ jq -se 'length == 1' <<<"${validation}" 1> /dev/null || Die "guest crash-setting
 jq -e '.script == "validate-crash-settings.ps1" and .action == "validated" and .ok == true and
   .matchesRecommended == true and .current.AutoReboot == 0 and .pageFile.adequate == true' <<<"${validation}" 1> /dev/null || \
   Die "guest crash settings do not match the golden image (nothing was changed; rebuild or fix the golden image): $(jq -c '{mismatches,pageFile}' <<<"${validation}" || printf '%s' "${validation}")"
+typeset pageFileConfigured=''; pageFileConfigured="$(jq -r '.pageFile.configured // empty' <<<"${validation}")"
+[[ "${pageFileConfigured}" =~ ^[Cc]:\\pagefile\.sys[[:space:]][0-9]+[[:space:]][0-9]+$ ]] || Die "guest page file must be C:\\pagefile.sys with fixed sizes, got: ${pageFileConfigured:-<empty>}; extractor expects C:\\pagefile.sys"
 
 typeset guestChecks=''; guestChecks="$(RunTimed 60 "${checkAgentArr[@]}" exec powershell.exe -NoProfile -Command \
   "\$r=[ordered]@{windows=(Test-Path 'C:\Windows');dumpParent=(Test-Path 'C:\Windows')}; \$r|ConvertTo-Json -Compress")" || Die 'guest diagnostic path verification failed'

@@ -225,13 +225,20 @@ try {
                 -Name $name `
                 -ErrorAction SilentlyContinue
         ).$name
+        $haveKind = $null
+        try {
+            $ccKey = Get-Item -LiteralPath $cc -ErrorAction Stop
+            if ($ccKey.GetValueNames() -contains $name) { $haveKind = "$($ccKey.GetValueKind($name))" }
+        } catch { $haveKind = $null }
         $match = $(
-            if ($type -eq 'ExpandString') {
-                ($have -eq $want) -or
-                ($have -eq [Environment]::ExpandEnvironmentVariables($want))
-            } else {
-                $have -eq $want
-            }
+            ($haveKind -eq $type) -and (
+                if ($type -eq 'ExpandString') {
+                    ($have -eq $want) -or
+                    ($have -eq [Environment]::ExpandEnvironmentVariables($want))
+                } else {
+                    $have -eq $want
+                }
+            )
         )
         if ($match) {
             Write-Host "OK: ${name} == ${want}"
@@ -408,7 +415,7 @@ try {
         Write-Host "`n--- Verifying QEMU Guest Agent ---"
         $svc = Get-Service -Name 'QEMU-GA' -ErrorAction SilentlyContinue
         if (-not $svc) {throw 'The `QEMU-GA` service not installed'}
-        Set-Service -Name QEMU-GA -StartupType Automatic
+        Set-Service -Name QEMU-GA -StartupType Automatic -ErrorAction Stop
         if ($svc.Status -ne 'Running') {
             Start-Service -Name 'QEMU-GA' -ErrorAction SilentlyContinue
             $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))

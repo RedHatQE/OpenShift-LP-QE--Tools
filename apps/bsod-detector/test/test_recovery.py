@@ -403,6 +403,8 @@ class RecoveryTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}',
                         MOCK_ROOT=str(self.root),
                         BSOD_DET__GUEST_FS__CTR_IMG=fixtureImg)
+        self.env.pop('BSOD_DET__RECOVERY__IMAGE', None)
+        self.env.pop('BSOD_DET__GUESTFS__NTFS_IMAGE', None)
 
     def RunRecovery(self, scenario='', *args, script=recovery, cwd=None):
         self.meta.write_text(json.dumps(self.metadata))

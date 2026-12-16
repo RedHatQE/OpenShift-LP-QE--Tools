@@ -97,6 +97,8 @@ def AdvanceProgress(state: dict, current: int, idleSamples: int) -> dict:
     if last is None:
         status, reason = 'waiting', 'baseline-recorded'
     elif current < last:
+        state['observedProgress'] = False
+        state['idleSamples'] = 0
         status, reason = 'failure', 'write-counter-regressed'
     elif current > last:
         state['observedProgress'] = True
@@ -147,6 +149,7 @@ def ValidatePng(path: Path) -> bool:
         return False
     offset = 8
     seenIhdr = False
+    seenIdat = False
     while offset + 12 <= len(data):
         length = struct.unpack_from('>I', data, offset)[0]
         end = offset + 12 + length
@@ -164,8 +167,10 @@ def ValidatePng(path: Path) -> bool:
             if width == 0 or height == 0:
                 return False
             seenIhdr = True
+        if chunkType == b'IDAT':
+            seenIdat = True
         if chunkType == b'IEND':
-            return length == 0 and end == len(data)
+            return length == 0 and end == len(data) and seenIdat
         offset = end
     return False
 
@@ -260,6 +265,9 @@ def ValidateMemoryTargz(path: Path) -> tuple[bool, str]:
         _class, _order, _hdr, phOffset, phEntrySize, phCount = layout
         if phOffset + phEntrySize * phCount > member.size:
             return False, 'tar.gz[elf-phdr-outside-member]'
+        with gzip.open(path, 'rb') as gz:
+            while gz.read(1 << 20):
+                pass
         return True, 'tar.gz[elf]'
     except (tarfile.TarError, EOFError, OSError, struct.error):
         return False, 'tar.gz-corrupt'
@@ -449,7 +457,7 @@ def WriteSummary(args: argparse.Namespace) -> None:
     '''Scan artifacts, enforce fail-closed checksums, write evidence-summary.json.'''
     out = Path(args.out).resolve()
     stageErrors: list[dict] = []
-    stageFile = Path(args.stage_errors)
+    stageFile = Path(args.stage_errors).resolve()
     if stageFile.exists():
         for number, line in enumerate(stageFile.read_text(encoding='utf-8').splitlines(), 1):
             if not line.strip():
@@ -546,9 +554,10 @@ def WriteSummary(args: argparse.Namespace) -> None:
     for filename in sorted(REQUIRED_RESULT_FILES.get(args.mode, set())):
         if filename not in artifactPaths:
             missing.append(f'json:{filename}')
-    # Only required-type invalid artifacts flip ok; supplementary dump stays visible.
+    # Manifest mismatches fail even for optional artifacts; structural invalid optional stays informational.
+    manifestMismatches = [item for item in invalid if item.get('error') in ('manifest-entry-missing', 'manifest-hash-mismatch')]
     invalidRequired = [item for item in invalid if item['type'] in (required or set())]
-    ok = not stageErrors and not invalidRequired and not missing
+    ok = not stageErrors and not invalidRequired and not missing and not manifestMismatches
     summary = {
         'ok': ok,
         'mode': args.mode,
