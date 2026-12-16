@@ -153,3 +153,150 @@ run_host_signals() {
   [[ "$output" == *"--log-file"* ]]
   [[ "$output" == *"--domain-xml"* ]]
 }
+
+# run_signals_file FILE ARGS...: the collector with FILE as its signal definitions (BSOD_DET__HOST_SIGNALS__FILE).
+run_signals_file() {
+  typeset signalsFile="$1"
+  shift
+  run --separate-stderr env BSOD_DET__HOST_SIGNALS__FILE="$signalsFile" bash "$SCRIPT" "$@"
+}
+
+# The matches of a mixed log, compared field by field with what the collector reported before its records were streamed:
+#   order, counts, every KVM thread and trap address of a line (joined by newlines), the address space of the first
+#   address (case-sensitive prefix), null for a field a line lacks (also an address without a thread), and the raw line
+#   with its spaces, quotes and CR.
+# shellcheck disable=SC2016 # The log line carries a literal $(...) that must never be expanded.
+@test "host-signals keeps every match of a mixed log in order with all threads and addresses of a line" {
+  mixedLog="$BATS_TMPDIR/mixed.log"
+  {
+    printf '  [1] x86/split lock detection: #AC: CPU 1/KVM/11 took a split_lock trap at address: 0xfffff80000000001  \n'
+    printf '[2] KVM: entry failed "quoted" \x27single\x27 back\\slash $(not run)\n'
+    printf '[3] KVM: entry failed, trap at address: 0xfffff800000000aa\n'
+    printf '[4] kvm: vcpu internal error\ttab\n'
+    printf '[5] x86/split lock detection: #AC: CPU 2/KVM/22 and CPU 3/KVM/33 took a split_lock trap at address: '
+    printf '0x7ff00000002 address: 0xfffff80000000009\n'
+    printf '[6] x86/split lock detection: #AC: CPU 4/KVM/44 took a split_lock trap at address: 0xFFFFF80000000004\r\n'
+    printf '[7] unrelated\n\n'
+  } > "$mixedLog"
+  cat > "$BATS_TMPDIR/expected-signals.json" <<'EOF'
+[{"id":"split-lock-trap","count":3,"relatedBugCheck":"0x00020001","matches":[{"raw":"  [1] x86/split lock detection: #AC: CPU 1/KVM/11 took a split_lock trap at address: 0xfffff80000000001  ","kvmThread":"CPU 1/KVM/11","trapAddress":"0xfffff80000000001","addressSpace":"kernel"},{"raw":"[5] x86/split lock detection: #AC: CPU 2/KVM/22 and CPU 3/KVM/33 took a split_lock trap at address: 0x7ff00000002 address: 0xfffff80000000009","kvmThread":"CPU 2/KVM/22\nCPU 3/KVM/33","trapAddress":"0x7ff00000002\n0xfffff80000000009","addressSpace":"user"},{"raw":"[6] x86/split lock detection: #AC: CPU 4/KVM/44 took a split_lock trap at address: 0xFFFFF80000000004\r","kvmThread":"CPU 4/KVM/44","trapAddress":"0xFFFFF80000000004","addressSpace":"user"}]},{"id":"kvm-internal-error","count":3,"relatedBugCheck":null,"matches":[{"raw":"[2] KVM: entry failed \"quoted\" 'single' back\\slash $(not run)","kvmThread":null,"trapAddress":null,"addressSpace":"unknown"},{"raw":"[3] KVM: entry failed, trap at address: 0xfffff800000000aa","kvmThread":null,"trapAddress":"0xfffff800000000aa","addressSpace":"kernel"},{"raw":"[4] kvm: vcpu internal error\ttab","kvmThread":null,"trapAddress":null,"addressSpace":"unknown"}]}]
+EOF
+  run_host_signals --log-file "$mixedLog" --vm no-such-vm
+  [ "$status" -eq 0 ]
+  [ "$(jq -cS .kernelSignals <<< "$output")" = "$(jq -cS . "$BATS_TMPDIR/expected-signals.json")" ]
+}
+
+# A log whose matches and longest line are each far beyond the 128 KiB limit of one process argument: the matches are
+#   streamed to files and combined by jq reading them, within the 60 s bsod-watcher.sh allows the collector.
+@test "host-signals handles a log beyond the argument size limit within the watcher's time limit" {
+  bigLog="$BATS_TMPDIR/big.log"
+  awk 'BEGIN {
+    for (n = 1; n <= 5000; n++)
+      printf "[%d.0] x86/split lock detection: #AC: CPU %d/KVM/%d took a split_lock trap at address: %s%010x\n",
+        n, n % 64, 100000 + n, (n % 4 ? "0xfffff8" : "0x7f"), n
+  }' > "$bigLog"
+  { printf '[5000.5] KVM: entry failed '; printf '%200000s\n' '' | tr ' ' x; } >> "$bigLog"
+  run --separate-stderr timeout 60 bash "$SCRIPT" --log-file "$bigLog" --vm no-such-vm --domain-xml "$DOMAIN_XML_UNMITIGATED"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" != *'Argument list too long'* ]]
+  [ "$(jq -c '[.kernelSignals[] | [.id, .count]]' <<< "$output")" = '[["split-lock-trap",5000],["kvm-internal-error",1]]' ]
+  [ "$(jq -r '.kernelSignals[0] | [.matches[0].kvmThread, .matches[-1].trapAddress] | join(" ")' <<< "$output")" = \
+    'CPU 1/KVM/100001 0x7f0000001388' ]
+  [ "$(jq '[.kernelSignals[0].matches[] | select(.addressSpace == "kernel")] | length' <<< "$output")" -eq 3750 ]
+  [ "$(jq '.kernelSignals[1].matches[0].raw | length' <<< "$output")" -eq 200027 ]
+  [ "$(jq -r '.assessment[1]' <<< "$output")" = \
+    'Hyper-V tlbflush/ipi enlightenments are enabled AND split-lock traps observed: matches the unmitigated HYPERVISOR_ERROR configuration.' ]
+}
+
+# The private working directory is gone after a success, an invalid pattern, a failure in the middle of the run (a
+#   signal that is not an object) and a TERM (an inert virsh stand-in that only waits); TERM still ends the run.
+@test "host-signals leaves no temporary file after success, failure or TERM" {
+  export TMPDIR="$BATS_TMPDIR/tmp"
+  mkdir "$TMPDIR"
+  run_host_signals --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm --domain-xml "$DOMAIN_XML_MITIGATED"
+  [ "$status" -eq 0 ]
+  [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+  printf '{"kernelLogSignals":[{"id":"broken","pattern":"(unclosed"}],"hypervEnlightenments":[]}\n' > "$BATS_TMPDIR/broken.json"
+  run_signals_file "$BATS_TMPDIR/broken.json" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *'invalid PCRE pattern for signal broken: (unclosed: '* ]]
+  [ -z "$output" ]
+  [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+  printf '{"kernelLogSignals":{},"hypervEnlightenments":[]}\n' > "$BATS_TMPDIR/broken.json"
+  run_signals_file "$BATS_TMPDIR/broken.json" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *'host-signals.json: invalid .kernelLogSignals (not an array)'* ]]
+  [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+  printf '{"kernelLogSignals":["not an object"],"hypervEnlightenments":[]}\n' > "$BATS_TMPDIR/broken.json"
+  run_signals_file "$BATS_TMPDIR/broken.json" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm
+  [ "$status" -ne 0 ]
+  [ -z "$output" ]
+  [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+  printf '#!/usr/bin/env bash\nsleep 30\n' > "$BATS_TMPDIR/mockbin/virsh"
+  run --separate-stderr timeout --preserve-status -s TERM 3 bash "$SCRIPT" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm
+  [ "$status" -eq 143 ]
+  [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+}
+
+# grep's own messages are part of its output only when it matched: a grep that warns (as GNU grep 2.21-3.5 does when
+#   GREP_OPTIONS is set; here an inert wrapper around the real grep) and finds nothing records no match.
+@test "host-signals records no match for a signal whose grep warns but finds nothing" {
+  realGrep="$(type -P grep)"
+  printf '#!/usr/bin/env bash\necho "grep: warning: GREP_OPTIONS is deprecated" >&2\nexec %q "$@"\n' "$realGrep" \
+    > "$BATS_TMPDIR/mockbin/grep"
+  chmod +x "$BATS_TMPDIR/mockbin/grep"
+  run_host_signals --log-file "$CLEAN_LOG" --vm no-such-vm --domain-xml "$DOMAIN_XML_MITIGATED"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[[.kernelSignals[] | [.id, .count, .matches]], .splitLockDetected]' <<< "$output")" = \
+    '[[["split-lock-trap",0,[]],["kvm-internal-error",0,[]]],false]' ]
+}
+
+@test "host-signals keeps the result of empty logs and of an empty or partial signal file" {
+  : > "$BATS_TMPDIR/empty.log"
+  run_host_signals --log-file "$BATS_TMPDIR/empty.log" --vm no-such-vm --domain-xml "$DOMAIN_XML_MITIGATED"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[[.kernelSignals[] | [.id, .count, .matches]], .splitLockDetected, .warnings]' <<< "$output")" = \
+    '[[["split-lock-trap",0,[]],["kvm-internal-error",0,[]]],false,[]]' ]
+  printf '\n\n   \n\t\n' > "$BATS_TMPDIR/blank.log"
+  run_host_signals --log-file "$BATS_TMPDIR/blank.log" --vm no-such-vm
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.kernelSignals[].count]' <<< "$output")" = '[0,0]' ]
+  # Kept as before on purpose: a signal without an id is reported as "null", a numeric relatedBugCheck as a string,
+  #   and no feature definition counts as mitigated.
+  printf '{"kernelLogSignals":[{"pattern":"KVM"},{"id":"numeric","pattern":"split","relatedBugCheck":32}],' \
+    > "$BATS_TMPDIR/partial.json"
+  printf '"hypervEnlightenments":[]}\n' >> "$BATS_TMPDIR/partial.json"
+  run_signals_file "$BATS_TMPDIR/partial.json" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm --domain-xml "$DOMAIN_XML_UNMITIGATED"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[[.kernelSignals[] | [.id, .count, .relatedBugCheck]], .splitLockDetected, .hyperv]' <<< "$output")" = \
+    '[[["null",3,null],["numeric",3,"32"]],false,{"features":[],"mitigationApplied":true}]' ]
+  printf '{"kernelLogSignals":[],"hypervEnlightenments":[]}\n' > "$BATS_TMPDIR/partial.json"
+  run_signals_file "$BATS_TMPDIR/partial.json" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm --domain-xml "$DOMAIN_XML_UNMITIGATED"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.kernelSignals, .splitLockDetected, .hyperv.features]' <<< "$output")" = '[[],false,[]]' ]
+}
+
+# dmesg and journalctl are inert stand-ins that print a synthetic log (STUB_OUT) or nothing; no host log is read.
+# shellcheck disable=SC2016 # The stand-in's body is written literally; it expands STUB_OUT when it runs.
+@test "host-signals reads dmesg and journalctl output and warns when they print nothing" {
+  for tool in dmesg journalctl; do
+    printf '#!/usr/bin/env bash\n[ -z "${STUB_OUT:-}" ] || cat -- "$STUB_OUT"\n' > "$BATS_TMPDIR/mockbin/$tool"
+    chmod +x "$BATS_TMPDIR/mockbin/$tool"
+  done
+  export STUB_OUT="$SPLIT_LOCK_LOG"
+  run_host_signals --dmesg --vm no-such-vm
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.splitLockDetected, .kernelSignals[0].count]' <<< "$output")" = '[true,3]' ]
+  run_host_signals --vm no-such-vm --since 1h
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.splitLockDetected, .kernelSignals[0].count]' <<< "$output")" = '[true,3]' ]
+  unset STUB_OUT
+  run_host_signals --dmesg --vm no-such-vm
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.kernelSignals[].count]' <<< "$output")" = '[0,0]' ]
+  jq -e '.warnings | index("dmesg returned no output (may need root)") != null' <<< "$output"
+  run_host_signals --vm no-such-vm --since 3h
+  [ "$status" -eq 0 ]
+  jq -e '.warnings | index("journalctl -k returned no output for window '"'"'3h'"'"' (may need root or --dmesg)") != null' \
+    <<< "$output"
+}
