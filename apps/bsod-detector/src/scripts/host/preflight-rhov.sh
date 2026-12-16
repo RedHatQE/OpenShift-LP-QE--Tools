@@ -148,8 +148,11 @@ function EnsurePVC () {
     }
     # An existing Pending PVC with a WaitForFirstConsumer storage class needs a consumer to trigger binding
     # (e.g. a previous run created it but the consumer Pod was denied before it could bind).
+    # Read the PVC's own storage class — it may differ from the guest disk's storage class passed to this function.
     if jq -e '.status.phase == "Pending"' <<<"${pvcJson}" 1>/dev/null 2>&1; then
-        bindingMode="$(oc --request-timeout=30s get storageclass "${storageClass}" -o jsonpath='{.volumeBindingMode}' 2>/dev/null || true)"
+        typeset pvcStorageClass=''
+        pvcStorageClass="$(jq -r '.spec.storageClassName // empty' <<<"${pvcJson}")"
+        bindingMode="$(oc --request-timeout=30s get storageclass "${pvcStorageClass}" -o jsonpath='{.volumeBindingMode}' 2>/dev/null || true)"
         if [[ "${bindingMode}" == WaitForFirstConsumer ]]; then
             typeset bindConsumer="bsod-bind-${pvc}-$$"
             bindConsumer="${bindConsumer:0:63}"; bindConsumer="${bindConsumer%-}"
