@@ -306,6 +306,9 @@ else:
     if scenario != 'virtctl-foreign-race':
         # Deferred non-blocking delete: the Pod can linger while terminating.
         Log('removePod')
+        # helper-absent scenarios: the Pod is gone before the blocking delete.
+        if scenario.startswith('helper-absent'):
+            pod.unlink(missing_ok=True)
 Log({'exit': status})
 (root / 'virtctl-exited').touch()
 sys.exit(status)
@@ -1268,7 +1271,10 @@ class ArchiveRecoveryTests(unittest.TestCase):
         RecoveryTests.AssertDeleted(self, waitCount=waitCount, count=count)
 
     def ArchiveContents(self):
-        archive = self.out / 'guest-fs--crash-info.tgz'
+        # The extractor writes partition-specific archives: guest-fs--crash-info--<partition>.tgz
+        archives = sorted(self.out.glob('guest-fs--crash-info--*.tgz'))
+        self.assertTrue(archives, 'no guest-fs--crash-info--*.tgz archive found')
+        archive = archives[0]
         self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
         with tarfile.open(archive, 'r:gz') as payload:
             return {member.name.removeprefix('./'): payload.extractfile(member).read()
@@ -1329,7 +1335,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
         for name, value in (('parse-dump-header.json', parser), ('events.json', events)):
             expected = subprocess.check_output(['jq', '-n', json.dumps(value, ensure_ascii=False)])
             self.assertEqual((self.out / name).read_bytes(), expected)
-        names = {'vm-memory.elf', 'guest-fs--crash-info.tgz', 'parse-dump-header.json', 'events.json',
+        archiveName = sorted(self.out.glob('guest-fs--crash-info--*.tgz'))[0].name
+        names = {'vm-memory.elf', archiveName, 'parse-dump-header.json', 'events.json',
                  'extra data.dat', 'linked.dat', 'nested/data.dat'}
         rows = (self.out / 'checksums.sha256').read_text().splitlines()
         self.assertEqual(len(rows), len(names))
@@ -1368,7 +1375,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
                 self.assertFalse((case.out / 'checksums.sha256.tmp').exists())
 
     def test_Extractor_ReplacesExistingArchiveInsteadOfAppending(self):
-        archive = self.out / 'guest-fs--crash-info.tgz'
+        # Pre-create an archive with the partition-specific name the extractor uses.
+        archive = self.out / 'guest-fs--crash-info--sda3.tgz'
         original = b'preexisting archive sentinel' * 4096
         archive.write_bytes(original)
         archive.chmod(0o600)
@@ -1457,20 +1465,22 @@ class ArchiveRecoveryTests(unittest.TestCase):
     def test_Extractor_RemoteMkdirFailureDoesNotCreateRunnerDestination(self):
         result = self.RunRecovery('mkdir-error')
         self.AssertSummaryBypassed(result)
-        self.assertFalse((self.out / 'guest-fs--crash-info.tgz').exists())
+        self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.assertFalse(any('tar' in call for call in self.Calls()))
         self.assertFalse(list((self.root / 'helper-fs').rglob('*.evtx')))
 
     def test_Extractor_HelperDirectoryTestFailurePreventsTar(self):
         result = self.RunRecovery('helper-test-error')
         self.AssertSummaryBypassed(result)
-        self.assertFalse((self.out / 'guest-fs--crash-info.tgz').exists())
+        self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.assertFalse(any('tar' in call for call in self.Calls()))
 
     def test_Extractor_TarFailureKeepsStatusPartialArchiveAndCleansHelper(self):
         result = self.RunRecovery('tar-error')
         self.assertEqual(result.returncode, 35, result.stderr)
-        self.assertEqual((self.out / 'guest-fs--crash-info.tgz').read_bytes(), b'partial archive')
+        archives = sorted(self.out.glob('guest-fs--crash-info--*.tgz'))
+        self.assertTrue(archives, 'partial archive not found')
+        self.assertEqual(archives[0].read_bytes(), b'partial archive')
         self.assertFalse((self.out / 'extraction-summary.json').exists())
         self.AssertDeleted()
 
@@ -1493,12 +1503,12 @@ class ArchiveRecoveryTests(unittest.TestCase):
                 case.AssertDeleted(count=1, waitCount=0 if scenario in ('cleanup-error', 'transient-delete') else 1)
                 if scenario == 'wait-error':
                     self.assertFalse(any(call[0] == 'exec' for call in case.Calls()))
-                    self.assertFalse((case.out / 'guest-fs--crash-info.tgz').exists())
+                    self.assertFalse(list(case.out.glob('guest-fs--crash-info--*.tgz')))
 
     def test_Extractor_FailedDiscoveryStillCleansWithoutCopyOrArchive(self):
         result = self.RunRecovery('discovery-error')
         self.AssertSummaryBypassed(result)
-        self.assertFalse((self.out / 'guest-fs--crash-info.tgz').exists())
+        self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.assertFalse(any(call[0] == 'exec' and 'bash' in call for call in self.Calls()))
 
     def test_Recover_ReturnsArchiveWithoutSummaryValidation(self):
@@ -1540,7 +1550,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
                                      ['get'])
                     self.assertFalse(case.VirtctlArgv())
                     self.assertFalse((case.root / 'helper-pod').exists())
-                    self.assertFalse((case.out / 'guest-fs--crash-info.tgz').exists())
+                    self.assertFalse(list(case.out.glob('guest-fs--crash-info--*.tgz')))
 
 
 if __name__ == '__main__':

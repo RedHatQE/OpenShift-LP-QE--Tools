@@ -312,11 +312,15 @@ RunPreflight() {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; MakePreflightMocks; preflightExtraArr=()
   # No identity marker: the evidence directory is checked through the filesystem that contains it.
-  MOUNT_TARGET=/; RunPreflight
+  # The mount target must be a distinct mount (not /) — evidence on root filesystem is rejected.
+  MOUNT_TARGET=/mnt/evidence; RunPreflight
   [ "$status" -eq 0 ]
   grep -qx -- "-J -b -T $(realpath "$EVIDENCE_ROOT") -o TARGET,SOURCE,FSTYPE,MAJ:MIN,AVAIL" "$BATS_TMPDIR/findmnt.log"
   metadata="$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json"
-  jq -e '.evidenceMount == {target:"/",source:"server:/evidence",fsType:"xfs",device:"0:99",kind:"pvc",id:"fixture-evidence-pvc"}' "$metadata"
+  jq -e '.evidenceMount == {target:"/mnt/evidence",source:"server:/evidence",fsType:"xfs",device:"0:99",kind:"pvc",id:"fixture-evidence-pvc"}' "$metadata"
+  # Evidence on root filesystem (/) must be rejected without test-mode marker.
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/findmnt.log"; MOUNT_TARGET=/; RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *'root filesystem'* ]]
 }
 
 @test 'preflight enforces the evidence free-space floor and validates its override first' {
@@ -744,6 +748,11 @@ case "$1" in
   apply) cat >/dev/null ;;
   wait) exit 0 ;;
   get)
+    # Handle -o name Pod/... --ignore-not-found (pre-existing helper check)
+    if [[ "$2" == -o && "$3" == name ]]; then
+      # Pod not found: return empty (--ignore-not-found makes oc exit 0 with no output)
+      exit 0
+    fi
     case "$2" in
       volumesnapshot) printf true ;;
       pvc) printf Bound ;;
@@ -774,6 +783,19 @@ case "$1" in
 esac
 EOF
   chmod +x "$BATS_TMPDIR/mockbin/oc"
+  # The extractor uses `virtctl guestfs` to create the helper Pod. Provide a mock that creates
+  # a marker file (simulating Pod creation) and waits on stdin, as the real virtctl does.
+  cat > "$BATS_TMPDIR/mockbin/virtctl" <<'VEOF'
+#!/usr/bin/env bash
+# Mock virtctl: only handle `guestfs` subcommand used by the extractor.
+if [[ "$1" == -n && "$3" == guestfs ]]; then
+  # Read stdin until EOF (extractor closes it when done).
+  cat >/dev/null
+  exit 0
+fi
+exit 90
+VEOF
+  chmod +x "$BATS_TMPDIR/mockbin/virtctl"
 }
 
 WriteRecoveryMetadata() {
@@ -820,10 +842,11 @@ WriteElfMemoryFixture() {
   [ "$(jq -r '.missingRequiredArtifactTypes|length' "$summary")" -eq 0 ]
   [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/bsod-screenshot.png" ]
   [ "$(grep -c '^-n fixture-ns exec .*guestfish --ro -a /dev/vda run : list-filesystems' "$OC_LOG")" -eq 1 ]
-  grep -q '^-n fixture-ns wait pod/guest-fs--ntfs--.* --for=condition=Ready --timeout=180s$' "$OC_LOG"
+  # The extractor uses virtctl guestfs → libguestfs-tools-<pvc> Pods, not guest-fs--ntfs-- Pods.
+  grep -q '^-n fixture-ns wait pod/libguestfs-tools-fixture-rootdisk --for=condition=Ready --timeout=180s$' "$OC_LOG"
   ! grep -q -- --request-timeout "$OC_LOG"
-  [ "$(grep -c '^-n fixture-ns delete pod/guest-fs--ntfs--.* --ignore-not-found$' "$OC_LOG")" -eq 2 ]
-  [ "$(grep -c '^-n fixture-ns wait pod/guest-fs--ntfs--.* --for=delete --timeout=60s$' "$OC_LOG")" -eq 2 ]
+  # Cleanup uses a single blocking delete (--wait=true), not separate delete + wait --for=delete.
+  [ "$(grep -c '^-n fixture-ns delete pod/libguestfs-tools-fixture-rootdisk --ignore-not-found --timeout=60s --wait=true$' "$OC_LOG")" -eq 1 ]
   ! grep -Eq '(^| )delete (pvc|volumesnapshot)( |/)' "$OC_LOG"
 }
 
@@ -832,10 +855,11 @@ WriteElfMemoryFixture() {
   mkdir "$EVIDENCE_ROOT"; MakeRecoveryMocks; WriteRecoveryMetadata
   printf stale > "$EVIDENCE_ROOT/fixture-recovery-001/MEMORY.DMP"; RunRecovery
   [ "$status" -ne 0 ]; [[ "$output" != *'Pre-existing extraction artifact rejected'* ]]
-  grep -q '^apply -f -' "$OC_LOG"
-  [ -s "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info.tgz" ]
+  # The extractor uses virtctl guestfs (not apply -f -) and writes partition-specific archives.
+  archive="$(ls "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info--"*.tgz 2>/dev/null | head -1)"
+  [ -s "$archive" ]
   [ "$(<"$EVIDENCE_ROOT/fixture-recovery-001/MEMORY.DMP")" = stale ]
-  tar tzf "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info.tgz" | grep -q 'Windows/System32/winevt/Logs/System.evtx'
+  tar tzf "$archive" | grep -q 'Windows/System32/winevt/Logs/System.evtx'
   grep -q '^-n fixture-ns delete pod/' "$OC_LOG"
 }
 

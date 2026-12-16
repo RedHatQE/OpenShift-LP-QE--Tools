@@ -102,7 +102,10 @@ Sizing notes:
 
 ## Apply
 
-Run from `apps/bsod-detector/src/spec/`, in this order:
+Run from `apps/bsod-detector/src/spec/`, in this order.
+`STORAGE_CLASS` must use `Immediate` volume binding mode (not `WaitForFirstConsumer`), because the
+standalone DataVolumes created here have no consumer Pod to trigger binding — a delayed-binding class
+causes the `oc wait` commands below to time out.
 
 ```bash
 envsubst "${SPEC_VARS}" < namespace.yaml | oc apply -f -

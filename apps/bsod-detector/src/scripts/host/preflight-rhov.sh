@@ -114,18 +114,33 @@ function AwaitPhase () {
 }
 # In namespace cfgArr[ns], only a PVC reported NotFound is created (Filesystem, ReadWriteOnce, given storage class and size)
 # and must bind within waitSec seconds; other read errors fail. The PVC must then be Bound and in Filesystem volume mode.
+# WaitForFirstConsumer storage classes are handled by creating a temporary consumer Pod to trigger binding.
 function EnsurePVC () {
     typeset label="${1:?}"; (($#)) && shift
     typeset pvc="${1:?}"; (($#)) && shift
     typeset storageClass="${1:?}"; (($#)) && shift
     typeset size="${1:?}"; (($#)) && shift
-    typeset pvcJson='' bindState=''
+    typeset pvcJson='' bindState='' bindingMode=''
     pvcJson="$(oc --request-timeout=30s get pvc "${pvc}" -n "${cfgArr[ns]}" -o json --ignore-not-found)" || Die "cannot read ${label} PVC ${cfgArr[ns]}/${pvc}"
     [[ -n "${pvcJson}" ]] || {
         jq -n --arg name "${pvc}" --arg ns "${cfgArr[ns]}" --arg sc "${storageClass}" --arg size "${size}" \
           '{apiVersion:"v1",kind:"PersistentVolumeClaim",metadata:{name:$name,namespace:$ns},spec:{accessModes:["ReadWriteOnce"],storageClassName:$sc,resources:{requests:{storage:$size}},volumeMode:"Filesystem"}}' |
           oc --request-timeout=30s apply -f - 1> /dev/null || Die "failed to create ${label} PVC ${pvc}"
+        # WaitForFirstConsumer storage classes need a temporary consumer Pod to trigger PVC binding.
+        bindingMode="$(oc --request-timeout=30s get storageclass "${storageClass}" -o jsonpath='{.volumeBindingMode}' 2>/dev/null || true)"
+        typeset bindConsumer=''
+        if [[ "${bindingMode}" == WaitForFirstConsumer ]]; then
+            bindConsumer="bsod-bind-${pvc}-$$"
+            bindConsumer="${bindConsumer:0:63}"; bindConsumer="${bindConsumer%-}"
+            jq -n --arg name "${bindConsumer}" --arg ns "${cfgArr[ns]}" --arg pvc "${pvc}" \
+              '{apiVersion:"v1",kind:"Pod",metadata:{name:$name,namespace:$ns},spec:{restartPolicy:"Never",terminationGracePeriodSeconds:0,containers:[{name:"bind",image:"registry.access.redhat.com/ubi9/ubi-minimal:latest",command:["sleep","5"],volumeMounts:[{name:"vol",mountPath:"/mnt"}]}],volumes:[{name:"vol",persistentVolumeClaim:{claimName:$pvc}}]}}' |
+              oc --request-timeout=30s apply -f - 1> /dev/null || Die "failed to create bind consumer Pod for ${label} PVC ${pvc}"
+        fi
         AwaitPhase bindState pvc "${pvc}" Bound '' 5
+        # Clean up the temporary consumer Pod regardless of binding outcome.
+        if [[ -n "${bindConsumer}" ]]; then
+            oc --request-timeout=30s delete pod "${bindConsumer}" -n "${cfgArr[ns]}" --ignore-not-found --wait=false 1>/dev/null 2>&1 || true
+        fi
         [[ "${bindState}" == Done ]] || Die "${label} PVC ${pvc} failed to bind within ${waitSec} seconds"
         pvcJson="$(oc --request-timeout=30s get pvc "${pvc}" -n "${cfgArr[ns]}" -o json)" || Die "cannot read ${label} PVC ${cfgArr[ns]}/${pvc}"
     }
@@ -277,6 +292,9 @@ else
     evidenceMount="$(jq -ce '.filesystems[0] | {target,source,fsType:.fstype,device:.["maj:min"]} | select(all(.[]; type == "string"))' <<<"${mountJson}")" || Die 'findmnt returned an incomplete filesystem record'
     mountFs="$(jq -r .fsType <<<"${evidenceMount}")"
     case "${mountFs}" in (overlay|tmpfs|ramfs|rootfs) Die "ephemeral evidence filesystem is forbidden: ${mountFs}";; esac
+    # Evidence must sit on a distinct mount, not the root filesystem; test-mode is the only exception.
+    typeset mountTarget=''; mountTarget="$(jq -r .target <<<"${evidenceMount}")"
+    [[ "${mountTarget}" != / ]] || Die "evidence directory ${cfgArr[evidenceRoot]} is on the root filesystem (/); use a dedicated mount or set a .bsod-storage-identity marker for test mode"
     [[ "${cfgArr[evidenceKind]}" != network || "${mountFs}" =~ ^(nfs|nfs4|cifs|ceph|glusterfs|fuse\..+)$ ]] || Die "network evidence kind requires a network filesystem, got ${mountFs}"
     # Memory dumps alone can exceed 16GiB; guard against a plain (non-dedicated) directory running
     # out of room mid-run. Override with BSOD_DET__EVIDENCE__MIN_FREE_GIB (validated in config) if the default is wrong.
@@ -326,11 +344,21 @@ metaArr[storageSize]="$(jq -r .spec.resources.requests.storage <<<"${pvcJson}")"
 metaArr[volumeMode]="$(jq -r .spec.volumeMode <<<"${pvcJson}")"
 
 phase=storage
-# Evidence PVC sized to hold multiple run evidence dirs; memory-dump PVC sized like the guest disk.
+# Memory-dump PVC must be large enough for VMI memory plus filesystem overhead; guest disk size is irrelevant.
+typeset vmMemory=''
+vmMemory="$(jq -r '.spec.domain.resources.requests.memory // .spec.domain.memory.guest // empty' "${vmFile}")" || true
+[[ -n "${vmMemory}" ]] || vmMemory="$(jq -r '.spec.template.spec.domain.resources.requests.memory // .spec.template.spec.domain.memory.guest // empty' "${vmFile}")" || true
+[[ -n "${vmMemory}" ]] || Die 'cannot determine VM memory from the VM spec (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'
+# KubeVirt requires memory-dump PVC capacity >= VMI memory × ~1.5 (ELF headers + filesystem overhead).
+# numfmt converts "16Gi" or "16384Mi" to bytes; a 50% overhead factor covers dump and FS metadata.
+typeset -i vmMemoryBytes=0; vmMemoryBytes="$(numfmt --from=iec-i "${vmMemory}" 2>/dev/null || numfmt --from=iec "${vmMemory}" 2>/dev/null)" || Die "cannot parse VM memory value: ${vmMemory}"
+typeset -i memDumpMinBytes=$(( (vmMemoryBytes * 3 + 1) / 2 ))   # ceil(1.5 × vmMemoryBytes)
+typeset memDumpMinSize="$(numfmt --to=iec-i --suffix='' "${memDumpMinBytes}")i"
+# Evidence PVC sized to hold multiple run evidence dirs (independent of VM memory).
 ((isEvidencePvcRequired == 0)) || EnsurePVC evidence "${cfgArr[evidenceId]}" "${metaArr[storageClass]}" "${cfgArr[evidenceSize]}"
 # Checked before EnsurePVC so the guest system disk can never become the target of a PVC apply.
 [[ "${cfgArr[memoryPvc]}" != "${metaArr[guestPvc]}" ]] || Die 'memory-dump PVC must be distinct from the guest system disk'
-EnsurePVC memory-dump "${cfgArr[memoryPvc]}" "${metaArr[storageClass]}" "${metaArr[storageSize]}"
+EnsurePVC memory-dump "${cfgArr[memoryPvc]}" "${metaArr[storageClass]}" "${memDumpMinSize}"
 # Snapshot class driver must match PVC provisioner — mismatches produce silent failures at snapshot time.
 metaArr[storageProvisioner]="$(oc --request-timeout=30s get storageclass "${metaArr[storageClass]}" -o json | jq -er .provisioner)" || Die "cannot read the provisioner of storage class ${metaArr[storageClass]}"
 typeset snapshotDriver=''; snapshotDriver="$(oc --request-timeout=30s get volumesnapshotclass "${cfgArr[snapClass]}" -o json | jq -er .driver)" || Die "cannot read the driver of snapshot class ${cfgArr[snapClass]}"
@@ -353,6 +381,8 @@ done
 typeset -a permArr=(
   'get virtualmachines.kubevirt.io' 'update virtualmachines.kubevirt.io'
   'get virtualmachineinstances.kubevirt.io' 'update virtualmachines/stop' 'update virtualmachines/start'
+  'update virtualmachines/memorydump' 'update virtualmachines/removememorydump'
+  'get virtualmachineinstances/vnc'
   'get pods' 'create pods' 'delete pods' 'create pods/exec' 'get pods/log' 'get events' 'watch events'
   'get persistentvolumeclaims' 'create persistentvolumeclaims' 'delete persistentvolumeclaims'
   'create volumesnapshots.snapshot.storage.k8s.io' 'get volumesnapshots.snapshot.storage.k8s.io'

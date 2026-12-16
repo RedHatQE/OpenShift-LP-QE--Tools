@@ -281,11 +281,15 @@ class GuestAgent:
         the window remain, then raised as RuntimeError. A launch failure is
         raised immediately.
         '''
-        pid = self.LaunchProgram(path, args, timeout=300)
+        launchTimeout = min(300, max(10, int(pollTimeout)))
+        pid = self.LaunchProgram(path, args, timeout=launchTimeout)
         deadline = time.monotonic() + pollTimeout
         while (time.monotonic() < deadline):
             try:
-                status = self.GetExecStatus(pid, timeout=300)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                status = self.GetExecStatus(pid, timeout=min(300, max(1, int(remaining))))
                 if status.get('exited'):
                     return ExitedResult(pid, status)
             except RuntimeError as err:

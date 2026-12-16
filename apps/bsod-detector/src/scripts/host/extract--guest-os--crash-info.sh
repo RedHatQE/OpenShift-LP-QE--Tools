@@ -233,6 +233,8 @@ oc -n "${ns}" wait "pod/${hlprPod}" \
     --timeout=180s 1> /dev/null
 kill -0 ${guestfsPid} # Ensure the `virtctl guestfs` process is alive.
 
+# Preflight validates that the guest page file is exactly C:\pagefile.sys (preflight-rhov.sh:441-442),
+# so the hardcoded path here is safe; non-standard page-file paths are rejected before arming.
 typeset -A fileArr=(
     [/pagefile.sys]='/MEMORY.DMP'
     [/Windows/System32/winevt/Logs/System.evtx]=''

@@ -2,5 +2,5 @@
   "apiVersion": "kubevirt.io/v1",
   "kind": "VirtualMachine",
   "metadata": {"name": "fixture-vm", "namespace": "fixture-ns"},
-  "spec": {"runStrategy": "Manual"}
+  "spec": {"runStrategy": "Manual", "template": {"spec": {"domain": {"resources": {"requests": {"memory": "16Gi"}}}}}}
 }

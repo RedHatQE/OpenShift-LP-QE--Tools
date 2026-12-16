@@ -582,7 +582,7 @@ class BridgeTransportTests(BridgeTestCase):
         failing = FakeOC('guest-exec', *[(1, '', 'error: fixture poll lost')] * 200)
         fakeOC = self.AssertOneLineError(
             self.RunCLI('exec', 'fixture.exe', fakeOC=failing),
-            'The `guest-exec` timed out waiting for pid 4242: The `virsh` failed (timeout=300): error: fixture poll lost',
+            'The `guest-exec` timed out waiting for pid 4242: The `virsh` failed (timeout=9): error: fixture poll lost',
         )
         # Polls every 3s from t=0 while more than 10s remain: t=0..588 retried, t=591 raised.
         self.assertEqual(fakeOC.Commands().count('guest-exec-status'), 198)
