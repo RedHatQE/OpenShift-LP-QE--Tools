@@ -122,6 +122,10 @@ class RecursiveMappingTests(unittest.TestCase):
     def test_Cleanup_BlockingDeleteOfAbsentHelperSucceedsWithoutSeparateWait(self):
         self.AssertCompleted(self.RunRecovery('helper-absent-client48'))
         self.assertEqual(len(self.Contents()), 3)
+        # The Pod was already absent when the blocking delete ran.
+        states = [json.loads(line) for line in (self.root / 'delete-pod-state.jsonl').read_text().splitlines()]
+        self.assertTrue(states)
+        self.assertFalse(states[-1]['podPresent'])
 
     def test_Extractor_DefaultMappingArchivesRawPagefileWithoutGeneratedReports(self):
         before = (self.out / 'vm-memory.elf').read_bytes()

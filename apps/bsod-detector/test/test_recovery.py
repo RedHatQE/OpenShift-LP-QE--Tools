@@ -234,6 +234,8 @@ elif args[0] == 'delete':
         if scenario in ('cleanup-wait-error', 'cleanup-wait-timeout'):
             print('mock blocking delete failed: ' + scenario, file=sys.stderr)
             sys.exit(28)
+    with (root / 'delete-pod-state.jsonl').open('a') as state:
+        state.write(json.dumps({'podPresent': (root / 'helper-pod').exists()}) + '\n')
     (root / 'helper-pod').unlink(missing_ok=True)
 else:
     sys.exit(93)
@@ -791,6 +793,10 @@ class RecoveryTests(unittest.TestCase):
         result = self.RunRecovery('helper-absent')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.AssertDeleted()
+        # The Pod was already absent when the blocking delete ran.
+        states = [json.loads(line) for line in (self.root / 'delete-pod-state.jsonl').read_text().splitlines()]
+        self.assertTrue(states)
+        self.assertFalse(states[-1]['podPresent'])
 
     def test_Cleanup_EmptyHelperExitTrapMakesNoCleanupCalls(self):
         result = self.RunRecovery('api-error')
