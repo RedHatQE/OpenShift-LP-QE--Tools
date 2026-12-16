@@ -48,7 +48,8 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 - At startup, before preflight or any run file, it refuses an unpinned `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG`,
   the two set to different images, and a legacy image setting that is not accepted (see
   [Legacy image settings](#legacy-image-settings)); an accepted one is dropped, so neither its preflight nor the extractor
-  sees it. Right after reading the metadata, before any run file, cluster or guest call, it refuses metadata whose
+  sees it. Right after reading the metadata (with `--metadata`, before any run file, cluster or guest call; a standalone
+  watcher reads the metadata its own preflight wrote into the new run directory), it refuses metadata whose
   `recoveryImageContract` is missing or not `bash+guestfish-v2`, whose `recoveryImage` is missing or not digest-pinned,
   and a `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG` that differs from it. Metadata of an earlier preflight (`v1`)
   cannot arm a run: its `recoveryImage` was only probed, never validated for the extraction, so the watcher neither
@@ -197,8 +198,9 @@ way, before any cluster call or file change:
 | Next to `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG` naming the same image | Accepted with a deprecation warning; that image is used, and the runner and the watcher drop the legacy setting before calling their helpers |
 
 The runner, which has no `--guestfs-image`, accepts only `BSOD_DET__GUEST_FS__CTR_IMG` as the new setting; the fixture
-compares its `recoveryImage` with `guestFsImage`. The runner refuses before any other check or call; preflight, the watcher
-and the extractor after their argument and tool checks, but before any cluster call or file change.
+compares its `recoveryImage` with `guestFsImage`. The runner checks them right after its arguments, its unsupported settings
+and the pin of `BSOD_DET__GUEST_FS__CTR_IMG`; preflight, the watcher and the extractor after their argument and tool checks.
+All refuse before any cluster call or file change.
 
 An empty value counts as unset. To migrate, replace a former recovery image (such as a pinned
 `quay.io/konveyor/oadp-vmfr-access` reference) with a digest-pinned guestfs image that `virtctl guestfs` can run, or drop
@@ -274,7 +276,7 @@ run on its own differ:
 | On its own, image equal to the recorded one (`BSOD_DET__GUEST_FS__CTR_IMG` exported from the metadata, `--guestfs-image`, or the default the run recorded) | That image | Yes |
 | On its own, `--guestfs-image` naming another image | Exactly that image, chosen explicitly; a `WARN:` line on stderr says preflight did not probe it | No |
 | On its own, an exported `BSOD_DET__GUEST_FS__CTR_IMG` or the pinned default that differs from the recorded image | None: the extractor stops before any file or cluster change rather than run an image chosen implicitly (an inherited variable or the default), and names both ways out | — |
-| On its own, metadata without that contract (`v1` or older) | `--guestfs-image`, the variable or the default, as before: the metadata records no extraction image, and a `v1` `recoveryImage`, which was only probed, is never used or compared | No |
+| On its own, metadata without that contract (`v1` or older) | `--guestfs-image`, else the variable, else the pinned default (the digest of the tag the extractor used to default to): the metadata records no extraction image, and a `v1` `recoveryImage`, which was only probed, is never used or compared | No |
 
 To re-run the extractor by hand exactly as the pipeline does, export
 `BSOD_DET__GUEST_FS__CTR_IMG="$(jq -r .recoveryImage METADATA.json)"` from `bash+guestfish-v2` metadata first. A run on

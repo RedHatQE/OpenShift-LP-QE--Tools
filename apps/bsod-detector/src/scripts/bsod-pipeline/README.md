@@ -59,7 +59,8 @@ run.
 - **Deprecated settings**: the former default recovery image (resolved from `quay.io/konveyor/oadp-vmfr-access:latest`
   with `skopeo` at every run) only fed the probe, while extraction ran another image. So `BSOD_DET__RECOVERY__IMAGE`, and
   the older `BSOD_DET__GUESTFS__NTFS_IMAGE` that the extraction no longer reads, never select an image: alone, or next to
-  a different `BSOD_DET__GUEST_FS__CTR_IMG`, a non-empty one is refused before any check or call; next to the same
+  a different `BSOD_DET__GUEST_FS__CTR_IMG`, a non-empty one is refused before any cluster call or file change (right
+  after the argument, unsupported-setting and image-pin checks); next to the same
   `BSOD_DET__GUEST_FS__CTR_IMG` it is accepted with a deprecation warning and dropped, so preflight and the watcher see
   only `BSOD_DET__GUEST_FS__CTR_IMG`. To migrate, move a digest-pinned guestfs image that `virtctl guestfs` can run to
   `BSOD_DET__GUEST_FS__CTR_IMG`, or unset the old setting for the pinned default; a former recovery image is not
@@ -132,7 +133,7 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 |---|---|
 | 2 with the usage text | An unsupported `--mode`, a positional argument or an unknown option. Run without arguments or with `--mode watch`. |
 | `is not supported by this script; unset it` | `BSOD_DET__CONFIRM_TARGET` or `BSOD_DET__GUEST_AGENT__BIN` is set; unset it. Nothing was checked or called. |
-| `is deprecated and no longer selects an image` | `BSOD_DET__RECOVERY__IMAGE` or `BSOD_DET__GUESTFS__NTFS_IMAGE` is set without `BSOD_DET__GUEST_FS__CTR_IMG`, or (`differs from BSOD_DET__GUEST_FS__CTR_IMG`) next to another image. Unset it, and set `BSOD_DET__GUEST_FS__CTR_IMG` to the digest-pinned guestfs image to probe and extract with if the pinned default does not suit. Nothing was checked or called. |
+| `is deprecated and no longer selects an image` | `BSOD_DET__RECOVERY__IMAGE` or `BSOD_DET__GUESTFS__NTFS_IMAGE` is set without `BSOD_DET__GUEST_FS__CTR_IMG`, or (`differs from BSOD_DET__GUEST_FS__CTR_IMG`) next to another image. Unset it, and set `BSOD_DET__GUEST_FS__CTR_IMG` to the digest-pinned guestfs image to probe and extract with if the pinned default does not suit. Nothing was created or called. |
 | `WARN: ... is deprecated` | A deprecated setting was accepted: a legacy image setting naming the same image as `BSOD_DET__GUEST_FS__CTR_IMG`, or a valid `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT`, which has no effect. Unset it. |
 | `must identify the disposable RHOV test VM` | `BSOD_DET__NAMESPACE` or `BSOD_DET__VM__NAME` is unset or not a DNS label. |
 | `must be positive integers` or `must be a positive integer` | Timeouts are whole seconds greater than zero. |

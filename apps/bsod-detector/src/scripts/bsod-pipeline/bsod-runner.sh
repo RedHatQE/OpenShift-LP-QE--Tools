@@ -30,7 +30,7 @@ Environment:
     BSOD_DET__RECOVERY__IMAGE, BSOD_DET__GUESTFS__NTFS_IMAGE
                                              Deprecated; they never select an image. A non-empty value is accepted, with
                                              a warning, only when BSOD_DET__GUEST_FS__CTR_IMG names the same image;
-                                             otherwise it is refused before any check or call.
+                                             otherwise it is refused before any cluster call or file change.
     BSOD_DET__RECOVERY__RESOLVE_TIMEOUT      Deprecated, no effect (nothing is looked up): a positive integer is accepted
                                              with a warning, any other non-empty value is refused.
     The watcher's other settings still apply. See README.md next to this script.
