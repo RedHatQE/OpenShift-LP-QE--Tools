@@ -37,9 +37,10 @@ run.
   commands. Preflight (and, for `setsid`, the watcher) stops when a required tool is missing. Without
   `BSOD_DET__RECOVERY__IMAGE`, the runner also needs `skopeo` with read access to `quay.io`.
 - **Cluster access**: preflight checks the RBAC it relies on with `oc auth can-i` in the VM's namespace, including the
-  `pods/portforward` permission the memory-dump download needs. The watcher and extraction also request memory dumps,
-  create and delete VirtualMachineExports, take VNC screenshots, stop the VM and run a `virtctl guestfs` helper Pod;
-  preflight does not check those other permissions.
+  `pods/portforward` permission the memory-dump download needs and `get`, `create` and `delete` on the
+  VirtualMachineExports the watcher uses for that download; a denial or an access check without an answer stops it.
+  The watcher and extraction also request memory dumps, take VNC screenshots, stop the VM and run a `virtctl guestfs`
+  helper Pod; preflight does not check those other permissions.
 - **Evidence directory**: `BSOD_DET__EVIDENCE__DIR` must be an existing directory, not a symlink; it does not have to
   be a mount point. When it is unset or empty, the runner uses `${HOME}/bsod-evidence` (`HOME` must be absolute),
   which it creates (mode 0700) when nothing is there yet. A symlink or file at the default is refused, and an explicit
@@ -129,6 +130,7 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 | `must be Kubernetes DNS labels` or `must be pvc, network or csi` | Fix the snapshot class, memory-dump PVC, evidence volume kind or storage ID override. |
 | `evidence mount must be an existing non-symlink directory` | Create the evidence directory (it need not be a mount point), or point `BSOD_DET__EVIDENCE__DIR` at its real path. A symlink or other file at the default `${HOME}/bsod-evidence` is refused, not replaced. |
 | `preflight failed with status N` | The preceding `preflight-rhov: ERROR:` line names the refused check (for example `guest crash settings do not match the golden image` or `required guest dump paths are missing`). 124 means `BSOD_DET__PREFLIGHT__TIMEOUT` expired. |
+| `[rbac] RBAC denies <verb> on virtualmachineexports.export.kubevirt.io in namespace <namespace>` or `[rbac] cannot check <verb> on ...` | The account running the runner lacks that VirtualMachineExport permission in the VM namespace, or `oc auth can-i` gave no plain yes or no (an error it printed comes first; the message shows the answer). Ask a cluster administrator for the permission or fix the `oc` login; preflight grants nothing and stops before the probe Pod and the guest. |
 | `guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)` | Preflight runs the read-only validator under the guest's configured PowerShell execution policy, which preflight does not bypass. If the line before is PowerShell refusing to run the script, the policy blocked it: nothing was retried and no metadata was written, and the golden image's policy must let the uploaded validator run. Otherwise the preceding output names the failure. |
 | `preflight metadata does not name the launcher Pod and domain` | Preflight wrote incomplete `recovery-metadata.json`; inspect it and start a new run. |
 | `watcher exited (status N) before publishing readiness` or `watcher readiness timed out` | Inspect the runner output and, if present, `watcher.log` and `stage-errors.jsonl`. |

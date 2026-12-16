@@ -125,6 +125,24 @@ function EnsurePVC () {
     jq -e '.status.phase == "Bound" and (.spec.volumeMode // "Filesystem") == "Filesystem"' <<<"${pvcJson}" 1> /dev/null || Die "${label} PVC must be Bound and Filesystem mode"
     true
 }
+# Self access review of VERB on RESOURCE in namespace cfgArr[ns]; nothing is granted. Only exactly `yes` with exit status
+# 0 passes. A `no` (`oc auth can-i` prints it, optionally as `no - <reason>`, and exits 1) stops preflight as a denial;
+# any other result (an API or connection error without an answer, a timeout, any other output) stops it as a failed check,
+# never as permission. oc's own error output is left on stderr. Call it as a plain command: it ends with `return 1`, so even
+# in a conditional context, where errexit does not stop the script inside it, it never reports access it did not get.
+function RequireAccess () {
+    typeset verb="${1:?}"; (($#)) && shift
+    typeset resource="${1:?}"; (($#)) && shift
+    typeset purpose="${1:?}"; (($#)) && shift
+    typeset answer=''
+    typeset -i es=0
+    answer="$(oc --request-timeout=30s auth can-i "${verb}" "${resource}" -n "${cfgArr[ns]}")" || es=$?
+    if ((es == 0)) && [[ "${answer}" == yes ]]; then return 0; fi
+    [[ "${answer}" != no && "${answer}" != 'no - '* ]] ||
+        Die "RBAC denies ${verb} on ${resource} in namespace ${cfgArr[ns]} (${purpose})"
+    Die "cannot check ${verb} on ${resource} in namespace ${cfgArr[ns]}: oc auth can-i exited ${es} without a plain yes or no (answer: ${answer:-<none>}) (${purpose}); the run stops rather than assume access"
+    return 1
+}
 trap Cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -287,6 +305,12 @@ phase=rbac
 # --subresource.
 [[ "$(oc --request-timeout=30s auth can-i create pods --subresource=portforward -n "${cfgArr[ns]}")" == yes ]] ||
     Die "RBAC denies 'create' on the pods/portforward subresource in namespace ${cfgArr[ns]} (needed by virtctl vmexport download --port-forward)"
+# bsod-watcher.sh DownloadMemoryDump uses exactly these verbs on its VirtualMachineExport in the VM namespace: `oc create`
+# makes it, `oc get` polls its phase (`virtctl vmexport download --keep-vme` reads it too and never deletes it) and
+# `oc delete --raw` removes it. Checked in that namespace before the probe Pod and any guest call.
+for verb in get create delete; do
+    RequireAccess "${verb}" virtualmachineexports.export.kubevirt.io 'needed by bsod-watcher.sh for the memory-dump VirtualMachineExport'
+done
 typeset -a permArr=(
   'get virtualmachines.kubevirt.io' 'update virtualmachines.kubevirt.io'
   'get virtualmachineinstances.kubevirt.io' 'update virtualmachines/stop.subresources.kubevirt.io'

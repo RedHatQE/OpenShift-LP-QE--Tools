@@ -73,8 +73,16 @@ case "$1 $2" in
   'get storageclass') cat "$FIXTURE_DIR/storageclass.json" ;;
   'get volumesnapshotclass') cat "$FIXTURE_DIR/volumesnapshotclass.json" ;;
   'auth can-i')
-    # CAN_I_DENY: answer "no" (exit 1, as oc does) to the access check whose arguments contain it.
+    # CAN_I_DENY: answer "no" (exit 1, as oc does) to the access check whose arguments contain it. CAN_I_ERROR: fail that
+    # check without an answer, as oc does when the API request fails. CAN_I_REPLY_TO: print CAN_I_REPLY to that check and
+    # exit with CAN_I_REPLY_STATUS.
     if [[ -n "${CAN_I_DENY:-}" && "$*" == *"$CAN_I_DENY"* ]]; then echo no; exit 1; fi
+    if [[ -n "${CAN_I_ERROR:-}" && "$*" == *"$CAN_I_ERROR"* ]]; then
+      echo 'error: You must be logged in to the server (Unauthorized)' >&2; exit 1
+    fi
+    if [[ -n "${CAN_I_REPLY_TO:-}" && "$*" == *"$CAN_I_REPLY_TO"* ]]; then
+      printf '%s\n' "$CAN_I_REPLY"; exit "$CAN_I_REPLY_STATUS"
+    fi
     echo yes ;;
   'exec -n') cat "$FIXTURE_DIR/domain-rootdisk.fixture" ;;
   'apply -f') cat >> "$APPLY_LOG" ;;
@@ -186,7 +194,8 @@ RunPreflight() {
     PROBE_PHASE="${PROBE_PHASE:-}" HANG_VM_GET="${HANG_VM_GET:-0}" \
     MOUNT_TARGET="${MOUNT_TARGET:-}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" MOUNT_FSTYPE="${MOUNT_FSTYPE:-}" \
     MOUNT_AVAIL="${MOUNT_AVAIL:-}" FINDMNT_LOG="$BATS_TMPDIR/findmnt.log" VIRTCTL_LOG="$BATS_TMPDIR/virtctl.log" \
-    APPLY_LOG="$BATS_TMPDIR/apply.log" CAN_I_DENY="${CAN_I_DENY:-}" \
+    APPLY_LOG="$BATS_TMPDIR/apply.log" CAN_I_DENY="${CAN_I_DENY:-}" CAN_I_ERROR="${CAN_I_ERROR:-}" \
+    CAN_I_REPLY_TO="${CAN_I_REPLY_TO:-}" CAN_I_REPLY="${CAN_I_REPLY:-}" CAN_I_REPLY_STATUS="${CAN_I_REPLY_STATUS:-0}" \
     BSOD_DET__VALIDATE__CRASH_SETTINGS="${validatorOverride-$BATS_TMPDIR/guest/validate-crash-settings.ps1}" \
     BSOD_DET__CONFIGURE__DUMPS="${configureDumpsOverride:-}" BSOD_DET__EVIDENCE__MIN_FREE_GIB="${minFreeGiB:-}" \
     BSOD_DET__RECOVERY__IMAGE="${recoveryImageEnv:-}" "${preflightEnvArr[@]}" \
@@ -449,6 +458,116 @@ RunPreflight() {
   grep -qxF "$check" "$OC_LOG"
   if grep -E '^(apply -f|get pod bsod-probe-)' "$OC_LOG"; then false; fi
   [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$AGENT_LOG" ]
+  # It still comes first: no VirtualMachineExport check runs after its denial.
+  if grep -F virtualmachineexports "$OC_LOG"; then false; fi
+}
+
+# The resource and purpose of preflight's VirtualMachineExport access checks.
+VME_RESOURCE='virtualmachineexports.export.kubevirt.io'
+VME_PURPOSE='(needed by bsod-watcher.sh for the memory-dump VirtualMachineExport)'
+
+# ResetRbacRun: forget the previous preflight run's output, calls and settings of the access-check stand-in.
+ResetRbacRun() {
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/apply.log" "$AGENT_LOG"
+  CAN_I_DENY=''; CAN_I_ERROR=''; CAN_I_REPLY_TO=''; CAN_I_REPLY=''; CAN_I_REPLY_STATUS=0
+}
+
+# AssertStoppedInRbac VERB: preflight failed at the VERB access check on VirtualMachineExports in fixture-ns, its last
+#   cluster call, after the unchanged port-forward check; no probe Pod, no guest call and no metadata.
+AssertStoppedInRbac() {
+  [ "$status" -ne 0 ]
+  grep -qxF 'auth can-i create pods --subresource=portforward -n fixture-ns' "$OC_LOG"
+  [ "$(tail -n 1 "$OC_LOG")" = "auth can-i ${1:?} $VME_RESOURCE -n fixture-ns" ]
+  if grep -E '^(apply -f|get pod bsod-probe-)' "$OC_LOG"; then false; fi
+  [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$AGENT_LOG" ]
+  [ ! -e "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]
+}
+
+@test 'preflight checks get, create and delete on VirtualMachineExports in the VM namespace after the port-forward check' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  local portForward='auth can-i create pods --subresource=portforward -n fixture-ns'
+  RunPreflight
+  [ "$status" -eq 0 ]
+  # Exactly the three verbs bsod-watcher.sh uses, once each and in the VM namespace; no other verb on that resource.
+  [ "$(grep -F "$VME_RESOURCE" "$OC_LOG")" = "$(printf "auth can-i %s $VME_RESOURCE -n fixture-ns\n" get create delete)" ]
+  # The port-forward check is unchanged and still first; the export checks follow it, before the other permissions and
+  #   the probe Pod.
+  [ "$(grep -cxF "$portForward" "$OC_LOG")" -eq 1 ]
+  [ "$(grep -nxF "$portForward" "$OC_LOG" | cut -d: -f1)" -lt "$(grep -nF "can-i get $VME_RESOURCE" "$OC_LOG" | cut -d: -f1)" ]
+  [ "$(grep -nF "can-i delete $VME_RESOURCE" "$OC_LOG" | cut -d: -f1)" -lt \
+    "$(grep -nxF 'auth can-i get virtualmachines.kubevirt.io -n fixture-ns' "$OC_LOG" | cut -d: -f1)" ]
+  [ "$(grep -nF "can-i delete $VME_RESOURCE" "$OC_LOG" | cut -d: -f1)" -lt "$(grep -n '^apply -f' "$OC_LOG" | head -1 | cut -d: -f1)" ]
+  # Self access reviews only: no export is created, read or deleted, and no role or binding is touched.
+  if grep -v '^auth can-i ' "$OC_LOG" | grep -iE 'virtualmachineexport|vmexport|export\.kubevirt\.io|role|policy'; then false; fi
+  [ "$(jq -sc '[.[].kind] | unique' "$BATS_TMPDIR/apply.log")" = '["Pod"]' ]
+  if grep -i vmexport "$BATS_TMPDIR/virtctl.log"; then false; fi
+  AssertPassiveGuestCalls
+}
+
+@test 'preflight stops in the rbac phase when any VirtualMachineExport verb is denied' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  local verb=''
+  for verb in get create delete; do
+    ResetRbacRun
+    CAN_I_DENY="can-i $verb $VME_RESOURCE"; RunPreflight
+    # The message names the verb, the resource and the namespace.
+    [[ "$output" == *"preflight-rhov: ERROR: [rbac] RBAC denies $verb on $VME_RESOURCE in namespace fixture-ns $VME_PURPOSE"* ]]
+    AssertStoppedInRbac "$verb"
+  done
+  # A denial with a reason, as oc prints it, is a denial too.
+  ResetRbacRun
+  CAN_I_REPLY_TO="can-i delete $VME_RESOURCE" CAN_I_REPLY='no - RBAC: synthetic reason' CAN_I_REPLY_STATUS=1; RunPreflight
+  [[ "$output" == *"[rbac] RBAC denies delete on $VME_RESOURCE in namespace fixture-ns $VME_PURPOSE"* ]]
+  AssertStoppedInRbac delete
+}
+
+@test 'preflight fails closed when a VirtualMachineExport access check gets no yes or no answer' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  local verb=''
+  # An API error (no answer, exit 1): a failed check rather than a denial, with oc's own error kept on stderr.
+  for verb in get create delete; do
+    ResetRbacRun
+    CAN_I_ERROR="can-i $verb $VME_RESOURCE"; RunPreflight
+    [[ "$output" == *"preflight-rhov: ERROR: [rbac] cannot check $verb on $VME_RESOURCE in namespace fixture-ns: oc auth can-i exited 1 without a plain yes or no (answer: <none>) $VME_PURPOSE; the run stops rather than assume access"* ]]
+    [[ "$output" == *'error: You must be logged in to the server (Unauthorized)'* ]]
+    [[ "$output" != *'RBAC denies'* ]]
+    AssertStoppedInRbac "$verb"
+  done
+  # Anything but exactly `yes` with exit status 0 is not permission: <exit status>|<output>|<answer in the message>.
+  local item='' reply=''
+  local -a caseArr=('0|maybe|maybe' '1|yes|yes' '0|yes |yes ' $'0|yes\nextra|yes\nextra' '0|yesterday|yesterday' '0||<none>')
+  for item in "${caseArr[@]}"; do
+    reply="${item#*|}"
+    ResetRbacRun
+    CAN_I_REPLY_TO="can-i create $VME_RESOURCE" CAN_I_REPLY="${reply%%|*}" CAN_I_REPLY_STATUS="${item%%|*}"; RunPreflight
+    [[ "$output" == *"[rbac] cannot check create on $VME_RESOURCE in namespace fixture-ns: oc auth can-i exited ${item%%|*} without a plain yes or no"* ]]
+    [[ "$output" != *'RBAC denies'* ]]
+    AssertStoppedInRbac create
+  done
+}
+
+@test 'source contracts: preflight checks exactly the VirtualMachineExport verbs bsod-watcher.sh uses' {
+  typeset watcher="$hostDir/bsod-watcher.sh" preflight="$hostDir/preflight-rhov.sh"
+  # The watcher creates its export with `oc create`, polls it with `oc get` and removes it with a raw DELETE of its path;
+  #   virtctl only downloads it and keeps it (--keep-vme).
+  [ "$(grep -c 'kind:"VirtualMachineExport"' "$watcher")" -eq 1 ]
+  [ "$(grep -cF "oc --request-timeout=30s create -f - -o jsonpath='{.metadata.uid}'" "$watcher")" -eq 1 ]
+  [ "$(grep -cF 'oc --request-timeout=30s get virtualmachineexport "${exportName}" -n "${cfgArr[ns]}"' "$watcher")" -eq 1 ]
+  [ "$(grep -cF 'oc --request-timeout=30s delete -f - --raw "/apis/export.kubevirt.io/v1beta1/namespaces/${cfgArr[ns]}/virtualmachineexports/${createdExport}"' "$watcher")" -eq 1 ]
+  # No other oc call names an export, by any of its names (no list, watch, patch, apply or replace), and the only virtctl
+  #   export command downloads it and keeps it.
+  [ "$(grep -cE '\boc .*(virtualmachineexports?|vmexports?|export\.kubevirt\.io)' "$watcher")" -eq 2 ]
+  [ "$(grep -cE '^ *virtctl vmexport ' "$watcher")" -eq 1 ]
+  [ "$(grep -cE '^ *virtctl vmexport download .* --keep-vme' "$watcher")" -eq 1 ]
+  # Preflight checks get, create and delete on that resource and nothing else on it.
+  [ "$(grep -cxF 'for verb in get create delete; do' "$preflight")" -eq 1 ]
+  [ "$(grep -c 'virtualmachineexports\.export\.kubevirt\.io' "$preflight")" -eq 1 ]
+  grep -qF "    RequireAccess \"\${verb}\" virtualmachineexports.export.kubevirt.io '" "$preflight"
+  # Each check is bounded by the API request timeout the other access checks use.
+  grep -qxF '    answer="$(oc --request-timeout=30s auth can-i "${verb}" "${resource}" -n "${cfgArr[ns]}")" || es=$?' "$preflight"
 }
 
 @test 'preflight remote-command failure is actionable and bounded' {

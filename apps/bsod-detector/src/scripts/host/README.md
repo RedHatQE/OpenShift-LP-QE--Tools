@@ -124,7 +124,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
 | `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
 | `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump guest disk size) and waits up to 120 s for it to bind |
-| `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
+| `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then `get`, `create` and `delete` on `virtualmachineexports.export.kubevirt.io` (see VirtualMachineExport permissions), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
 | `recovery-image` | A probe Pod checks the recovery image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
 | `guest` | Every call through `bridge--host-guest.py`: QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
 | `metadata` | All metadata fields present | Writes `--metadata` (mode `0600`, through a temporary file) |
@@ -146,9 +146,20 @@ namespace. Preflight checks it with `oc auth can-i create pods --subresource=por
 `pods/portforward`, `auth can-i` would check a Pod named `portforward` instead. A denial stops preflight in the `rbac` phase,
 before the probe Pod and any guest call, with an error naming the subresource and the namespace. The check is a self access
 review only. It does not open a port-forward, create an export or grant anything, and it does not check the other access the
-download uses (reading the VirtualMachineExport, its Service and its token Secret, listing Pods), that the export server Pod is
-reachable, or the `get` verb that WebSocket port-forward requests are authorized with on clusters without the
-`AuthorizePodWebsocketUpgradeCreatePermission` feature gate (on by default from Kubernetes 1.35).
+download uses (the export's Service and token Secret, listing Pods; reading the VirtualMachineExport is checked, see below), that
+the export server Pod is reachable, or the `get` verb that WebSocket port-forward requests are authorized with on clusters
+without the `AuthorizePodWebsocketUpgradeCreatePermission` feature gate (on by default from Kubernetes 1.35).
+
+**VirtualMachineExport permissions**: `bsod-watcher.sh` exports the memory-dump PVC through a VirtualMachineExport in the VM
+namespace with exactly three verbs: `oc create` makes it, `oc get` polls its phase (`virtctl vmexport download --keep-vme`
+reads it too and leaves it in place) and a raw `oc delete` removes it. Right after the port-forward check, preflight runs
+`oc auth can-i <verb> virtualmachineexports.export.kubevirt.io -n <namespace>` for `get`, `create` and `delete`, in that
+order. Only exactly `yes` with exit status 0 passes. A `no` (also `no - <reason>`) stops preflight in the `rbac` phase with
+`RBAC denies <verb> on virtualmachineexports.export.kubevirt.io in namespace <namespace>`; any other result (an API or
+connection error without an answer, a timeout, any other output) stops it with `cannot check <verb> on ...` and the answer it
+got, rather than being taken as permission; an error `oc` printed precedes it. Both happen before the probe Pod and any guest
+call. These are self access reviews only: preflight does not create, read or delete an export, and grants nothing; the
+watcher's export steps are unchanged.
 
 **Recovery image**: `--recovery-image` (or `BSOD_DET__RECOVERY__IMAGE`) must be digest-pinned: it must end in
 `@sha256:<64 hex digits>`, optionally after a tag (`IMAGE:TAG@sha256:DIGEST`, the form that `bsod-runner.sh`
