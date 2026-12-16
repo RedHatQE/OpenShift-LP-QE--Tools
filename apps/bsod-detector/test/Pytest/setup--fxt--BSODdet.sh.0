@@ -16,7 +16,7 @@ Steps:
        is already there.
     2. Install requirements--pytest.txt into it with pip, from the configured package index.
     3. List each test file of the suite with its number of tests, with run-tests--pytest.sh --collect-only -qq run by
-       the virtualenv's Python; no test runs.
+       the virtualenv's Python and without PYTEST_ADDOPTS, PYTEST_PLUGINS or BASH_ENV; no test runs.
 Nothing is deleted, and in the checkout only .venv is written (pip also uses its usual cache and temporary files). A
 .venv that is a symlink or not a complete virtualenv (pyvenv.cfg, bin/python and bin/activate) is refused and left
 as it is; delete it yourself to start over. No cluster is contacted, and neither bsod-runner.sh nor the live watch in
@@ -59,7 +59,10 @@ fi
 "${venvDir}/bin/python" -m pip install -r "${reqFile}"
 
 # Discovery: the existing runner, with the virtualenv's python3 first on PATH, lists the suite's files without running
-#   a test (it also writes no cache or bytecode into the checkout).
+#   a test (it also writes no cache or bytecode into the checkout). Ambient pytest options and plugins are dropped
+#   first: a PYTEST_ADDOPTS naming live/ (or `-o testpaths=live`) or a PYTEST_PLUGINS of live.conftest would load the
+#   live watch's conftest.py here. BASH_ENV goes too, as a file it names could export them again for the runner.
+unset PYTEST_ADDOPTS PYTEST_PLUGINS BASH_ENV
 PATH="${venvDir}/bin:${PATH}" bash "${suiteRunner}" --collect-only -qq
 
 true

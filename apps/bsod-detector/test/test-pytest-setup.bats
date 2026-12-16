@@ -59,7 +59,8 @@ case "$*" in
   '-m pip install -r '*) exit "${PIP_STATUS:-0}" ;;
   '-c import pytest') exit 0 ;;
   '-m pytest -c pytest--offline.ini --collect-only -qq')
-    printf 'pytest-cwd %s PYTHONDONTWRITEBYTECODE=%s\n' "$PWD" "${PYTHONDONTWRITEBYTECODE:-}" >> "$CALL_LOG"
+    printf 'pytest-cwd %s PYTHONDONTWRITEBYTECODE=%s PYTEST_ADDOPTS=%s PYTEST_PLUGINS=%s\n' "$PWD" \
+      "${PYTHONDONTWRITEBYTECODE:-}" "${PYTEST_ADDOPTS-<unset>}" "${PYTEST_PLUGINS-<unset>}" >> "$CALL_LOG"
     exit "${PYTEST_STATUS:-0}" ;;
 esac
 printf 'unexpected venv-python %s\n' "$*" >> "$CALL_LOG"; exit 95
@@ -101,7 +102,8 @@ ExpectedCalls() {
   printf '%s\n' 'python3 version-check'
   [ "$withVenv" = 0 ] || printf '%s\n' "python3 -m venv $suite/.venv"
   printf '%s\n' "venv-python -m pip install -r $suite/requirements--pytest.txt" 'venv-python -c import pytest' \
-    'venv-python -m pytest -c pytest--offline.ini --collect-only -qq' "pytest-cwd $suite PYTHONDONTWRITEBYTECODE=1"
+    'venv-python -m pytest -c pytest--offline.ini --collect-only -qq' \
+    "pytest-cwd $suite PYTHONDONTWRITEBYTECODE=1 PYTEST_ADDOPTS=<unset> PYTEST_PLUGINS=<unset>"
 }
 
 @test "setup: -h and --help print the usage on stdout and change nothing" {
@@ -143,6 +145,16 @@ ExpectedCalls() {
   # The script itself writes nothing to HOME (pip, a stand-in here, keeps its usual cache in a real run).
   [ -z "$(find "$homeDir" -mindepth 1 -print -quit)" ]
   [ ! -e "$BATS_TMPDIR/no-kubeconfig" ]
+}
+
+@test "setup: ambient PYTEST_ADDOPTS and PYTEST_PLUGINS do not reach the listing, also not through BASH_ENV" {
+  # Either would load the live watch's conftest.py in the listing: a live/ path or plugin live.conftest. A BASH_ENV file
+  #   that exports them again would do so for the runner's bash.
+  printf 'export PYTEST_ADDOPTS=live PYTEST_PLUGINS=live.conftest\n' > "$BATS_TMPDIR/bash-env"
+  stubEnvArr=(PYTEST_ADDOPTS='live -o testpaths=live' PYTEST_PLUGINS='live.conftest' BASH_ENV="$BATS_TMPDIR/bash-env")
+  RunSetup
+  [ "$status" -eq 0 ]
+  [ "$(cat "$callLog")" == "$(ExpectedCalls 1)" ]
 }
 
 @test "setup: the README's relative call from the repository root ignores CDPATH" {
@@ -208,10 +220,10 @@ ExpectedCalls() {
   [ "$(Snapshot "$checkout")" == "$before" ]
 }
 
-@test "setup: a failed install stops before the listing and deletes nothing; the next run reuses the virtualenv" {
-  stubEnvArr=(PIP_STATUS=1)
+@test "setup: a failed install exits with its status before the listing and keeps .venv for the next run" {
+  stubEnvArr=(PIP_STATUS=3)
   RunSetup
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 3 ]
   [ "$(cat "$callLog")" == "$(ExpectedCalls 1 | head -n 3)" ]
   [ -f "$suite/.venv/pyvenv.cfg" ]
   stubEnvArr=()
@@ -221,10 +233,10 @@ ExpectedCalls() {
   [ "$(cat "$callLog")" == "$(ExpectedCalls 0)" ]
 }
 
-@test "setup: a failed listing fails the setup and keeps the virtualenv" {
-  stubEnvArr=(PYTEST_STATUS=1)
+@test "setup: a failed listing fails the setup with pytest's status and keeps the virtualenv" {
+  stubEnvArr=(PYTEST_STATUS=2)
   RunSetup
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 2 ]
   [ "$(cat "$callLog")" == "$(ExpectedCalls 1)" ]
   [ -f "$suite/.venv/pyvenv.cfg" ]
 }

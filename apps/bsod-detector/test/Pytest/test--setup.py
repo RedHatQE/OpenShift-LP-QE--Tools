@@ -23,6 +23,8 @@ SETUP_SCRIPT = SUITE_DIR / 'setup--fxt--BSODdet.sh.0'
 REQUIREMENTS = SUITE_DIR / 'requirements--pytest.txt'
 OFFLINE_CONFTEST = SUITE_DIR / 'conftest.py'
 LIVE_CONFTEST = SUITE_DIR / 'live' / 'conftest.py'
+# The setup's git-ignored virtualenv: third-party packages, not this tool's code.
+SETUP_VENV = SUITE_DIR / '.venv'
 INI_FILES = (SUITE_DIR / 'pytest--offline.ini', SUITE_DIR / 'live' / 'pytest--live.ini')
 # Commands the setup never runs, also by absolute path: cluster, network, version control, privilege and container
 #   tools, and anything that deletes, moves, copies, links or changes permissions, unpacks or evaluates.
@@ -50,11 +52,8 @@ def SetupCode(script: str) -> str:
 
 
 def PythonFiles(root: Path) -> list[Path]:
-    '''The Python files under `root`, without hidden directories (such as the setup's .venv) and bytecode caches.'''
-    return sorted(
-        path for path in root.rglob('*.py')
-        if not any(part.startswith('.') or part == '__pycache__' for part in path.relative_to(root).parts)
-    )
+    '''The Python files under `root`, apart from those in the setup's .venv.'''
+    return sorted(path for path in root.rglob('*.py') if not path.is_relative_to(SETUP_VENV))
 
 
 def DefinedFixtures(path: Path) -> list[str]:
@@ -120,10 +119,22 @@ def test_Setup_RunsNoClusterNetworkPrivilegeOrPipelineCommand(fxtSetupSource):
         assert not re.search(rf'(?<![\w.${{-]){re.escape(command)}(?![\w.-])', code), command
     for name in FORBIDDEN_NAMES:
         assert name.lower() not in code.lower(), name
-    # Besides python3 and pip, it starts only the existing offline runner, listing the suite without running a test.
+    # Besides python3 and pip, it starts only the existing offline runner, listing the suite without running a test and
+    #   without ambient pytest options or plugins, which could load the live conftest (BASH_ENV could set them again).
     assert re.findall(r'.*\bbash\b.*', code) == [
         'PATH="${venvDir}/bin:${PATH}" bash "${suiteRunner}" --collect-only -qq']
+    assert code.index('\nunset PYTEST_ADDOPTS PYTEST_PLUGINS BASH_ENV\n') < code.index(' bash "${suiteRunner}"')
     assert 'typeset suiteRunner="${suiteDir}/run-tests--pytest.sh"\n' in code
+
+
+def test_PythonFiles_SkipsOnlyTheSetupVirtualenv(monkeypatch, tmp_path):
+    # Any other hidden directory stays in the scans below, so a tracked hidden path cannot be masked.
+    monkeypatch.setitem(globals(), 'SETUP_VENV', tmp_path / '.venv')
+    for name in ('conftest.py', '.hidden/conftest.py', '.venv/lib/conftest.py', '.venv2/conftest.py'):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text('', encoding='utf-8')
+    assert [str(path.relative_to(tmp_path)) for path in PythonFiles(tmp_path)] == [
+        '.hidden/conftest.py', '.venv2/conftest.py', 'conftest.py']
 
 
 def test_Fixtures_HaveOneDefinitionAndOneRegistrationPerPytestRoot():
