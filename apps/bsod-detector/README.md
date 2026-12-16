@@ -42,7 +42,10 @@ capture decisions) runs with `bash apps/bsod-detector/test/Pytest/run-tests--pyt
 `bsod-runner.sh --mode watch` against one dedicated test VM. It starts the runner only when the test calls `Watch()` and
 `BSOD_DET__FXT__WATCH_TARGET` names exactly that `<namespace>/<vm>`, and adds no command, option or VM lifecycle action
 of its own; see [`test/Pytest/docs/guide--BSODdet.md`](test/Pytest/docs/guide--BSODdet.md). The offline pytest suite
-covers it with an inert process stand-in.
+covers it with an inert process stand-in. The packaged live watch in [`test/Pytest/live/`](test/Pytest/live/) runs it
+for one authorized VM named on the command line; the pytest README's
+[Live passive watch](test/Pytest/README.md#live-passive-watch-opt-in-outside-this-suite) runs it in one terminal and,
+in a second, follows the runner log and prints the run ID once the runner reports the watcher armed.
 
 **Proof of concept:** The BSOD detector watches for crashes; it does not initiate them. To learn how it validates
 artifacts and produces evidence summaries without crashing a VM, run the offline pytest suite documented in
@@ -127,11 +130,11 @@ This section explains what each artifact contains and how to use it, with illust
 {
   "runId": "20261013T070250Z-watch-837674-22539",
   "namespace": "windows-bsod",
-  "vm": "win2022-vm-hjoshi1",
-  "launcherPod": "virt-launcher-win2022-vm-hjoshi1-vtfdn",
-  "domain": "windows-bsod_win2022-vm-hjoshi1",
-  "node": "integrity-gs04.sys.eng.rdu2.dc.redhat.com",
-  "memoryDumpPvc": "win2022-vm-hjoshi1-memdump",
+  "vm": "win-test-vm",
+  "launcherPod": "virt-launcher-win-test-vm-vtfdn",
+  "domain": "windows-bsod_win-test-vm",
+  "node": "worker-0.example.com",
+  "memoryDumpPvc": "win-test-vm-memdump",
   "snapshotClass": "ocs-storagecluster-rbdplugin-snapclass",
   "recoveryImage": "quay.io/kubevirt/libguestfs-tools@sha256:4091...",
   "recoveryImageContract": "bash+guestfish-v2",
@@ -212,8 +215,8 @@ vol -f memory-windows.dmp windows.driverscan.DriverScan
 **Key sections**:
 ```xml
 <domain type='kvm' id='1'>
-  <name>windows-bsod_win2022-vm-hjoshi1</name>
-  <uuid>01ef375f-60c1-44d5-94a9-c91122957409</uuid>
+  <name>windows-bsod_win-test-vm</name>
+  <uuid>00000000-0000-0000-0000-000000000000</uuid>
   <memory unit='KiB'>16777216</memory>  <!-- 16 GB -->
   <currentMemory unit='KiB'>16777216</currentMemory>
   <vcpu placement='static' current='4'>16</vcpu>
@@ -278,7 +281,7 @@ grep -i "vcpu" launcher-compute.log         # vCPU state
 ```json
 {
   "ok": true,
-  "vm": "windows-bsod_win2022-vm-hjoshi1",
+  "vm": "windows-bsod_win-test-vm",
   "collectedAt": "2026-10-13T07:12:08Z",
   "kernelSignals": [
     {
@@ -456,7 +459,7 @@ The former `extraction.log` is no longer produced. Extraction now inherits stdou
 {
   "ok": true,
   "runId": "20261013T070250Z-watch-837674-22539",
-  "vm": "win2022-vm-hjoshi1",
+  "vm": "win-test-vm",
   "namespace": "windows-bsod",
   "mode": "natural-rhov",
   "artifacts": [
@@ -486,7 +489,7 @@ jq '.invalidArtifacts' ...               # [] = all files structurally valid
 
 **Example sections**:
 ```
-[07:02:50] preflight passed; preparing watcher for windows-bsod/win2022-vm-hjoshi1
+[07:02:50] preflight passed; preparing watcher for windows-bsod/win-test-vm
 [07:02:51] qemu guest agent and event watch healthy; watcher armed
 [07:10:50] missed ping 1/2 (domstate=paused)
 [07:10:55] missed ping 2/2 (domstate=paused)
@@ -495,7 +498,7 @@ jq '.invalidArtifacts' ...               # [] = all files structurally valid
 [07:11:55] KubeVirt memory-dump request submitted
 [07:20:50] validated KubeVirt memory dump: vm-memory.elf.tar.gz
 [07:20:55] VNC screenshot captured
-[07:12:08] captured launcher/domain diagnostics for node integrity-gs04.sys.eng.rdu2.dc.redhat.com
+[07:12:08] captured launcher/domain diagnostics for node worker-0.example.com
 ```
 
 **Use for**: Debugging timing issues, understanding detection flow, finding which step failed.
@@ -873,9 +876,28 @@ Preflight never changes these settings: it runs the read-only `validate-crash-se
 match `src/data/crash-control.json`. A `watch`-mode preflight runs it under the image's own PowerShell execution policy,
 without an override, so that policy must allow the uploaded script. See [`src/scripts/guest/README.md`](src/scripts/guest/README.md).
 
+**Driver compatibility:** All three storage drivers (viostor, vioscsi, storahci) are installed in the image. Windows PnP activates only the one matching the hardware presented at boot — installing all three has no impact on VM operations.
+
+---
+
+## Files
+
+Each directory's README documents its files:
+
+| Directory | Documentation |
+|---|---|
+| `src/scripts/bsod-pipeline/` | [Runner README](src/scripts/bsod-pipeline/README.md): passive watch usage, effects, artifacts and troubleshooting of `bsod-runner.sh` |
+| `src/scripts/host/` | [Host README](src/scripts/host/README.md): preflight, watcher, bridge, offline extractor, `reliability.py` and host-signal parser |
+| `src/scripts/guest/` | [Guest README](src/scripts/guest/README.md): `configure--OS.ps1`, run by hand, and the read-only `validate-crash-settings.ps1` that preflight runs |
+| `src/data/` | [Data README](src/data/README.md): each data file and the scripts that read it; `bugcheck-codes.json` and `event-sources.json` are reference data that no script reads at run time |
+| `src/spec/` | [Spec README](src/spec/README.md): templates for one disposable test VM, rendered with `envsubst` and applied by an operator; no script applies them |
+| `test/Pytest/` | [Pytest README](test/Pytest/README.md): the offline pytest suite, `fxtBSODdet` (guide in `docs/`) and the opt-in live watch in two terminals |
+
 ```text
 apps/bsod-detector/
 ├── README.md (this file)
+├── .AI_README.md                              # Agent notes for this tool
+├── .AI_HISTORY.md                             # Significant changes and decisions
 ├── src/
 │   ├── scripts/
 │   │   ├── bsod-pipeline/
@@ -900,16 +922,24 @@ apps/bsod-detector/
 │   │   ├── dv.yaml                            # VM root disk: CSI clone of the source (CDI DataVolume)
 │   │   └── vm-spec.yaml                       # Disposable test VM (KubeVirt VirtualMachine, runStrategy Manual)
 │   └── data/
+│       ├── README.md                          # Each data file and the scripts that read it
 │       ├── crash-control.json                 # CrashControl registry values
 │       ├── bugcheck-codes.json                # Windows bugcheck code database
 │       ├── event-sources.json                 # EventLog source definitions (reference data)
 │       ├── guestfs-image.json                 # Pinned default guestfs image (probe + offline extraction)
 │       └── host-signals.json                  # Host signal definitions
 └── test/
-    └── ...                                    # Unit tests
+    ├── run-tests.sh                           # Offline unittest and Bats suites
+    ├── test-*.bats, test-helper.bash          # Bats suites and their helper
+    ├── test_*.py                              # Python unit tests; shared samples in fixtures/
+    ├── bsod_fixture/libs/                     # Pytest fixture libraries (offline suite and live watch)
+    └── Pytest/
+        ├── README.md                          # Offline pytest suite; opt-in live watch in two terminals
+        ├── run-tests--pytest.sh               # Offline pytest suite runner
+        ├── fixtures/BSODdet.py                # Opt-in fxtBSODdet fixture
+        ├── docs/guide--BSODdet.md             # Fixture guide
+        └── live/                              # Opt-in live passive watch, never collected offline
 ```
-
-**Driver compatibility:** All three storage drivers (viostor, vioscsi, storahci) are installed in the image. Windows PnP activates only the one matching the hardware presented at boot — installing all three has no impact on VM operations.
 
 ---
 

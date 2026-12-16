@@ -195,9 +195,9 @@ watcher, injects nothing and waits for a crash that happens on its own (see the 
 
 Before you start:
 
-- **Cluster context**: a host shell whose `oc` is logged in to the cluster that runs the VM. The fixture passes this
-  environment to the runner apart from `BSOD_*` settings, and never reads, sets or logs credentials. The host tools
-  and permissions are those of the runner README's
+- **Cluster context** (terminal 1 only): a host shell whose `oc` is logged in to the cluster that runs the VM. The
+  fixture passes this environment to the runner apart from `BSOD_*` settings, and never reads, sets or logs
+  credentials. The host tools and permissions are those of the runner README's
   [Prerequisites](../../src/scripts/bsod-pipeline/README.md#prerequisites).
 - **Target**: one disposable Windows test VM that you are authorized to watch and whose crash and stop are acceptable,
   already Running (`runStrategy: Manual`, a responding QEMU guest agent) and prepared with `configure--OS.ps1`. Neither
@@ -213,12 +213,15 @@ Before you start:
     VM, so it stays Stopped.
   - Without such a crash before the deadline, the run fails and the VM is not stopped.
 - **One watch at a time**: no other `Watch()` call, runner or watcher against the same VM, and no parallel test runs.
+- **Two terminals**: as the same user on the same host, with bash 4.4 or later, GNU coreutils (`mktemp`, `stat`,
+  `tail` with `--pid`), GNU findutils (`find`) and util-linux `flock`, as on RHEL or Fedora. Terminal 2 makes no
+  cluster call.
 
 The package has its own configuration and stays out of every other run:
 
 - [`live/pytest--live.ini`](live/pytest--live.ini) sets the import paths and collects only `watch--*.py`. Used as `-c`
   with `live/` as the only path, it makes `live/` pytest's root, so this suite's `conftest.py` and its offline guards
-  are not loaded there. Spell both paths the same way, as the example below does.
+  are not loaded there. Spell both paths the same way, as terminal 1 below does.
 - [`live/conftest.py`](live/conftest.py) registers `fxtBSODdet` and configures it, through indirect parametrization,
   from `--bsod-target <namespace>/<vm>`, `--bsod-evidence-dir <dir>` and, optionally, `--bsod-armed-timeout-sec
   <seconds>`, typed on the command line. It never takes them from the environment (`PYTEST_ADDOPTS` included) or an
@@ -231,76 +234,210 @@ The package has its own configuration and stays out of every other run:
   refuses to start the runner unless `BSOD_DET__FXT__WATCH_TARGET` names exactly the target given with
   `--bsod-target`.
 
-An example, run from the repository root. The namespace, VM and evidence directory are the guide's example names:
-replace all three, and keep `--bsod-target` and `BSOD_DET__FXT__WATCH_TARGET` identical. Each run uses a new temporary
-directory with its own virtualenv and `--basetemp`.
+Terminal 1 runs the watch. Terminal 2 follows the runner log and prints the run ID once the runner reports the watcher
+armed. Nothing has to be copied from one terminal to the other: terminal 1 publishes its run through a private local
+handoff (see [Handoff between the terminals](#handoff-between-the-terminals)).
+
+### Terminal 1: run the watch
+
+From the repository root, set the two values for your authorized test VM and your evidence directory, then paste the
+rest unchanged. `bsodTarget` is the only place where the target is written: it sets both `--bsod-target` and the opt-in
+`BSOD_DET__FXT__WATCH_TARGET`.
 
 ```bash
-bsodTestDir="$(pwd)/apps/bsod-detector/test"
+bsodTarget='<namespace>/<vm>'                    # The one authorized test VM.
+bsodEvidenceDir='<absolute evidence directory>'  # Existing, readable and writable, not a symlink.
 
-# A new temporary directory outside the checkout for this run: its own virtualenv and --basetemp.
-runDir="$(mktemp -d)"
-python3 -m venv "${runDir}/venv"
-"${runDir}/venv/bin/python" -m pip install -r "${bsodTestDir}/Pytest/requirements--pytest.txt"
-baseTemp="${runDir}/basetemp"
-echo "basetemp: ${baseTemp}"
-
-# In a subshell: stop if the evidence directory is missing, not writable or a symlink; otherwise set the operator's
-#   opt-in for the same target and run the packaged watch, whose pytest exit status becomes the subshell's.
-(
-    [ -d /srv/bsod-evidence ] && [ -w /srv/bsod-evidence ] && [ ! -L /srv/bsod-evidence ] ||
-        { echo 'evidence directory /srv/bsod-evidence is missing, not writable or a symlink' >&2; exit 1; }
+( set -euxo pipefail; shopt -s inherit_errexit
+    umask 077   # Everything this terminal creates is private.
+    typeset pytestDir="${PWD}/apps/bsod-detector/test/Pytest"
+    typeset handoffDir="${XDG_RUNTIME_DIR:-${HOME}/.cache}/bsod-detector--live-watch"
+    typeset dnsLabelRe='[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?'
+    typeset runDir=''
+    [ -f "${pytestDir}/live/pytest--live.ini" ] || { echo 'run this from the repository root' 1>&2; exit 1; }
+    [[ "${bsodTarget}" =~ ^${dnsLabelRe}/${dnsLabelRe}$ ]] ||
+        { echo "bsodTarget is not <namespace>/<vm>: ${bsodTarget}" 1>&2; exit 1; }
+    if [[ "${bsodEvidenceDir}" != /* ]] || ! [ -d "${bsodEvidenceDir}" ] || [ -L "${bsodEvidenceDir}" ] ||
+        ! [ -r "${bsodEvidenceDir}" ] || ! [ -w "${bsodEvidenceDir}" ] || ! [ -x "${bsodEvidenceDir}" ]; then
+        echo "evidence directory ${bsodEvidenceDir}: not absolute, missing, a symlink or not readable and writable" 1>&2
+        exit 1
+    fi
+    # The private handoff directory (mode 0700) and its lock: one live watch of this account at a time. A follower's
+    #   check holds the lock for an instant only, hence a short wait instead of none.
+    mkdir -p -- "${handoffDir}"
+    if [ -L "${handoffDir}" ] || ! [ -O "${handoffDir}" ]; then
+        echo "${handoffDir} is a symlink or not owned by you" 1>&2; exit 1
+    fi
+    chmod 700 -- "${handoffDir}"
+    exec 9> "${handoffDir}/lock"
+    flock -w 5 9 || { echo 'another live watch of this account is still running; wait until it ends' 1>&2; exit 1; }
+    rm -f -- "${handoffDir}/current-run"
+    # A new private directory (mode 0700) for this run: its own virtualenv and a new --basetemp.
+    runDir="$(mktemp -d)"
+    python3 -m venv "${runDir}/venv"
+    "${runDir}/venv/bin/python" -m pip install -r "${pytestDir}/requirements--pytest.txt"
+    # Publish the run for terminal 2: written aside, then renamed into place. BASHPID is this subshell, which `exec`
+    #   turns into pytest; pytest keeps the lock until it exits.
+    printf '%s\n' "${runDir}" "${bsodTarget}" "${BASHPID}" 1> "${handoffDir}/current-run.new"
+    mv -f -- "${handoffDir}/current-run.new" "${handoffDir}/current-run"
     unset PYTEST_ADDOPTS
-    export BSOD_DET__FXT__WATCH_TARGET='bsod-test/win-test-vm' PYTHONDONTWRITEBYTECODE=1
-    exec "${runDir}/venv/bin/python" -m pytest -c "${bsodTestDir}/Pytest/live/pytest--live.ini" \
-        "${bsodTestDir}/Pytest/live" -v -s --basetemp "${baseTemp}" \
-        --bsod-target bsod-test/win-test-vm --bsod-evidence-dir /srv/bsod-evidence
+    export BSOD_DET__FXT__WATCH_TARGET="${bsodTarget}" PYTHONDONTWRITEBYTECODE=1
+    exec "${runDir}/venv/bin/python" -m pytest -c "${pytestDir}/live/pytest--live.ini" "${pytestDir}/live" -v -s \
+        --basetemp "${runDir}/basetemp" --bsod-target "${bsodTarget}" --bsod-evidence-dir "${bsodEvidenceDir}"
 )
+echo "exit status: $?"
 ```
 
-- `PYTHONDONTWRITEBYTECODE=1` keeps bytecode out of the checkout, and `unset PYTEST_ADDOPTS` keeps options from the
-  environment out. The opt-in exists only inside the subshell, for this run.
-- To check the command without starting anything, add `--collect-only`: pytest lists the one test and exits.
-- The subshell's exit status is pytest's, or 1 when the evidence directory check stopped it; `echo $?` right after it
-  shows the status.
-- Do not reuse a `--basetemp`: pytest empties an existing one when it starts, which deletes the earlier run's runner
-  log. For another run, start again from a new `mktemp -d` directory instead of running pytest again in this one.
+- The opt-in exists only inside the subshell, for this run. `unset PYTEST_ADDOPTS` keeps options from the environment
+  out, and `PYTHONDONTWRITEBYTECODE=1` keeps bytecode out of the checkout.
+- Every run starts from a new local run directory from `mktemp -d` (mode 0700) with its own virtualenv and a new
+  `--basetemp`, so no earlier runner log is emptied (pytest empties an existing `--basetemp` when it starts) and no
+  other user can read the log. For another run, paste the block again instead of running pytest again in an earlier
+  local run directory.
+- pytest runs in the foreground, so its output, a failed test (with `logPath` in the assertion message) and its summary
+  appear in this terminal. `exit status:` then shows pytest's exit status (for example 0: passed, 1: the test failed,
+  because `Watch()` refused to start or `isPassed` is false, 2: interrupted, 4: usage error) or, after the message of
+  the check that stopped the subshell before pytest, that check's status.
+- To check the command without starting anything, append `--collect-only` to the pytest line: pytest lists the one
+  test and exits. To change the watch deadline, append `--bsod-armed-timeout-sec <seconds>`.
 - `Watch()` blocks until the runner exits. That covers preflight (bounded by `BSOD_DET__PREFLIGHT__TIMEOUT`, default
   1800 seconds), the watcher's start (`BSOD_DET__READY__TIMEOUT`, default 300 seconds), the armed watch of up to
   `armedTimeoutSec` and, after a crash, the capture and offline extraction; the fixture's `timeoutSec` bounds the whole
-  run. While it waits, pytest prints nothing new; `-s` shows the final `print`. Ctrl-C ends the test, and the fixture
-  then asks its runner to stop (the guide's [Lifecycle and Results](docs/guide--BSODdet.md#lifecycle-and-results)).
+  run. While it waits, pytest prints nothing new here (terminal 2 shows the progress); `-s` shows the final `print`.
+  Ctrl-C ends the test, and the fixture then asks its runner to stop (the guide's
+  [Lifecycle and Results](docs/guide--BSODdet.md#lifecycle-and-results)).
+- The local run directory stays for review: the trace at the start of this terminal shows it as `runDir`, and
+  `logPath` lies under its `basetemp/`. Delete it once you no longer need the runner log.
 
-To follow the run, open a second terminal and set `baseTemp` to the path the first one printed. The runner log
-(`logPath`, `bsod-runner--<n>.log` in the test's directory under `--basetemp`) holds the runner's and the watcher's
-output, together with their shell trace:
+### Terminal 2: follow the runner log and print the run ID
 
-```bash
-baseTemp='<the basetemp path printed above>'
-until runnerLog="$(find "${baseTemp}" -name 'bsod-runner--*.log' -print -quit 2>/dev/null)" && [ -n "${runnerLog}" ]; do
-    sleep 5
-done
-tail -F "${runnerLog}"
-```
-
-The watcher also writes its own lines (each prefixed with a UTC time) to `watcher.log` in the run directory. Once the
-armed line below names the run ID, in the same second terminal:
+Open a second terminal on the same host, as the same user, before or during the run, and paste this block unchanged.
+It needs no path, target or run ID.
 
 ```bash
-runId="$(sed -n 's/^bsod-runner: watcher armed for .* (run \(.*\))\.$/\1/p' "${runnerLog}")"
-tail -F "/srv/bsod-evidence/${runId}/watcher.log"
+( set -euo pipefail; shopt -s inherit_errexit
+    # No xtrace: this terminal shows only the runner log and a few lines of its own.
+    typeset handoffDir="${XDG_RUNTIME_DIR:-${HOME}/.cache}/bsod-detector--live-watch"
+    typeset dnsLabelRe='[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?'
+    typeset runDir='' target='' pytestPid='' runnerLog='' armedRe='' startStamp='' stamp=''
+    typeset -i waitedSec=0 isRunning=0
+    # The handoff as this terminal finds it (inode and modification time); a later publication changes them.
+    startStamp="$(stat -c '%i %y' -- "${handoffDir}/current-run" 2> /dev/null)" || startStamp=''
+    # 1. Up to 600 s for a run. The handoff counts when it changed after this terminal started (also for a run that
+    #   ended at once) or when the pytest it names is alive while the lock is held; any other handoff is stale. Stamped
+    #   before it is read, so the stamp is never newer than the content.
+    while :; do
+        stamp="$(stat -c '%i %y' -- "${handoffDir}/current-run" 2> /dev/null)" || stamp=''
+        if [ -n "${stamp}" ] &&
+            { read -r runDir && read -r target && read -r pytestPid; } 2> /dev/null 0< "${handoffDir}/current-run" &&
+            [[ "${pytestPid}" =~ ^[1-9][0-9]*$ ]]; then
+            if [ "${stamp}" != "${startStamp}" ] ||
+                { kill -0 "${pytestPid}" 2> /dev/null && ! flock -n -s "${handoffDir}/lock" true 2> /dev/null; }; then
+                break
+            fi
+        fi
+        ((waitedSec < 600)) || { echo "no live watch in ${handoffDir} within 600 s" 1>&2; exit 1; }
+        sleep 2; waitedSec+=2
+    done
+    if ! [[ "${target}" =~ ^${dnsLabelRe}/${dnsLabelRe}$ ]] || ! [ -d "${runDir}" ] || [ -L "${runDir}" ] ||
+        ! [ -O "${runDir}" ]; then
+        echo "unexpected handoff in ${handoffDir}/current-run" 1>&2; exit 1
+    fi
+    # 2. Up to 120 s for the fixture to start the runner; stop at once when pytest ends first.
+    waitedSec=0
+    while :; do
+        if kill -0 "${pytestPid}" 2> /dev/null; then isRunning=1; else isRunning=0; fi
+        runnerLog="$(find "${runDir}/basetemp" -mindepth 2 -maxdepth 2 -type f -name 'bsod-runner--*.log' \
+            -print -quit 2> /dev/null)" || runnerLog=''
+        [ -z "${runnerLog}" ] || break
+        ((isRunning)) || { echo 'pytest ended before it started the runner; see terminal 1' 1>&2; exit 1; }
+        ((waitedSec < 120)) || { echo 'pytest started no runner within 120 s; see terminal 1' 1>&2; exit 1; }
+        sleep 2; waitedSec+=2
+    done
+    # 3. The runner log from its first line until pytest ends. The run ID comes only from the runner's own armed line.
+    armedRe='^bsod-runner: watcher armed for '"${target}"' \(run ([0-9]{8}T[0-9]{6}Z-watch-[0-9]+-[0-9]+)\)\.$'
+    echo "following the runner log of ${target} until pytest ends; Ctrl-C stops only this terminal" 1>&2
+    tail -n +1 -F --pid="${pytestPid}" -- "${runnerLog}" | {
+        typeset line='' runId=''
+        while IFS= read -r line || [ -n "${line}" ]; do
+            printf '%s\n' "${line}"
+            if [ -z "${runId}" ] && [[ "${line}" =~ ${armedRe} ]]; then
+                runId="${BASH_REMATCH[1]}"
+                echo ">>> Run ID: ${runId} (the runner reports the watcher armed)"
+            fi
+        done
+        if [ -n "${runId}" ]; then
+            echo ">>> pytest ended; Run ID: ${runId}. The result is in terminal 1."
+        else
+            echo '>>> pytest ended before the runner reported the watcher armed: no Run ID. See terminal 1.'
+        fi
+    }
+    true
+)
 ```
+
+- It waits up to 600 seconds for a run and then up to 120 seconds for the runner log. When pytest ends first, for
+  example on a usage error, a refused `Watch()` or `--collect-only`, it says so at once and points to terminal 1, where
+  pytest shows why. This needs terminal 2 to be running before that run ends: started later, it takes the ended run's
+  handoff as stale and waits for the next run (Ctrl-C ends the wait).
+- It shows the runner log from its first line, so starting it late misses nothing, and follows the log until pytest
+  ends. It then stops by itself (`tail --pid`) with a last line that repeats the run ID or says that there is none.
+- Ctrl-C stops only this terminal; the run in terminal 1 goes on. Paste the block again to follow the run from the
+  first line.
+- The run ID is printed only from the runner's line `bsod-runner: watcher armed for <namespace>/<vm> (run <runId>).`,
+  matched as a whole line with this run's target and the runner's run ID format. The runner prints it only after it has
+  read this run's ID back from the watcher's readiness marker. A shell trace line shows the `printf` command instead
+  of this output, and the watcher's `preflight passed; ... (run=<runId>, ...)` line and preflight's output have other
+  forms, so none of them can set it; pytest's own output, collection included, stays in terminal 1. The log is the one
+  this run's fixture created in its new `--basetemp`, so the line comes from the current runner. Without that line, no
+  run ID is printed.
+
+### Handoff between the terminals
+
+- **Where**: `${XDG_RUNTIME_DIR:-${HOME}/.cache}/bsod-detector--live-watch`, mode 0700; terminal 1 refuses it when it
+  is a symlink or owned by someone else. It holds only `lock`, `current-run` and, while it is written,
+  `current-run.new`. `current-run` names the local run directory, the target and pytest's process ID; no credential
+  or log goes there. A shell where `XDG_RUNTIME_DIR` is set and one where it is not use different directories:
+  terminal 2 then waits in vain, and its message names the directory it looked at.
+- **Publication**: terminal 1 takes an exclusive lock on `lock` before it creates its local run directory, removes the
+  previous run's `current-run`, and once the virtualenv is ready writes `current-run.new` and renames it to
+  `current-run`. A rename in one directory replaces the file in one step, so a reader sees the whole old file, the whole
+  new one, or none.
+- **Stale handoff**: `exec` hands the lock to pytest (the runner does not inherit it), and the kernel releases it when
+  pytest exits for any reason, including a kill or a closed terminal. Terminal 2 notes the inode and modification time
+  of `current-run` when it starts and accepts the file only when the pytest it names is alive while the lock is held
+  (only the lock holder publishes, and a run is that pytest from publication to exit), or when the file has changed
+  since then (a run published after terminal 2 started, also one that ended at once); no clocks are compared. Any other
+  handoff of an ended run is ignored, also in the instant between a new run taking the lock and removing it (unless
+  its process ID was already reused by another live process of yours), and the next run removes it before it publishes
+  its own. A terminal 2 that took the handoff
+  just before its run ended shows that run's log to the end and stops.
+- **Concurrent runs**: while the lock is held, a second terminal 1 of the same account waits 5 seconds (a follower's
+  check holds the lock for an instant only) and then stops before it creates its local run directory or touches the
+  handoff. So one run at a time writes `current-run`: it is absent while that run prepares its virtualenv, then names
+  that run, and stays after the run ends. The lock covers only this account's handoff directory; the rule "One watch at
+  a time" above still applies to other accounts and hosts. Any number of terminal 2 followers can run, since they only
+  read.
+- **Bounded waits**: terminal 2 waits at most 600 seconds for a run and 120 seconds for the runner log, and stops at
+  once when pytest ends first. Following the log then lasts as long as the run, which the fixture bounds.
+
+### Reading the runner log
+
+The runner log (`logPath`, `bsod-runner--<n>.log` in the test's directory under `--basetemp`) holds the runner's and
+the watcher's output, together with their shell trace. The watcher also writes its own lines (each prefixed with a UTC
+time) to `watcher.log` in this run's directory under the evidence directory, `<evidence directory>/<runId>/`, which
+stays with the evidence.
 
 | Line | Meaning |
 |---|---|
-| A trace line containing `preflight-rhov: ERROR: [<phase>] ...`, then `bsod-runner: ERROR: preflight failed with status N` | Preflight refused a check. Nothing was armed and the VM was not stopped; `Watch()` returns with `summary` `None`. |
+| A trace line containing `preflight-rhov: ERROR: [<phase>] ...`, then `bsod-runner: ERROR: preflight failed with status N` | Preflight refused a check. Nothing was armed and the VM was not stopped; `Watch()` returns with `summary` `None`, and terminal 2 prints no run ID. |
 | `preflight passed; preparing watcher for <ns>/<vm> (run=<runId>, ...)` | Preflight passed. The watcher is starting but is not armed yet. |
 | `bridge--host-guest.py ping and event watch healthy; watcher armed` | The watcher's own readiness line. |
-| `bsod-runner: watcher armed for <ns>/<vm> (run <runId>).`, then `bsod-runner: watching passively; nothing is injected. ...` | Verified armed: the runner read this run's ID from the watcher's readiness marker, `<evidence directory>/<runId>/watcher-ready` (see [`watcher-ready`](../../README.md#watcher-ready-42-b)). The watcher is armed and observing the guest for a crash that happens on its own. A started test or a passed preflight does not mean the watcher is armed. |
+| `bsod-runner: watcher armed for <ns>/<vm> (run <runId>).`, then `bsod-runner: watching passively; nothing is injected. ...` | Verified armed: the runner read this run's ID from the watcher's readiness marker, `<evidence directory>/<runId>/watcher-ready` (see [`watcher-ready`](../../README.md#watcher-ready-42-b)), and terminal 2 prints `>>> Run ID: <runId>`. The watcher is armed and observing the guest for a crash that happens on its own. A started test or a passed preflight does not mean the watcher is armed. |
 | No new lines | Normal while armed: the watcher pings the guest every 5 seconds and logs only `missed ping <n>/<m> (domstate=...)`. Silence alone does not establish a hang. |
 | `ERROR [detection]: armed observation phase exceeded <N>s without a crash`, then `bsod-runner: ERROR: watcher/recovery pipeline failed with status 1; ...` | No crash happened on its own before the deadline: exit status 1, `isPassed` false, and the VM is not stopped. |
 | `dump progress: <status> (<reason>, writes=<bytes>)` | Logged only after a crash was detected, and only while disk statistics are available: the guest writing its dump to disk. |
-| `download progress: <size>` | Logged every 30 seconds during the memory-dump download, only after a crash was detected; the download has no hard time limit. Slow progress alone does not establish a hang: check whether the reported size grows from one sample to the next and whether the evidence storage still has free space (for example `df -h /srv/bsod-evidence`). Check locally; do not share or attach the crash dumps, which may contain host-identifying data. |
+| `download progress: <size>` | Logged every 30 seconds during the memory-dump download, only after a crash was detected; the download has no hard time limit. Slow progress alone does not establish a hang: check whether the reported size grows from one sample to the next and whether the evidence storage still has free space (for example with `df -h` on the evidence directory). Check locally; do not share or attach the crash dumps, which may contain host-identifying data. |
 | `bsod-runner: evidence verified in <outDir>; VM <ns>/<vm> left Stopped.` | The run passed: exit status 0 and `isPassed` true. |
 
 ## Conventions

@@ -366,7 +366,7 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 ```json
 {
   "ok": true,
-  "vm": "windows-bsod_win2022-vm-hjoshi1",
+  "vm": "windows-bsod_win-test-vm",
   "kernelSignals": [{"id": "split-lock-trap", "count": 0, "relatedBugCheck": "0x00020001", "matches": []}],
   "splitLockDetected": false,
   "hyperv": {"features": [{"name": "tlbflush", "state": "absent", "risk": "high", "present": false}, ...], "mitigationApplied": false},
