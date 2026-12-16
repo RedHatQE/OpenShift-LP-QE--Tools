@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import subprocess
 
 import pytest
@@ -145,10 +146,51 @@ def test_FxtBSODdet_RefusesUnknownSettingsBeforeAnyStart(fxtBSODdet, fxtOptedIn)
     fake = FakeRunner()
     with pytest.raises(TypeError):
         StartWatch(fxtBSODdet, fake, fxtOptedIn, extraArgs=['--interval', '1'])
-    # The former recoveryImage setting is gone (guestFsImage replaced it), so it is refused rather than ignored.
-    with pytest.raises(TypeError):
-        StartWatch(fxtBSODdet, fake, fxtOptedIn, recoveryImage=PINNED_IMAGE)
     assert fake.calls == []
+
+
+OTHER_IMAGE = 'registry.test/other@sha256:' + '7' * 64
+# The pinned default guestfs image, read as text: the deprecated key is not taken for the image even when it names it.
+PINNED_DEFAULT_IMAGE = json.loads((APP_DIR / 'src' / 'data' / 'guestfs-image.json').read_text(encoding='utf-8'))['image']
+
+
+@pytest.mark.parametrize(('overrides', 'message'), [
+    pytest.param({'recoveryImage': PINNED_IMAGE},
+                 'recoveryImage is deprecated and no longer selects an image (it named only the image preflight probed, '
+                 'never the one the offline extraction ran), so it is not used as the guestfs image', id='alone'),
+    pytest.param({'recoveryImage': PINNED_DEFAULT_IMAGE},
+                 'recoveryImage is deprecated and no longer selects an image', id='alone-pinned-default'),
+    pytest.param({'recoveryImage': PINNED_IMAGE, 'guestFsImage': OTHER_IMAGE},
+                 'differs from guestFsImage', id='other-guestfs-image'),
+    pytest.param({'recoveryImage': 'quay.io/konveyor/oadp-vmfr-access:latest', 'guestFsImage': PINNED_IMAGE},
+                 'recoveryImage is deprecated and must be digest-pinned', id='unpinned'),
+    pytest.param({'recoveryImage': 7, 'guestFsImage': PINNED_IMAGE},
+                 'recoveryImage is deprecated and must be digest-pinned', id='not-a-string'),
+    pytest.param({'recoveryImage': False, 'guestFsImage': PINNED_IMAGE},
+                 'recoveryImage is deprecated and must be digest-pinned', id='false'),
+])
+def test_Watch_RefusesTheDeprecatedRecoveryImageUnlessItNamesGuestFsImage(fxtBSODdet, fxtOptedIn, tmp_path, overrides,
+                                                                         message):
+    # The former key is known again, so it is not a TypeError: it never selects an image, so alone or next to another
+    #   image it is refused with a migration message before anything starts, rather than taken for the image or ignored.
+    before = Snapshot(tmp_path)
+    fake = FakeRunner()
+    with pytest.raises(BSODdet.WatchRefused, match=re.escape(message)):
+        StartWatch(fxtBSODdet, fake, fxtOptedIn, **overrides)
+    assert (fake.calls, Snapshot(tmp_path), fxtBSODdet.bsodDet.watchCount) == ([], before, 0)
+
+
+def test_Watch_AcceptsADeprecatedRecoveryImageNamingGuestFsImageAndPassesOnlyThatImage(fxtBSODdet, fxtOptedIn, caplog):
+    caplog.set_level(logging.WARNING, logger=BSODdet.__name__)
+    fake = FakeRunner(outcomes=(1,))
+    StartWatch(fxtBSODdet, fake, fxtOptedIn, recoveryImage=PINNED_IMAGE, guestFsImage=PINNED_IMAGE)
+    [(_, kwargs)] = fake.calls
+    # Exactly the one image, under its current name; the deprecated name never reaches the runner.
+    assert {name: value for (name, value) in kwargs['env'].items() if 'IMAGE' in name or 'IMG' in name} == {
+        'BSOD_DET__GUEST_FS__CTR_IMG': PINNED_IMAGE}
+    warning = ('recoveryImage is deprecated and no longer selects an image; it names the same image as guestFsImage, so '
+               'it is accepted and not passed on; drop it')
+    assert [(record.levelno, record.getMessage()) for record in caplog.records] == [(logging.WARNING, warning)]
 
 
 def test_RunnerContract_TheFixedEntryPointTakesTheFixtureArgumentsAndSettings():
@@ -407,6 +449,7 @@ def test_CfgBSODdet_DefaultsCarryNoOptionEnvironmentOrKubeconfigSetting():
     #   default: there is no watcher-option, extra-environment, kubeconfig or install-path setting.
     assert {field.name: field.default for field in dataclasses.fields(BSODdet.CfgBSODdet)} == {
         'ns': '', 'vmName': '', 'evidenceDir': '', 'armedTimeoutSec': 3600, 'timeoutSec': None, 'guestFsImage': '',
+        'recoveryImage': '',
     }
 
 

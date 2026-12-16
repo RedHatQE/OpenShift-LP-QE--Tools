@@ -93,7 +93,7 @@ class PreflightExtractorHelperTests(unittest.TestCase):
                 '--run-id', 'fixture-run-001', '--evidence-mount', str(self.root / 'evidence'),
                 '--evidence-volume-kind', 'pvc', '--evidence-storage-id', 'fixture-storage-id',
                 '--snap-class', 'fixture-snapshot-class',
-                '--recovery-image', 'registry.test/recovery@sha256:' + 'a' * 64,
+                '--guestfs-image', 'registry.test/recovery@sha256:' + 'a' * 64,
                 '--memory-dump-pvc', 'fixture-memory-dump']
         env = {'PATH': str(self.stubDir), 'HOME': str(self.root), 'LC_ALL': 'C', 'STUB_LOG': str(self.stubLog)}
         return subprocess.run([str(self.mirrorDir / preflightName), *args], cwd=self.root, env=env,

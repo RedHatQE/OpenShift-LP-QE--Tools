@@ -27,9 +27,12 @@ Environment:
     BSOD_DET__READY__TIMEOUT (300), BSOD_DET__PREFLIGHT__TIMEOUT (1800)  Optional overrides.
     BSOD_DET__CONFIRM_TARGET, BSOD_DET__GUEST_AGENT__BIN
                                              Not supported: a non-empty value is refused before any check or call.
-    BSOD_DET__RECOVERY__IMAGE, BSOD_DET__RECOVERY__RESOLVE_TIMEOUT, BSOD_DET__GUESTFS__NTFS_IMAGE
-                                             Retired: a non-empty value is refused before any check or call; use
-                                             BSOD_DET__GUEST_FS__CTR_IMG to choose the image.
+    BSOD_DET__RECOVERY__IMAGE, BSOD_DET__GUESTFS__NTFS_IMAGE
+                                             Deprecated; they never select an image. A non-empty value is accepted, with
+                                             a warning, only when BSOD_DET__GUEST_FS__CTR_IMG names the same image;
+                                             otherwise it is refused before any check or call.
+    BSOD_DET__RECOVERY__RESOLVE_TIMEOUT      Deprecated, no effect (nothing is looked up): a positive integer is accepted
+                                             with a warning, any other non-empty value is refused.
     The watcher's other settings still apply. See README.md next to this script.
 useMsg-EOF
 set -euxo pipefail; shopt -s inherit_errexit
@@ -38,7 +41,7 @@ umask 077
 typeset scrDir=''; scrDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 typeset scrName="${BASH_SOURCE[0]##*/}"; scrName="${scrName%.sh}"
 typeset hostDir="${scrDir}/../host"
-typeset preflightPid='' watcherPid='' unsupportedName=''
+typeset preflightPid='' watcherPid='' unsupportedName='' legacyName=''
 typeset -i es=0
 typeset vm="${BSOD_DET__VM__NAME:-}" ns="${BSOD_DET__NAMESPACE:-}"
 typeset armedTimeout="${BSOD_DET__ARMED__TIMEOUT:-}"
@@ -54,11 +57,17 @@ typeset preflightTimeout="${BSOD_DET__PREFLIGHT__TIMEOUT:-1800}"
 # Same patterns preflight-rhov.sh enforces (ValidName, evidence storage ID, positive integer values, digest-pinned image).
 typeset dnsLabelRe='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' evidenceIdRe='^[A-Za-z0-9][A-Za-z0-9._:/-]+$' posIntRe='^[1-9][0-9]*$'
 typeset guestFsImageRe='^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}$'
+# Why each legacy image setting cannot select the run's guestfs image (see the image settings below).
+typeset -A legacyImageHintArr=(
+    [BSOD_DET__RECOVERY__IMAGE]='it named only the image preflight probed, never the one the offline extraction ran'
+    [BSOD_DET__GUESTFS__NTFS_IMAGE]='the offline extraction no longer reads it'
+)
 typeset -a timeoutArr=(timeout --signal=TERM --kill-after=5)
 
 # `set +x` keeps xtrace from printing the usage text a second time.
 function Usage () { set +x; echo "${scrName}: ${1:?}" 1>&2; echo "${useMsg}" 1>&2; exit 2; }
 function Die () { echo "${scrName}: ERROR: ${1:?}" 1>&2; exit "${2:-1}"; }
+function Warn () { echo "${scrName}: WARN: ${1:?}" 1>&2; }
 function RunTimed () { typeset sec="${1:?}"; shift; "${timeoutArr[@]}" "${sec}" "$@"; }
 # oc in the target namespace: API request timeout <sec>, plus a hard local deadline 5 seconds later.
 function Oc () { typeset sec="${1:?}"; shift; RunTimed "$((sec + 5))" oc --request-timeout="${sec}s" -n "${ns}" "$@"; }
@@ -99,14 +108,35 @@ for unsupportedName in BSOD_DET__CONFIRM_TARGET BSOD_DET__GUEST_AGENT__BIN; do
     [ -z "${!unsupportedName:-}" ] ||
         Die "${unsupportedName} is not supported by this script; unset it"
 done
-# Retired image settings likewise: one guestfs image now serves preflight's probe and the offline extraction, and no
-# registry is queried for it. Checked with xtrace off, so a retired image's digest stays out of the trace too.
+# The image settings, next, with xtrace off, so the runner's own trace carries no image digest (error messages keep the
+# values). The runner passes no image: preflight and the watcher read BSOD_DET__GUEST_FS__CTR_IMG themselves (preflight falls
+# back to the pinned default), preflight probes and records the image, and the watcher hands that recorded image to the
+# offline extraction. An explicit one must already be digest-pinned.
+# Legacy image settings never select the image, since neither ever named the image the extraction ran (see
+# legacyImageHintArr). Taking one for the guestfs image would change what it meant, and ignoring it would hide it, so a
+# non-empty one is accepted only when BSOD_DET__GUEST_FS__CTR_IMG names the same image: with a deprecation warning, and then
+# unset, so the helpers see only BSOD_DET__GUEST_FS__CTR_IMG. Any other value stops the run here.
 set +x
-for unsupportedName in BSOD_DET__RECOVERY__IMAGE BSOD_DET__RECOVERY__RESOLVE_TIMEOUT BSOD_DET__GUESTFS__NTFS_IMAGE; do
-    [ -z "${!unsupportedName:-}" ] ||
-        Die "${unsupportedName} is no longer read; unset it (BSOD_DET__GUEST_FS__CTR_IMG selects the guestfs image, digest-pinned)"
+[ -z "${BSOD_DET__GUEST_FS__CTR_IMG:-}" ] || [[ "${BSOD_DET__GUEST_FS__CTR_IMG}" =~ ${guestFsImageRe} ]] ||
+    Die "BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset for the pinned default (got: '${BSOD_DET__GUEST_FS__CTR_IMG}')"
+for legacyName in BSOD_DET__RECOVERY__IMAGE BSOD_DET__GUESTFS__NTFS_IMAGE; do
+    [ -n "${!legacyName:-}" ] || continue
+    [ -n "${BSOD_DET__GUEST_FS__CTR_IMG:-}" ] ||
+        Die "${legacyName} is deprecated and no longer selects an image (${legacyImageHintArr[${legacyName}]}), so it is not used as the guestfs image (got: '${!legacyName}'); set BSOD_DET__GUEST_FS__CTR_IMG to the digest-pinned image preflight is to probe and the offline extraction to run, or unset ${legacyName} for the pinned default"
+    [ "${!legacyName}" = "${BSOD_DET__GUEST_FS__CTR_IMG}" ] ||
+        Die "${legacyName} ('${!legacyName}') differs from BSOD_DET__GUEST_FS__CTR_IMG ('${BSOD_DET__GUEST_FS__CTR_IMG}'): ${legacyName} is deprecated and no longer selects an image (${legacyImageHintArr[${legacyName}]}), and one image serves the probe and the offline extraction; unset ${legacyName}"
+    Warn "${legacyName} is deprecated and no longer selects an image; it names the same image as BSOD_DET__GUEST_FS__CTR_IMG, so it is accepted; unset it"
+    unset "${legacyName}"
 done
 set -x
+# BSOD_DET__RECOVERY__RESOLVE_TIMEOUT bounded the registry lookup of the former default recovery image, which no longer
+# happens: a value that was valid is accepted with a deprecation warning and has no effect, any other is refused as before.
+if [ -n "${BSOD_DET__RECOVERY__RESOLVE_TIMEOUT:-}" ]; then
+    [[ "${BSOD_DET__RECOVERY__RESOLVE_TIMEOUT}" =~ ${posIntRe} ]] ||
+        Die "BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be a positive integer (got: '${BSOD_DET__RECOVERY__RESOLVE_TIMEOUT}'); it is deprecated and has no effect, since nothing is looked up in a registry any more, so unset it"
+    Warn 'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT is deprecated and has no effect: nothing is looked up in a registry any more; unset it'
+    unset BSOD_DET__RECOVERY__RESOLVE_TIMEOUT
+fi
 
 # Without BSOD_DET__EVIDENCE__DIR the run uses a directory in the operator's home, which it may create (below, just
 # before the run directory). An explicit BSOD_DET__EVIDENCE__DIR is never created.
@@ -124,14 +154,6 @@ while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
     Die "BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify the disposable RHOV test VM as Kubernetes DNS labels (got: '${ns}/${vm}')"
 [[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} ]] ||
     Die 'BSOD_DET__READY__TIMEOUT and BSOD_DET__PREFLIGHT__TIMEOUT must be positive integers'
-# The runner passes no image: preflight and the watcher read BSOD_DET__GUEST_FS__CTR_IMG themselves (preflight falls back
-# to the pinned default), preflight probes and records the image, and the watcher hands that recorded image to the
-# offline extraction. An explicit one is checked here already, before any file or cluster change, with xtrace off so the
-# runner's own trace carries no image digest (the error message keeps the value).
-set +x
-[ -z "${BSOD_DET__GUEST_FS__CTR_IMG:-}" ] || [[ "${BSOD_DET__GUEST_FS__CTR_IMG}" =~ ${guestFsImageRe} ]] ||
-    Die "BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset for the pinned default (got: '${BSOD_DET__GUEST_FS__CTR_IMG}')"
-set -x
 [[ "${snapClass}" =~ ${dnsLabelRe} && "${memoryPvc}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be Kubernetes DNS labels (got: '${snapClass}', '${memoryPvc}')"
 [[ "${evidenceKind}" =~ ^(pvc|network|csi)$ && "${evidenceId}" =~ ${evidenceIdRe} ]] ||

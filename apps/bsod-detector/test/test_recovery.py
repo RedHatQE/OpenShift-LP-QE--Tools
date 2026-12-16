@@ -453,6 +453,7 @@ class RecoveryTests(unittest.TestCase):
         # test_guestfs_lifecycle.py).
         image = 'registry.test/guestfs:literal@sha256:' + 'e' * 64
         self.env['BSOD_DET__GUEST_FS__CTR_IMG'] = image
+        self.metadata['recoveryImage'] = image
         result = self.RunRecovery(cwd=self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.VirtctlArgv(), [[
@@ -462,12 +463,14 @@ class RecoveryTests(unittest.TestCase):
         self.AssertDeleted()
 
     def test_Extractor_UnsetOrEmptyImageUsesPinnedDefault(self):
-        # The retired BSOD_DET__GUESTFS__NTFS_IMAGE is refused (see test_guestfs_lifecycle.py), no longer ignored.
+        # Legacy image variables never select the image (see test_guestfs_lifecycle.py). The metadata records the default
+        #   as the probed image: the default never silently replaces another recorded image (also there).
         for value in (None, ''):
             with self.subTest(value=value):
                 case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
+                case.metadata['recoveryImage'] = dfltImg
                 del case.env['BSOD_DET__GUEST_FS__CTR_IMG']
                 if value is not None:
                     case.env['BSOD_DET__GUEST_FS__CTR_IMG'] = value
@@ -565,7 +568,7 @@ class RecoveryTests(unittest.TestCase):
         source = recovery.read_text()
         self.assertNotRegex(source, r'\bDie\b')
         messages = re.findall(r'(?:^|\{)[ \t]*: ([\'"])(.*?)\1', source, re.MULTILINE)
-        self.assertEqual(len(messages), 7)
+        self.assertEqual(len(messages), 13)
         for quote, message in messages:
             with self.subTest(message=message):
                 self.assertTrue(message[0].isupper())
@@ -575,6 +578,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn(('"', r'Missing \`${fldChk[${k}]}\` in metadata.'), messages)
         self.assertIn(('"', 'The guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): ${ctrImg}'),
                       messages)
+        self.assertIn(('"', 'Guestfs image: ${ctrImg} (from ${ctrImgFrom}; ${ctrImgCheck})'), messages)
 
     def test_Extractor_RelativeHostPathResolvesHelpers(self):
         result = self.RunRecovery(script=f'./{recovery.name}', cwd=hostDir)
@@ -589,10 +593,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn('realpath', source)
         self.assertNotIn('${outDir##*/}', source)
         self.assertNotIn('[ ! -L "${outDir}" ]', source)
-        for removed in ('evidenceMount', 'storageId', 'marker', 'findmnt', 'recoveryImage',
+        for removed in ('evidenceMount', 'storageId', 'marker', 'findmnt',
                         'snapshotClass', 'storageClass', 'storageSize', 'volumeMode',
                         'armedEpoch', 'preCrashInventory'):
             self.assertNotIn(removed, source)
+        # The recorded guestfs image is read only to check the selection, and only from bash+guestfish-v2 metadata; it is
+        #   never assigned to the image the extractor runs (see test_guestfs_lifecycle.py).
+        self.assertEqual(re.findall(r"jq -r '\.recoveryImage\w* \| strings'", source),
+                         ["jq -r '.recoveryImageContract | strings'", "jq -r '.recoveryImage | strings'"])
+        self.assertIn('if [ "${recordedContract}" = bash+guestfish-v2 ]; then\n    recordedImg=', source)
+        self.assertNotRegex(source, r'ctrImg="?\$\{recordedImg')
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.out / 'checksums.sha256').is_file())
@@ -1166,7 +1176,8 @@ class RecoveryTests(unittest.TestCase):
 
     def test_Extractor_MetadataLoopPreservesAllFiveLiteralValues(self):
         source = recovery.read_text()
-        loop = source[source.index("typeset k=''"):source.index('mkdir -p "${outDir}"')]
+        start = source.index("typeset k=''")
+        loop = source[start:source.index('\ndone\n', start) + len('\ndone\n')]
         mappings = {'runId': 'runId', 'outDir': 'outputDir', 'ns': 'namespace',
                     'vm': 'vm', 'guestPVC': 'guestPvc'}
         self.assertEqual(dict(re.findall(r'^    \[(\w+)\]=\.(\w+)$', loop, re.M)), mappings)
@@ -1228,7 +1239,8 @@ class RecoveryTests(unittest.TestCase):
                 result = self.RunRecovery('', *args)
                 self.assertEqual(result.returncode, expected)
                 if args == ('--help',):
-                    self.assertEqual(result.stdout, 'usage: extract--guest-os--crash-info.sh --metadata METADATA.json\n')
+                    self.assertEqual(result.stdout, 'usage: extract--guest-os--crash-info.sh --metadata METADATA.json'
+                                                    ' [--guestfs-image IMAGE@sha256:DIGEST]\n')
                     self.assertNotIn('PRE_STOP_METADATA.json', result.stdout)
         self.assertFalse(self.Calls())
 

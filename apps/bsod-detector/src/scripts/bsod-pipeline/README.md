@@ -56,14 +56,21 @@ run.
   before the run directory is created. The runner passes no image argument and looks nothing up; it checks an explicit
   value with xtrace off, so its own trace carries no digest (the error message still shows the value; preflight and the
   watcher trace it).
-- **Retired settings**: the former default recovery image (resolved from `quay.io/konveyor/oadp-vmfr-access:latest`
-  with `skopeo` at every run) only fed the probe, while extraction ran another image. `BSOD_DET__RECOVERY__IMAGE`,
-  `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` and the older `BSOD_DET__GUESTFS__NTFS_IMAGE` are therefore refused when set to a
-  non-empty value, before any check or call; move a pinned guestfs image to `BSOD_DET__GUEST_FS__CTR_IMG`.
+- **Deprecated settings**: the former default recovery image (resolved from `quay.io/konveyor/oadp-vmfr-access:latest`
+  with `skopeo` at every run) only fed the probe, while extraction ran another image. So `BSOD_DET__RECOVERY__IMAGE`, and
+  the older `BSOD_DET__GUESTFS__NTFS_IMAGE` that the extraction no longer reads, never select an image: alone, or next to
+  a different `BSOD_DET__GUEST_FS__CTR_IMG`, a non-empty one is refused before any check or call; next to the same
+  `BSOD_DET__GUEST_FS__CTR_IMG` it is accepted with a deprecation warning and dropped, so preflight and the watcher see
+  only `BSOD_DET__GUEST_FS__CTR_IMG`. To migrate, move a digest-pinned guestfs image that `virtctl guestfs` can run to
+  `BSOD_DET__GUEST_FS__CTR_IMG`, or unset the old setting for the pinned default; a former recovery image is not
+  necessarily such an image. `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` bounded the lookup, which no longer happens: a
+  positive integer is accepted with a deprecation warning and has no effect, any other value is refused as before. See
+  [Legacy image settings](../host/README.md#legacy-image-settings).
 
 Before it creates the run directory or contacts the cluster or guest, the runner checks its arguments and refuses
-unsupported settings, then checks that the namespace, VM, snapshot class and memory-dump PVC names are
-Kubernetes DNS labels, the evidence volume kind and storage ID, the timeouts, the digest of an explicit guestfs image,
+unsupported settings, then checks the guestfs image settings (an explicit image's digest pin and the legacy settings above),
+that the namespace, VM, snapshot class and memory-dump PVC names are
+Kubernetes DNS labels, the evidence volume kind and storage ID, the timeouts,
 and that the evidence directory exists and is not a symlink (or, for the default, that nothing is there yet); only after
 that does it create a missing default.
 
@@ -125,7 +132,8 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 |---|---|
 | 2 with the usage text | An unsupported `--mode`, a positional argument or an unknown option. Run without arguments or with `--mode watch`. |
 | `is not supported by this script; unset it` | `BSOD_DET__CONFIRM_TARGET` or `BSOD_DET__GUEST_AGENT__BIN` is set; unset it. Nothing was checked or called. |
-| `is no longer read; unset it` | A retired image setting (`BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` or `BSOD_DET__GUESTFS__NTFS_IMAGE`) is set; unset it, and give a pinned guestfs image as `BSOD_DET__GUEST_FS__CTR_IMG` if needed. Nothing was checked or called. |
+| `is deprecated and no longer selects an image` | `BSOD_DET__RECOVERY__IMAGE` or `BSOD_DET__GUESTFS__NTFS_IMAGE` is set without `BSOD_DET__GUEST_FS__CTR_IMG`, or (`differs from BSOD_DET__GUEST_FS__CTR_IMG`) next to another image. Unset it, and set `BSOD_DET__GUEST_FS__CTR_IMG` to the digest-pinned guestfs image to probe and extract with if the pinned default does not suit. Nothing was checked or called. |
+| `WARN: ... is deprecated` | A deprecated setting was accepted: a legacy image setting naming the same image as `BSOD_DET__GUEST_FS__CTR_IMG`, or a valid `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT`, which has no effect. Unset it. |
 | `must identify the disposable RHOV test VM` | `BSOD_DET__NAMESPACE` or `BSOD_DET__VM__NAME` is unset or not a DNS label. |
 | `must be positive integers` or `must be a positive integer` | Timeouts are whole seconds greater than zero. |
 | `BSOD_DET__TIMEOUT__ARMED (...) differs from the watcher deadline` | Unset `BSOD_DET__TIMEOUT__ARMED`, or give it the same value; the runner's deadline is `BSOD_DET__ARMED__TIMEOUT`. |
@@ -145,10 +153,12 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 
 [`test/test-bsod-runner.bats`](../../../test/test-bsod-runner.bats) covers argument validation, the refusal of
 unsupported arguments and settings before any call, the absence of prompts (on a terminal and with piped input),
-timeout validation, the guestfs image (an override passed unchanged, invalid values and retired settings refused, no
+timeout validation, the guestfs image (an override passed unchanged, invalid values refused, legacy settings refused
+alone or next to another image and accepted with a warning and dropped next to the same one, the deprecated timeout, no
 registry tool needed), the watch run, failure paths, `SIGINT`/`SIGTERM` handling, and contract runs against the real
-`preflight-rhov.sh` and `bsod-watcher.sh`, which reach the guest through the real `bridge--host-guest.py` (the default
-or an override probed and recorded, and a failed probe that never arms the watcher). Every cluster, guest and `virtctl`
+`preflight-rhov.sh` and `bsod-watcher.sh`, which reach the guest through the real `bridge--host-guest.py` (the default,
+an override or an override with the same legacy image probed and recorded, and a failed probe that never arms the
+watcher). Every cluster, guest and `virtctl`
 command is a local mock in a cleared environment, and `skopeo` a tripwire that fails any call; no cluster, VM or
 registry is contacted. The default driver `test/run-tests.sh` runs it with the other suites; to run it alone from the repository
 root:

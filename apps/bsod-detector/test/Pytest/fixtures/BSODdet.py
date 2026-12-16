@@ -69,8 +69,11 @@ class CfgBSODdet:
       - timeoutSec:     The fixture's own bound for the whole run, more than armedTimeoutSec and at most
                         MAX_TIMEOUT_SEC (default: armedTimeoutSec + RUNNER_OVERHEAD_SEC).
       - guestFsImage:   Optional digest-pinned guestfs image (BSOD_DET__GUEST_FS__CTR_IMG), which preflight probes and
-                        the offline extraction runs; empty: the pinned default. It replaces the former recoveryImage,
-                        which is no longer accepted (an unknown field).
+                        the offline extraction runs; empty: the pinned default.
+      - recoveryImage:  Deprecated; it never selects an image. It was passed as BSOD_DET__RECOVERY__IMAGE, the image
+                        preflight only probed, never the one the offline extraction ran. A digest-pinned value is
+                        accepted, with a logged warning, only when guestFsImage is the same image, and is then not
+                        passed on; any other non-empty value makes Watch() raise WatchRefused (see CheckLegacyImage).
     '''
     ns: str = ''
     vmName: str = ''
@@ -78,6 +81,7 @@ class CfgBSODdet:
     armedTimeoutSec: int = 3600
     timeoutSec: int | None = None
     guestFsImage: str = ''
+    recoveryImage: str = ''
 
 
 @dataclasses.dataclass(frozen=True)
@@ -114,6 +118,29 @@ def IsBoundedInt(value, maximum: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= maximum
 
 
+def CheckLegacyImage(cfg: CfgBSODdet) -> None:
+    '''
+    Raise WatchRefused unless the deprecated recoveryImage is empty or names exactly guestFsImage. It never selects an
+    image: taking it for the guestfs image would change what it meant, and ignoring it would hide it.
+    '''
+    if cfg.recoveryImage in ('', None):
+        return
+    if not (isinstance(cfg.recoveryImage, str) and DIGEST_PINNED_RE.fullmatch(cfg.recoveryImage)):
+        raise WatchRefused(f'recoveryImage is deprecated and must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) '
+                           f'or empty (got: {cfg.recoveryImage!r}); use guestFsImage')
+    if not cfg.guestFsImage:
+        raise WatchRefused(f'recoveryImage is deprecated and no longer selects an image (it named only the image preflight '
+                           f'probed, never the one the offline extraction ran), so it is not used as the guestfs image '
+                           f'(got: {cfg.recoveryImage!r}); set guestFsImage to the digest-pinned image preflight is to '
+                           f'probe and the offline extraction to run, or drop recoveryImage for the pinned default')
+    if cfg.recoveryImage != cfg.guestFsImage:
+        raise WatchRefused(f'recoveryImage ({cfg.recoveryImage!r}) differs from guestFsImage ({cfg.guestFsImage!r}): '
+                           f'recoveryImage is deprecated and no longer selects an image, and one image serves the probe '
+                           f'and the offline extraction; drop recoveryImage')
+    logs.warning('recoveryImage is deprecated and no longer selects an image; it names the same image as guestFsImage, '
+                 'so it is accepted and not passed on; drop it')
+
+
 def CheckWatchCfg(cfg: CfgBSODdet, watchTarget: str) -> None:
     '''Raise WatchRefused unless the opt-in names this exact target and every setting is valid (reads only).'''
     if not watchTarget:
@@ -139,6 +166,7 @@ def CheckWatchCfg(cfg: CfgBSODdet, watchTarget: str) -> None:
     if cfg.guestFsImage and not (isinstance(cfg.guestFsImage, str) and DIGEST_PINNED_RE.fullmatch(cfg.guestFsImage)):
         raise WatchRefused(f'guestFsImage must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or empty '
                            f'(got: {cfg.guestFsImage!r})')
+    CheckLegacyImage(cfg)
     if not (RUNNER_SCRIPT.is_file() and os.access(RUNNER_SCRIPT, os.X_OK)):
         raise WatchRefused(f'the runner is missing or not executable: {RUNNER_SCRIPT}')
 
@@ -146,7 +174,8 @@ def CheckWatchCfg(cfg: CfgBSODdet, watchTarget: str) -> None:
 def RunnerEnv(cfg: CfgBSODdet) -> dict[str, str]:
     '''
     The inherited environment without any BSOD_* variable or bash startup setting (BASH_ENV, ENV, SHELLOPTS,
-    BASHOPTS, exported functions), plus exactly the runner settings of `cfg`.
+    BASHOPTS, exported functions), plus exactly the runner settings of `cfg`. A deprecated recoveryImage that
+    CheckWatchCfg accepted names guestFsImage, so only BSOD_DET__GUEST_FS__CTR_IMG carries that image.
     '''
     env = {
         name: value for (name, value) in os.environ.items()

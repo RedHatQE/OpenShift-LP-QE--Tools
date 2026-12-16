@@ -171,21 +171,21 @@ MakePreflightTree() {
   preflightBin="$srcRoot/scripts/host/preflight-rhov.sh"
 }
 
-# A synthetic explicit guestfs image (tag plus digest) that RunPreflight passes as --recovery-image by default.
+# A synthetic explicit guestfs image (tag plus digest) that RunPreflight passes as --guestfs-image by default.
 FIXTURE_IMAGE='registry.test/recovery:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
 # Optional inputs: preflightBin (default: in-tree script), validatorOverride (unset: the inert fixture;
 # empty: discover by name), configureDumpsOverride, preflightOut (default: a pre-created
 # $EVIDENCE_ROOT/<run ID>, as bsod-runner.sh and bsod-watcher.sh create it), minFreeGiB,
-# recoveryImage (default: FIXTURE_IMAGE; empty: no --recovery-image flag), guestFsImageEnv
+# guestFsImageFlag (default: FIXTURE_IMAGE; empty: no --guestfs-image flag), guestFsImageEnv
 # (BSOD_DET__GUEST_FS__CTR_IMG), preflightRunId (default: fixture-run-001), preflightEnvArr (extra NAME=value
 # settings) and preflightExtraArr (extra arguments). Preflight runs in a cleared environment (no cluster credentials)
 # with the MakePreflightMocks stand-ins first on PATH, so every guest call goes through the real bridge to the inert
 # agent replies.
 RunPreflight() {
   local runId="${preflightRunId:-fixture-run-001}"
-  local -a imageArgArr=(--recovery-image "${recoveryImage-$FIXTURE_IMAGE}")
-  [[ -n "${recoveryImage-$FIXTURE_IMAGE}" ]] || imageArgArr=()
+  local -a imageArgArr=(--guestfs-image "${guestFsImageFlag-$FIXTURE_IMAGE}")
+  [[ -n "${guestFsImageFlag-$FIXTURE_IMAGE}" ]] || imageArgArr=()
   local out="${preflightOut:-$EVIDENCE_ROOT/$runId}"
   [[ -n "${preflightOut:-}" ]] || mkdir -p "$out"
   run env -i PATH="$BATS_TMPDIR/mockbin:$PATH" HOME="$BATS_TMPDIR" TMPDIR="$BATS_TMPDIR" KUBECONFIG=/dev/null \
@@ -360,58 +360,104 @@ AssertProbedAndRecorded() {
   digest="sha256:$(printf 'b%.0s' {1..64})"
   defaultImage="$(jq -r .image "$DATA_DIR/guestfs-image.json")"
   [ "$defaultImage" = 'quay.io/kubevirt/libguestfs-tools@sha256:409132560f8effdad2640c8cb978ac0441351d7d402638873bc550dd87c270b3' ]
-  # An invalid image, as --recovery-image or as BSOD_DET__GUEST_FS__CTR_IMG, stops preflight in its config phase before any
+  # An invalid image, as --guestfs-image or as BSOD_DET__GUEST_FS__CTR_IMG, stops preflight in its config phase before any
   #   external call or file change.
   for value in 'registry.test/guestfs:latest' 'registry.test/guestfs' "registry.test/guestfs@${digest:0:70}" \
     "registry.test/guestfs@${digest}0" "registry.test/guestfs@sha512:${digest#sha256:}${digest#sha256:}" \
     "registry.test/a b@${digest}" "/registry.test/guestfs@${digest}"; do
     for item in flag env; do
-      recoveryImage="$value"; guestFsImageEnv=''
-      [ "$item" = flag ] || { recoveryImage=''; guestFsImageEnv="$value"; }
+      guestFsImageFlag="$value"; guestFsImageEnv=''
+      [ "$item" = flag ] || { guestFsImageFlag=''; guestFsImageEnv="$value"; }
       RunPreflight
       [ "$status" -ne 0 ]
-      [[ "$output" == *"[config] --recovery-image or BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, or both unset for the pinned default, got: ${value}"* ]]
+      [[ "$output" == *"[config] --guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, or both unset for the pinned default, got: ${value}"* ]]
       [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
       [ ! -e "$AGENT_LOG" ]; [ ! -e "$preflightOut" ]
     done
   done
   # Two different images are refused there too: the probe and the offline extraction use one.
-  recoveryImage="registry.test/guestfs@${digest}"; guestFsImageEnv="$FIXTURE_IMAGE"; RunPreflight
+  guestFsImageFlag="registry.test/guestfs@${digest}"; guestFsImageEnv="$FIXTURE_IMAGE"; RunPreflight
   [ "$status" -ne 0 ]
-  [[ "$output" == *"[config] --recovery-image registry.test/guestfs@${digest} differs from BSOD_DET__GUEST_FS__CTR_IMG ${FIXTURE_IMAGE}"* ]]
+  [[ "$output" == *"[config] --guestfs-image registry.test/guestfs@${digest} differs from BSOD_DET__GUEST_FS__CTR_IMG ${FIXTURE_IMAGE}"* ]]
   [ ! -e "$OC_LOG" ]; [ ! -e "$preflightOut" ]
-  # Retired settings are refused while the arguments are read, before any tool, cluster or guest call.
-  for item in "BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@${digest}" "BSOD_DET__GUESTFS__NTFS_IMAGE=registry.test/legacy@${digest}"; do
-    recoveryImage=''; guestFsImageEnv=''; preflightEnvArr=("$item"); RunPreflight
-    [ "$status" -ne 0 ]
-    [[ "$output" == *"preflight-rhov: ERROR: [args] ${item%%=*} is no longer read: the probe and the offline extraction use one guestfs image"* ]]
-    [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]; [ ! -e "$preflightOut" ]
-  done
-  # Empty retired settings count as unset; then neither the flag nor BSOD_DET__GUEST_FS__CTR_IMG means the pinned default,
+  # Empty legacy settings count as unset; then neither the flag nor BSOD_DET__GUEST_FS__CTR_IMG means the pinned default,
   #   with a run ID in the runner's format.
-  preflightEnvArr=(BSOD_DET__RECOVERY__IMAGE= BSOD_DET__GUESTFS__NTFS_IMAGE=); recoveryImage=''; guestFsImageEnv=''
+  preflightEnvArr=(BSOD_DET__RECOVERY__IMAGE= BSOD_DET__GUESTFS__NTFS_IMAGE=); guestFsImageFlag=''; guestFsImageEnv=''
   preflightRunId=20261208T101500Z-watch-4242-17; preflightOut="$EVIDENCE_ROOT/$preflightRunId"; RunPreflight
   AssertProbedAndRecorded "$defaultImage"
   [ "$(jq -r .runId "$preflightOut/recovery-metadata.json")" = "$preflightRunId" ]
+  [[ "$output" != *'is deprecated'* ]]
   preflightEnvArr=(); preflightRunId=''; preflightOut="$EVIDENCE_ROOT/fixture-run-001"
   # BSOD_DET__GUEST_FS__CTR_IMG alone, the flag alone (tag plus digest) and both with the same value: that one image.
   for item in env flag both; do
     rm -rf "$preflightOut" "$OC_LOG"; : > "$BATS_TMPDIR/apply.log"
     value="registry.test/guestfs:${item}@${digest}"
     case "$item" in
-      (env) recoveryImage=''; guestFsImageEnv="$value";;
-      (flag) recoveryImage="$value"; guestFsImageEnv='';;
-      (both) recoveryImage="$value"; guestFsImageEnv="$value";;
+      (env) guestFsImageFlag=''; guestFsImageEnv="$value";;
+      (flag) guestFsImageFlag="$value"; guestFsImageEnv='';;
+      (both) guestFsImageFlag="$value"; guestFsImageEnv="$value";;
     esac
     RunPreflight
     AssertProbedAndRecorded "$value"
   done
 }
 
+@test 'preflight never takes a legacy image setting for the guestfs image: refused alone or next to another, accepted next to the same' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  preflightOut="$EVIDENCE_ROOT/fixture-run-001"
+  local digest='' defaultImage='' legacy='' item='' name='' hint=''
+  digest="sha256:$(printf 'b%.0s' {1..64})"; legacy="registry.test/recovery@${digest}"
+  defaultImage="$(jq -r .image "$DATA_DIR/guestfs-image.json")"
+  local probeHint='it named only the image preflight probed, never the one the offline extraction ran'
+  # <legacy setting: --recovery-image=value or NAME=value>|<its hint>
+  local -a caseArr=(
+    "--recovery-image=${legacy}|${probeHint}"
+    "BSOD_DET__RECOVERY__IMAGE=${legacy}|${probeHint}"
+    "BSOD_DET__GUESTFS__NTFS_IMAGE=${legacy}|the offline extraction no longer reads it"
+    # The pinned default itself, alone, is not taken for the image either.
+    "--recovery-image=${defaultImage}|${probeHint}"
+  )
+  for item in "${caseArr[@]}"; do
+    hint="${item#*|}"; item="${item%%|*}"; name="${item%%=*}"
+    preflightEnvArr=(); preflightExtraArr=()
+    if [[ "$item" == --* ]]; then preflightExtraArr=("$name" "${item#*=}"); else preflightEnvArr=("$item"); fi
+    # Alone: a migration error in the config phase, before any tool, cluster, guest or file change.
+    guestFsImageFlag=''; guestFsImageEnv=''; rm -f "$OC_LOG"; RunPreflight
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"preflight-rhov: ERROR: [config] ${name} is deprecated and no longer selects an image (${hint}), so it is not used as the guestfs image, got: ${item#*=}; give the digest-pinned image to probe and to extract with as --guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG, or drop ${name} for the pinned default"* ]]
+    [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]; [ ! -e "$AGENT_LOG" ]
+    [ ! -e "$preflightOut" ]
+    # Next to another image, given as the flag or as the variable: an explicit conflict, also before any call.
+    for guestFsImageEnv in '' "$FIXTURE_IMAGE"; do
+      guestFsImageFlag="$FIXTURE_IMAGE"; [ -z "$guestFsImageEnv" ] || guestFsImageFlag=''
+      RunPreflight
+      [ "$status" -ne 0 ]
+      [[ "$output" == *"preflight-rhov: ERROR: [config] ${name} ${item#*=} differs from the guestfs image ${FIXTURE_IMAGE} (--guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG): ${name} is deprecated and no longer selects an image (${hint}), and the probe and the offline extraction use one image; drop ${name}"* ]]
+      [ ! -e "$OC_LOG" ]; [ ! -e "$preflightOut" ]
+    done
+  done
+  # Next to the same image, given as the flag or as the variable: accepted with a warning, and that one image is probed and
+  #   recorded.
+  for item in --recovery-image BSOD_DET__RECOVERY__IMAGE BSOD_DET__GUESTFS__NTFS_IMAGE; do
+    for name in flag env; do
+      rm -rf "$preflightOut" "$OC_LOG"; : > "$BATS_TMPDIR/apply.log"
+      preflightEnvArr=(); preflightExtraArr=()
+      if [[ "$item" == --* ]]; then preflightExtraArr=("$item" "$FIXTURE_IMAGE"); else preflightEnvArr=("$item=$FIXTURE_IMAGE"); fi
+      guestFsImageFlag="$FIXTURE_IMAGE"; guestFsImageEnv=''
+      [ "$name" = flag ] || { guestFsImageFlag=''; guestFsImageEnv="$FIXTURE_IMAGE"; }
+      RunPreflight
+      AssertProbedAndRecorded "$FIXTURE_IMAGE"
+      [[ "$output" == *"preflight-rhov: WARN: ${item} is deprecated and no longer selects an image; it names the same image as --guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG, so it is accepted; drop it"* ]]
+    done
+  done
+  preflightEnvArr=(); preflightExtraArr=()
+}
+
 @test 'preflight finds the pinned default guestfs image by name and refuses a missing or unpinned one before the cluster' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; MakePreflightTree
-  preflightExtraArr=(); recoveryImage=''; preflightOut="$EVIDENCE_ROOT/fixture-run-001"
+  preflightExtraArr=(); guestFsImageFlag=''; preflightOut="$EVIDENCE_ROOT/fixture-run-001"
   local srcRoot="$BATS_TMPDIR/app/src" image='' item='' message=''
   image="registry.test/tree-default@sha256:$(printf '9%.0s' {1..64})"
   # <file content (none: absent)>|<error after "[local-inputs] ">
@@ -737,7 +783,7 @@ WriteRecoveryMetadata() {
   jq -n --arg run "$runId" --arg out "$out" --arg target "$EVIDENCE_ROOT" \
     '{schema:2,runId:$run,outputDir:$out,namespace:"fixture-ns",vm:"fixture-vm",guestPvc:"fixture-rootdisk",
       snapshotClass:"fixture-snapshot-class",storageClass:"fixture-storage-class",storageSize:"32Gi",volumeMode:"Block",
-      recoveryImage:"registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      recoveryImage:"registry.test/guestfs:fixture@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
       recoveryImageContract:"bash+guestfish-v2",armedEpoch:100,preCrashInventory:[],
       evidenceMount:{target:$target,source:"server:/evidence",fsType:"xfs",device:"0:99",kind:"pvc",id:"fixture-evidence-pvc"}}' > "$BATS_TMPDIR/metadata.json"
 }
@@ -901,7 +947,7 @@ RunStubPassivePreflight() {
     bash "${preflightBin}" --ns fixture-ns --vm fixture-vm --out "${EVIDENCE_ROOT}/fixture-run-001" \
       --metadata "${EVIDENCE_ROOT}/fixture-run-001/recovery-metadata.json" --run-id fixture-run-001 \
       --evidence-mount "${EVIDENCE_ROOT}" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
-      --snap-class fixture-snapshot-class --recovery-image registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      --snap-class fixture-snapshot-class --guestfs-image registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
       --memory-dump-pvc fixture-memory
 }
 

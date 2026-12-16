@@ -45,10 +45,14 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
   VirtualMachineExport it creates and then deletes by name and UID) and host signals, monitors dump write progress, stops the
   VM and runs `extract--guest-os--crash-info.sh --metadata` with `BSOD_DET__GUEST_FS__CTR_IMG` set to the metadata's
   `recoveryImage`, the guestfs image preflight probed. It never restarts the VM.
-- At startup, before preflight or any run file, it refuses a non-empty retired `BSOD_DET__RECOVERY__IMAGE` or
-  `BSOD_DET__GUESTFS__NTFS_IMAGE`, an unpinned `--recovery-image` or `BSOD_DET__GUEST_FS__CTR_IMG`, and the two set to
-  different images. Before arming it refuses metadata whose `recoveryImageContract` is not `bash+guestfish-v2` or whose
-  `recoveryImage` is not digest-pinned, and a `--recovery-image` or `BSOD_DET__GUEST_FS__CTR_IMG` that differs from it.
+- At startup, before preflight or any run file, it refuses an unpinned `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG`,
+  the two set to different images, and a legacy image setting that is not accepted (see
+  [Legacy image settings](#legacy-image-settings)); an accepted one is dropped, so neither its preflight nor the extractor
+  sees it. Right after reading the metadata, before any run file, cluster or guest call, it refuses metadata whose
+  `recoveryImageContract` is missing or not `bash+guestfish-v2`, whose `recoveryImage` is missing or not digest-pinned,
+  and a `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG` that differs from it. Metadata of an earlier preflight (`v1`)
+  cannot arm a run: its `recoveryImage` was only probed, never validated for the extraction, so the watcher neither
+  upgrades nor completes it and asks for a fresh run (`bsod-runner.sh`, or the watcher without `--metadata`).
   The watcher adds the image to the environment only right before the extractor call, after its last bridge call (an
   image the operator exported is inherited as usual, and the bridge reads only its target variables).
 - The extraction is bounded by `BSOD_DET__TIMEOUT__RECOVERY` (default 3600 s). A failed or timed-out extraction, or one
@@ -86,7 +90,7 @@ it writes the recovery metadata that `bsod-watcher.sh` and `extract--guest-os--c
 ```
 preflight-rhov.sh --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID \
     --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID \
-    --snap-class CLASS [--recovery-image IMAGE@sha256:DIGEST] --memory-dump-pvc PVC [--disk-target vda]
+    --snap-class CLASS [--guestfs-image IMAGE@sha256:DIGEST] --memory-dump-pvc PVC [--disk-target vda]
 ```
 
 Unknown options and a non-empty `BSOD_DET__GUEST_AGENT__BIN` (not supported) are refused in the `args` phase, before any
@@ -126,7 +130,7 @@ file must match; a missing file or a name found in more than one directory is fa
 
 | Phase | Checks | Side effects |
 |---|---|---|
-| `args`, `tools`, `config` | Known flags (unknown ones and a non-empty `BSOD_DET__GUEST_AGENT__BIN` are refused); required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; guestfs image digest pin and one image only (retired image settings are refused in `args`); `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
+| `args`, `tools`, `config` | Known flags (unknown ones and a non-empty `BSOD_DET__GUEST_AGENT__BIN` are refused); required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; guestfs image digest pin and one image only; legacy image settings (see Legacy image settings); `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
 | `local-inputs` | Watcher helpers in this directory (see Prerequisites); input discovery (above), including `guestfs-image.json` when no image is given; `virtctl memory-dump` support | None |
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs`, is a network filesystem for kind `network`, and has at least the free-space floor available | None |
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
@@ -169,21 +173,39 @@ got, rather than being taken as permission; an error `oc` printed precedes it. B
 call. These are self access reviews only: preflight does not create, read or delete an export, and grants nothing; the
 watcher's export steps are unchanged.
 
-**Guestfs image**: the run has one image for the probe and the offline extraction: `--recovery-image`, else
+**Guestfs image**: the run has one image for the probe and the offline extraction: `--guestfs-image`, else
 `BSOD_DET__GUEST_FS__CTR_IMG`, else the pinned default `image` of `src/data/guestfs-image.json` (found by name). It must be
 digest-pinned, `IMAGE[:TAG]@sha256:<64 hex digits>` with a reference of letters, digits and `._/:-` only; anything else,
-and a `--recovery-image` that differs from a non-empty `BSOD_DET__GUEST_FS__CTR_IMG`, is refused in the `config` phase,
+and a `--guestfs-image` that differs from a non-empty `BSOD_DET__GUEST_FS__CTR_IMG`, is refused in the `config` phase,
 before any cluster call or file change (a missing or unpinned default, in `local-inputs`). The probe Pod runs it and the
 metadata records it as `recoveryImage` with `recoveryImageContract` `bash+guestfish-v2`; `bsod-watcher.sh` hands exactly
-that image to the extractor. The retired `BSOD_DET__RECOVERY__IMAGE` (once the default for `--recovery-image`) and
-`BSOD_DET__GUESTFS__NTFS_IMAGE` are refused in the `args` phase when non-empty; the option keeps its name for existing
-callers.
+that image to the extractor. Nothing is looked up in a registry, and a tag alone is never accepted.
 
-**Migrating `--recovery-image`**: the option, of preflight and of `bsod-watcher.sh`, used to name an image for the probe
-only, while the extraction ran its own. It now selects the image the offline extraction runs too. A caller that still
-passes a former recovery image (such as a pinned `quay.io/konveyor/oadp-vmfr-access` reference) must replace it with a
-digest-pinned guestfs image that `virtctl guestfs` can run, or drop the option to use the pinned default; preflight only
-checks it for `bash` and `guestfish`, so an unsuitable image would fail only in the extraction after a crash.
+#### Legacy image settings
+
+The deprecated `--recovery-image` (preflight and `bsod-watcher.sh`) and `BSOD_DET__RECOVERY__IMAGE` named an image that
+preflight only probed, never the one the offline extraction ran; the extraction no longer reads the older
+`BSOD_DET__GUESTFS__NTFS_IMAGE`. None of them selects an image any more: taking a former probe-only image for the image
+the extraction runs would change what it meant, and ignoring it would hide it. So every consumer (`bsod-runner.sh`,
+preflight, the watcher, the extractor and the `fxtBSODdet` fixture's `recoveryImage` key) handles a non-empty one the same
+way, before any cluster call or file change:
+
+| Legacy setting given | Result |
+|---|---|
+| Alone, even a digest-pinned image or the pinned default | Refused with a migration message: give the image as `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG`, or drop the legacy setting for the pinned default |
+| Next to `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG` naming another image | Refused as a conflict: drop the legacy setting |
+| Next to `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG` naming the same image | Accepted with a deprecation warning; that image is used, and the runner and the watcher drop the legacy setting before calling their helpers |
+
+The runner, which has no `--guestfs-image`, accepts only `BSOD_DET__GUEST_FS__CTR_IMG` as the new setting; the fixture
+compares its `recoveryImage` with `guestFsImage`. The runner refuses before any other check or call; preflight, the watcher
+and the extractor after their argument and tool checks, but before any cluster call or file change.
+
+An empty value counts as unset. To migrate, replace a former recovery image (such as a pinned
+`quay.io/konveyor/oadp-vmfr-access` reference) with a digest-pinned guestfs image that `virtctl guestfs` can run, or drop
+it for the pinned default: preflight only checks the image for `bash` and `guestfish`, so an unsuitable one would fail only
+in the extraction after a crash. `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` (read only by `bsod-runner.sh`) bounded the
+former registry lookup: a positive integer is accepted with a deprecation warning and has no effect, any other non-empty
+value is refused.
 
 **Environment variables**:
 
@@ -191,8 +213,8 @@ checks it for `bash` and `guestfish`, so an unsuitable image would fail only in 
 |---|---|---|
 | `BSOD_DET__EVIDENCE__MOUNT`, `BSOD_EVIDENCE_VOLUME_KIND`, `BSOD_DET__EVIDENCE__STORAGE_ID` | — | Defaults for `--evidence-mount`, `--evidence-volume-kind`, `--evidence-storage-id` |
 | `BSOD_DET__SNAPSHOT__CLASS`, `BSOD_DET__MEMORY__DUMP_PVC` | — | Defaults for `--snap-class`, `--memory-dump-pvc` |
-| `BSOD_DET__GUEST_FS__CTR_IMG` | pinned image in `src/data/guestfs-image.json` | Default for `--recovery-image`: the run's digest-pinned guestfs image |
-| `BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__GUESTFS__NTFS_IMAGE` | — | Retired: a non-empty value is refused in the `args` phase |
+| `BSOD_DET__GUEST_FS__CTR_IMG` | pinned image in `src/data/guestfs-image.json` | Default for `--guestfs-image`: the run's digest-pinned guestfs image |
+| `BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__GUESTFS__NTFS_IMAGE` | — | Deprecated, never select an image: accepted only next to the same `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG`, otherwise refused in the `config` phase (see Legacy image settings) |
 | `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | `20` | Free-space floor in GiB, a whole number from 0 to 999999 (0 disables the floor) |
 | `BSOD_DET__EVIDENCE__STORAGE_SIZE` | `200Gi` | Size of an evidence PVC that preflight creates |
 | `BSOD_DET__VALIDATE__CRASH_SETTINGS` | found by name | Guest validator path; the file must be named `validate-crash-settings.ps1` |
@@ -210,7 +232,8 @@ and it is not retried. That suffix is added to every failed validation, so the c
 **Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `namespace`, `vm`, `launcherPod`, `domain`, `node`,
 `guestPvc`, `diskName`, `diskTarget`, `memoryDumpPvc`, `snapshotClass`, `storageClass`, `storageProvisioner`, `storageSize`,
 `volumeMode`, `recoveryImage` (the guestfs image), `recoveryImageContract` (`bash+guestfish-v2`; `v1` metadata recorded only
-the probed image, and `bsod-watcher.sh` refuses it), `armedEpoch`, `preCrashInventory` (`MEMORY.DMP`
+a probed image, so `bsod-watcher.sh` refuses it for arming and the extractor never uses its `recoveryImage`), `armedEpoch`,
+`preCrashInventory` (`MEMORY.DMP`
 only) and `evidenceMount` (`target`, `source`, `fsType`, `device`, `kind`, `id`). `evidenceMount.target` is the mount point that
 contains the evidence directory, which can be a parent of it.
 
@@ -231,22 +254,41 @@ bats --filter preflight test/test-rhov-reliability.bats
 
 **Purpose**: Offline NTFS artifact extraction from stopped VM disk.
 
-**Usage**: `extract--guest-os--crash-info.sh --metadata METADATA.json`.
-The extractor passes `BSOD_DET__GUEST_FS__CTR_IMG` to `virtctl guestfs --image` as one argument. `bsod-watcher.sh` sets it
-to the image preflight probed and recorded; run on its own, the extractor uses the value you export or, when it is unset or
-empty, the pinned default `image` of `src/data/guestfs-image.json`
+**Usage**: `extract--guest-os--crash-info.sh --metadata METADATA.json [--guestfs-image IMAGE@sha256:DIGEST]`.
+The extractor passes one image to `virtctl guestfs --image` as one argument: `--guestfs-image`, an explicit choice for a run
+on its own; else `BSOD_DET__GUEST_FS__CTR_IMG`, which `bsod-watcher.sh` sets; else the pinned default `image` of
+`src/data/guestfs-image.json`
 (`quay.io/kubevirt/libguestfs-tools@sha256:409132560f8effdad2640c8cb978ac0441351d7d402638873bc550dd87c270b3`, the
-`20261112_5c3989e66e` tag). Either must be digest-pinned; an unpinned or malformed value, an unreadable default and a
-non-empty retired `BSOD_DET__GUESTFS__NTFS_IMAGE` stop it before any cluster call. It does not read the image from the
-metadata: to re-run it by hand on a run's metadata with the image that run probed, export
-`BSOD_DET__GUEST_FS__CTR_IMG="$(jq -r .recoveryImage METADATA.json)"` first.
+`20261112_5c3989e66e` tag). It must be digest-pinned. An unpinned or malformed image, an unreadable default, the option and
+the variable naming different images, and a legacy image variable that is not accepted (see
+[Legacy image settings](#legacy-image-settings)) stop it before any file or cluster change. Its output names the image,
+where it came from and whether preflight validated it (`Guestfs image: <image> (from <source>; <check>)`).
+
+The image is never read from the metadata, but it is checked against the image a `bash+guestfish-v2` preflight recorded
+(`recoveryImage`, which must then be digest-pinned; a missing or invalid one stops the extractor), so the pipeline and a
+run on its own differ:
+
+| Run | Image | Validated by preflight |
+|---|---|---|
+| By `bsod-watcher.sh` (the pipeline) | The metadata's `recoveryImage`, which the watcher exports as `BSOD_DET__GUEST_FS__CTR_IMG` after checking the `bash+guestfish-v2` contract | Yes: the image preflight's probe Pod ran for this run |
+| On its own, image equal to the recorded one (`BSOD_DET__GUEST_FS__CTR_IMG` exported from the metadata, `--guestfs-image`, or the default the run recorded) | That image | Yes |
+| On its own, `--guestfs-image` naming another image | Exactly that image, chosen explicitly; a `WARN:` line on stderr says preflight did not probe it | No |
+| On its own, an exported `BSOD_DET__GUEST_FS__CTR_IMG` or the pinned default that differs from the recorded image | None: the extractor stops before any file or cluster change rather than run an image chosen implicitly (an inherited variable or the default), and names both ways out | — |
+| On its own, metadata without that contract (`v1` or older) | `--guestfs-image`, the variable or the default, as before: the metadata records no extraction image, and a `v1` `recoveryImage`, which was only probed, is never used or compared | No |
+
+To re-run the extractor by hand exactly as the pipeline does, export
+`BSOD_DET__GUEST_FS__CTR_IMG="$(jq -r .recoveryImage METADATA.json)"` from `bash+guestfish-v2` metadata first. A run on
+its own changes no access: it is the same read-only `guestfish --ro` session in the same helper Pod, and it adds no check
+that preflight would have made.
 Run it as an executable, as the watcher does; it is not a sourceable shell library.
 The output directory comes only from metadata `.outputDir`; there is no extractor `--out` option (watcher and preflight keep theirs).
 The extractor preserves the provided path spelling and accepts existing directory aliases and arbitrary directory names.
 Metadata `.runId` is read independently of the output directory name. Existing extraction artifacts do not trigger a stale-output rejection.
-The extractor needs only `runId`, `outputDir`, `namespace`, `vm` and `guestPvc` metadata fields.
+The extractor needs only `runId`, `outputDir`, `namespace`, `vm` and `guestPvc` metadata fields; it reads
+`recoveryImageContract` and `recoveryImage`, when present, only to compare the selected image with the recorded one.
 JSON/parser/checksum generation is removed. Existing outputs are not parsed, validated or rewritten; the parser placeholder comment does not perform conversion.
-It does not revalidate evidence-mount identity or preflight-only storage/image fields.
+It does not revalidate evidence-mount identity or preflight-only storage fields; of the image fields it only compares its
+selection with a `bash+guestfish-v2` `recoveryImage` (above).
 Preflight's persistent-storage validation is unchanged; extraction no longer checks whether that mount changed afterwards.
 Extraction inherits stdout/stderr (captured in `watcher.log` when called by the watcher); it creates no `extraction.log` or stage-error entries. The final summary invocation is commented out pending the Python refactor; pre-existing summary and stage-error files are not revalidated or modified.
 `trap 'Cleanup "$?" "${guestfsPid}" "${guestfsStdIn}" "${hlprPod}"' EXIT` is the only cleanup; no custom INT/TERM trap
@@ -299,8 +341,8 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 
 | Variable | Purpose |
 |---|---|
-| `BSOD_DET__GUEST_FS__CTR_IMG` | Digest-pinned `virtctl guestfs` image (set by `bsod-watcher.sh` to the recorded image); unset or empty uses the pinned default of `src/data/guestfs-image.json` |
-| `BSOD_DET__GUESTFS__NTFS_IMAGE` | Retired: a non-empty value is refused, not ignored |
+| `BSOD_DET__GUEST_FS__CTR_IMG` | Digest-pinned `virtctl guestfs` image (set by `bsod-watcher.sh` to the recorded image) when `--guestfs-image` is not given; unset or empty uses the pinned default of `src/data/guestfs-image.json`. Either must equal the image `bash+guestfish-v2` metadata recorded |
+| `BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__GUESTFS__NTFS_IMAGE` | Deprecated, never select an image: accepted only next to the same `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG`, otherwise refused (see Legacy image settings) |
 
 ---
 
@@ -427,6 +469,7 @@ All variables follow Red Hat Chaos Team naming: `BSOD_DET__[<COMPONENT>__]<NAME>
 | `Cleanup()` | EXIT trap: delete the probe Pod if it was created and remove the temporary directory |
 | `AwaitPhase()` | Poll a resource's `.status.phase` for up to 120 s; report Done, Failed or TimedOut |
 | `EnsurePVC()` | Create a PVC only when it is reported missing, wait for it to bind, then require Bound and Filesystem mode |
+| `CheckLegacyImage()` | Accept a non-empty legacy image setting, with a deprecation warning, only when it names the given guestfs image; fail otherwise (see Legacy image settings) |
 
 INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 
@@ -450,7 +493,9 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 
 #### Extraction Flow
 
-1. Read the five required metadata fields and create the shared output directory.
+1. Select the guestfs image (`--guestfs-image`, else `BSOD_DET__GUEST_FS__CTR_IMG`, else the pinned default; legacy variables
+   checked), read the five required metadata fields, check the selection against a `bash+guestfish-v2` recorded image, name
+   the image, and create the shared output directory.
 2. Require target VM printableStatus Stopped; process-substitution producer status is not propagated.
 3. Reject a pre-existing helper, start the `virtctl guestfs` coprocess, then wait for its Pod to exist and be Ready.
 4. Probe each NTFS partition, independently copy requested EVTX files in the helper, then stream `guest-fs--crash-info--<partition>.tgz`.

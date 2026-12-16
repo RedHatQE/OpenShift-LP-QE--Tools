@@ -138,6 +138,7 @@ MakeStubTree() {
 set -euo pipefail
 printf 'preflight %s\n' "$*" >> "$CALL_LOG"
 printf 'preflight-image %s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" >> "$CALL_LOG"
+printf 'preflight-legacy %s %s\n' "${BSOD_DET__RECOVERY__IMAGE-<unset>}" "${BSOD_DET__GUESTFS__NTFS_IMAGE-<unset>}" >> "$CALL_LOG"
 trap 'printf "preflight TERM\n" >> "$CALL_LOG"; exit 143' TERM
 metadata=''; run=''
 while (($#)); do
@@ -161,6 +162,7 @@ printf 'watcher-env armedTimeout=%s\n' "${BSOD_DET__TIMEOUT__ARMED-<unset>}" >> 
 printf 'watcher-target pod=%s domain=%s\n' "${BSOD_DET__POD__NAME-<unset>}" "${BSOD_DET__DOMAIN__NAME-<unset>}" \
   >> "$CALL_LOG"
 printf 'watcher-image %s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" >> "$CALL_LOG"
+printf 'watcher-legacy %s %s\n' "${BSOD_DET__RECOVERY__IMAGE-<unset>}" "${BSOD_DET__GUESTFS__NTFS_IMAGE-<unset>}" >> "$CALL_LOG"
 sleepPid=''
 trap '[[ -z "$sleepPid" ]] || kill "$sleepPid"; printf "watcher TERM\n" >> "$CALL_LOG"; exit 143' TERM
 function Pause () { sleep "$1" & sleepPid=$!; wait "$sleepPid"; sleepPid=''; }
@@ -457,25 +459,91 @@ AssertNoSideEffects() {
   RefuteCall '^virtctl |^oc-no-request-timeout |^skopeo |^unexpected '
 }
 
-@test 'retired image settings are refused before any check or call; empty ones count as unset' {
+# AssertNoDigestTraced <digest>: no xtrace line of the runner carries the digest (error and warning messages may).
+AssertNoDigestTraced() {
+  if grep -F -- "${1:?}" <<< "$output" | grep -E '^\++ '; then return 1; fi
+  true
+}
+
+@test 'legacy image settings never select the image: refused alone or next to another image, before any check or call' {
   MakeStubTree
-  typeset item=''
+  typeset item='' name='' value='' other=''
+  other="registry.test/other@sha256:$(printf 'd%.0s' {1..64})"
+  typeset -A hintArr=(
+    [BSOD_DET__RECOVERY__IMAGE]='it named only the image preflight probed, never the one the offline extraction ran'
+    [BSOD_DET__GUESTFS__NTFS_IMAGE]='the offline extraction no longer reads it'
+  )
+  # Alone: even a digest-pinned value, or the pinned default itself, is not taken for the guestfs image.
   for item in "BSOD_DET__RECOVERY__IMAGE=$guestFsOverride" 'BSOD_DET__RECOVERY__IMAGE=quay.io/konveyor/oadp-vmfr-access:latest' \
-      BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=60 "BSOD_DET__GUESTFS__NTFS_IMAGE=$guestFsOverride"; do
+      "BSOD_DET__RECOVERY__IMAGE=$guestFsDefault" "BSOD_DET__GUESTFS__NTFS_IMAGE=$guestFsOverride"; do
     ResetRun
-    # Refused even next to a valid BSOD_DET__GUEST_FS__CTR_IMG and before the target is checked.
-    runEnvArr=("$item" BSOD_DET__GUEST_FS__CTR_IMG="$guestFsOverride" BSOD_DET__VM__NAME=)
+    name="${item%%=*}" value="${item#*=}"
+    # Refused before the target is checked.
+    runEnvArr=("$item" BSOD_DET__VM__NAME=)
     RunRunner "$stubRunner" --mode watch
     [ "$status" -eq 1 ]
-    [[ "$output" == *"${item%%=*} is no longer read; unset it (BSOD_DET__GUEST_FS__CTR_IMG selects the guestfs image, digest-pinned)"* ]]
+    [[ "$output" == *"$name is deprecated and no longer selects an image (${hintArr[$name]}), so it is not used as the guestfs image (got: '$value'); set BSOD_DET__GUEST_FS__CTR_IMG to the digest-pinned image preflight is to probe and the offline extraction to run, or unset $name for the pinned default"* ]]
     AssertNoSideEffects
-    # The runner's trace shows no image digest, the retired one included.
-    [[ "$output" != *"$(printf 'c%.0s' {1..64})"* ]]
+    AssertNoDigestTraced "$(printf 'c%.0s' {1..64})"
   done
+  # Next to a different BSOD_DET__GUEST_FS__CTR_IMG: an explicit conflict, also before the target is checked.
+  for name in BSOD_DET__RECOVERY__IMAGE BSOD_DET__GUESTFS__NTFS_IMAGE; do
+    ResetRun
+    runEnvArr=("$name=$other" BSOD_DET__GUEST_FS__CTR_IMG="$guestFsOverride" BSOD_DET__VM__NAME=)
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"$name ('$other') differs from BSOD_DET__GUEST_FS__CTR_IMG ('$guestFsOverride'): $name is deprecated and no longer selects an image (${hintArr[$name]}), and one image serves the probe and the offline extraction; unset $name"* ]]
+    AssertNoSideEffects
+    AssertNoDigestTraced "$(printf 'c%.0s' {1..64})"; AssertNoDigestTraced "$(printf 'd%.0s' {1..64})"
+  done
+  # An unpinned BSOD_DET__GUEST_FS__CTR_IMG is refused first, even when the legacy value names it.
+  ResetRun
+  runEnvArr=(BSOD_DET__RECOVERY__IMAGE=registry.test/guestfs:latest BSOD_DET__GUEST_FS__CTR_IMG=registry.test/guestfs:latest)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned'* ]]
+  AssertNoSideEffects
+}
+
+@test 'a legacy image setting next to the same BSOD_DET__GUEST_FS__CTR_IMG is accepted with a warning and dropped' {
+  MakeStubTree
+  typeset name=''
+  for name in BSOD_DET__RECOVERY__IMAGE BSOD_DET__GUESTFS__NTFS_IMAGE; do
+    ResetRun
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 "$name=$guestFsOverride" BSOD_DET__GUEST_FS__CTR_IMG="$guestFsOverride")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 0 ]; [[ "$output" == *'evidence verified in'* ]]
+    [ "$(grep -cxF "bsod-runner: WARN: $name is deprecated and no longer selects an image; it names the same image as BSOD_DET__GUEST_FS__CTR_IMG, so it is accepted; unset it" <<< "$output")" -eq 1 ]
+    # Both helpers get exactly the one image under its current name, and neither legacy name.
+    grep -qxF "preflight-image $guestFsOverride" "$callLog"; grep -qxF "watcher-image $guestFsOverride" "$callLog"
+    grep -qxF 'preflight-legacy <unset> <unset>' "$callLog"; grep -qxF 'watcher-legacy <unset> <unset>' "$callLog"
+    RefuteCall '--recovery-image|--guestfs-image|^skopeo '
+    AssertNoDigestTraced "$(printf 'c%.0s' {1..64})"
+  done
+  # Empty legacy settings count as unset: no warning, and the helpers fall back to the pinned default.
   ResetRun
   runEnvArr=(BSOD_DET__RECOVERY__IMAGE= BSOD_DET__RECOVERY__RESOLVE_TIMEOUT= BSOD_DET__GUESTFS__NTFS_IMAGE=)
   RunRunner "$stubRunner" --mode watch
   [ "$status" -eq 0 ]; grep -qxF 'preflight-image <unset>' "$callLog"; RefuteCall '^skopeo '
+  [[ "$output" != *'is deprecated'* ]]
+}
+
+@test 'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT is deprecated: a positive integer only warns, any other value is refused first' {
+  MakeStubTree
+  typeset value=''
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=120)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]; [[ "$output" == *'evidence verified in'* ]]
+  [ "$(grep -cxF 'bsod-runner: WARN: BSOD_DET__RECOVERY__RESOLVE_TIMEOUT is deprecated and has no effect: nothing is looked up in a registry any more; unset it' <<< "$output")" -eq 1 ]
+  # No lookup it could bound: no registry tool runs.
+  RefuteCall '^skopeo '
+  for value in 0 -5 60s abc; do
+    ResetRun
+    runEnvArr=(BSOD_DET__RECOVERY__RESOLVE_TIMEOUT="$value")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be a positive integer (got: '$value'); it is deprecated and has no effect, since nothing is looked up in a registry any more, so unset it"* ]]
+    AssertNoSideEffects
+  done
 }
 
 @test 'an unpinned or malformed BSOD_DET__GUEST_FS__CTR_IMG is refused before any run directory or call' {
@@ -813,6 +881,19 @@ AssertOneGuestFsImage() {
   AssertOneGuestFsImage "$outDir" "$guestFsOverride"
   AssertWatcherHandoff "$outDir"
   grep -q 'armed observation phase exceeded 3s without a crash' "$outDir/stage-errors.jsonl"
+}
+
+@test 'real helpers: a legacy image next to the same BSOD_DET__GUEST_FS__CTR_IMG is probed, recorded and accepted once' {
+  UseRealHelpers BSOD_DET__ARMED__TIMEOUT=3 BSOD_DET__GUEST_FS__CTR_IMG="$guestFsOverride" \
+    BSOD_DET__RECOVERY__IMAGE="$guestFsOverride"
+  RunRunner "$runner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'watcher/recovery pipeline failed with status 1'* ]]
+  typeset outDir=''; outDir="$evidenceRoot/$(RunId)"
+  AssertOneGuestFsImage "$outDir" "$guestFsOverride"
+  AssertWatcherHandoff "$outDir"
+  # One warning, the runner's: it drops the accepted legacy setting, so preflight and the watcher never see it.
+  [ "$(grep -c 'is deprecated' <<< "$output")" -eq 1 ]
+  [[ "$output" == *'bsod-runner: WARN: BSOD_DET__RECOVERY__IMAGE is deprecated and no longer selects an image'* ]]
 }
 
 @test 'real helpers: a failed guestfs image probe stops preflight, so the watcher is never armed' {

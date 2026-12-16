@@ -159,6 +159,8 @@ class GuestfsLifecycleTests(unittest.TestCase):
                     'test_success_waits_for_create_and_ready_then_eof_reap')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
+                # The run recorded the expected image, so the selection is the image preflight probed.
+                case.metadata['recoveryImage'] = image
                 case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
                 if value is not None:
                     case.env['BSOD_DET__GUEST_FS__CTR_IMG'] = value
@@ -166,9 +168,12 @@ class GuestfsLifecycleTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 argv, = case.VirtctlArgv()
                 self.assertEqual(argv[argv.index('--image') + 1], image)
+                source = 'BSOD_DET__GUEST_FS__CTR_IMG' if value else f'the pinned default of {fixtures.hostDir}/../../data'
+                self.assertIn(f'Guestfs image: {image} (from {source}', result.stderr)
 
     def test_default_is_found_when_run_by_bare_name_from_its_directory(self):
         # `bash extract--guest-os--crash-info.sh` from the host directory still finds src/data/guestfs-image.json.
+        self.metadata['recoveryImage'] = dfltImg
         self.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
         result = self.RunRecovery('', fixtures.recovery.name, '--metadata', str(self.meta), script='bash',
                                   cwd=fixtures.hostDir)
@@ -203,13 +208,136 @@ class GuestfsLifecycleTests(unittest.TestCase):
                 case.AssertRefusedBeforeAnyCall(result, 'The guestfs image must be digest-pinned')
                 self.assertFalse((case.root / 'injected').exists())
 
-    def test_retired_legacy_image_variable_is_refused_not_ignored(self):
-        self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy@sha256:' + 'b' * 64
-        result = self.RunRecovery()
-        self.AssertRefusedBeforeAnyCall(result, 'BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read')
-        # An empty value counts as unset.
-        self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = ''
-        self.assertEqual(self.RunRecovery().returncode, 0)
+    def NewCase(self):
+        case = GuestfsLifecycleTests('test_success_waits_for_create_and_ready_then_eof_reap')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        return case
+
+    def RunWithOption(self, image):
+        return self.RunRecovery('', '--metadata', str(self.meta), '--guestfs-image', image)
+
+    def AssertRunsImage(self, result, image, check):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv, = self.VirtctlArgv()
+        self.assertEqual(argv[argv.index('--image') + 1], image)
+        self.assertIn(f'Guestfs image: {image} (from ', result.stderr)
+        self.assertIn(f'; {check})', result.stderr)
+
+    def test_legacy_image_variables_never_select_the_image(self):
+        # Neither legacy variable is taken for the image or ignored: alone (even naming the pinned default) or next to
+        #   another given image it stops the extractor before any call; next to the same given image, as the variable or
+        #   the option, it is accepted with a warning.
+        legacy = 'registry.test/legacy@sha256:' + 'b' * 64
+        for name in ('BSOD_DET__RECOVERY__IMAGE', 'BSOD_DET__GUESTFS__NTFS_IMAGE'):
+            for value in (legacy, dfltImg):
+                with self.subTest(name=name, given=None, value=value):
+                    case = self.NewCase()
+                    case.metadata['recoveryImage'] = dfltImg
+                    case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+                    case.env[name] = value
+                    case.AssertRefusedBeforeAnyCall(
+                        case.RunRecovery(),
+                        f'Deprecated {name} selects no image, so it is not used as the guestfs image: {value}; give the '
+                        f'digest-pinned image to extract with as --guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG, or unset '
+                        f'{name}')
+            for how in ('variable', 'option'):
+                with self.subTest(name=name, given=how):
+                    case = self.NewCase()
+                    case.env[name] = legacy
+                    result = case.RunRecovery() if how == 'variable' else case.RunWithOption(fixtureImg)
+                    case.AssertRefusedBeforeAnyCall(
+                        result, f'Deprecated {name} selects no image and differs from the given guestfs image '
+                                f'({fixtureImg}): {legacy}; unset {name}')
+                with self.subTest(name=name, given=f'same {how}'):
+                    case = self.NewCase()
+                    case.env[name] = fixtureImg
+                    if how == 'option':
+                        case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+                    result = case.RunRecovery() if how == 'variable' else case.RunWithOption(fixtureImg)
+                    case.AssertRunsImage(result, fixtureImg, 'the image preflight probed and recorded for this run')
+                    self.assertIn(f'Deprecated {name} names the given guestfs image, so it is accepted; unset it.',
+                                  result.stderr)
+            with self.subTest(name=name, given='empty legacy'):
+                case = self.NewCase()
+                case.env[name] = ''
+                result = case.RunRecovery()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('Deprecated', result.stderr)
+
+    def AssertRefusedWithoutOutput(self, case, result, message):
+        # The output directory does not exist yet, so a refusal before any file change leaves it missing.
+        case.AssertRefusedBeforeAnyCall(result, message)
+        self.assertFalse(case.out.exists())
+
+    def NewCaseWithoutOutput(self):
+        case = self.NewCase()
+        case.out = case.root / 'not-created'
+        case.metadata['outputDir'] = str(case.out)
+        return case
+
+    def test_standalone_selection_is_explicit_against_the_recorded_image(self):
+        other = 'registry.test/other@sha256:' + '7' * 64
+        recorded = ("The preflight of this run probed and recorded the guestfs image {} (metadata .recoveryImage), not {} "
+                    "(from {}): export BSOD_DET__GUEST_FS__CTR_IMG with the recorded image to extract as the pipeline "
+                    "does, or choose another image explicitly with --guestfs-image")
+        # Neither the pinned default nor an inherited variable silently replaces the image a v2 preflight recorded:
+        #   refused before any call or file change, naming both images and both ways out.
+        case = self.NewCaseWithoutOutput()
+        case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+        self.AssertRefusedWithoutOutput(case, case.RunRecovery(), recorded.format(
+            fixtureImg, dfltImg, f'the pinned default of {fixtures.hostDir}/../../data/guestfs-image.json'))
+        case = self.NewCaseWithoutOutput()
+        case.env['BSOD_DET__GUEST_FS__CTR_IMG'] = other
+        self.AssertRefusedWithoutOutput(case, case.RunRecovery(),
+                                        recorded.format(fixtureImg, other, 'BSOD_DET__GUEST_FS__CTR_IMG'))
+        # The recorded image, as the watcher exports it, extracts exactly as the pipeline does.
+        case = self.NewCase()
+        case.AssertRunsImage(case.RunRecovery(), fixtureImg, 'the image preflight probed and recorded for this run')
+        self.assertIn('(from BSOD_DET__GUEST_FS__CTR_IMG; ', case.RunRecovery().stderr)
+        # Another image only through --guestfs-image: run exactly, with a warning that preflight did not probe it.
+        case = self.NewCase()
+        case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+        result = case.RunWithOption(other)
+        case.AssertRunsImage(result, other,
+                             f'explicitly chosen, not the image preflight probed for this run ({fixtureImg})')
+        self.assertIn(f'extract--guest-os--crash-info: WARN: --guestfs-image {other} is not the guestfs image preflight '
+                      f'probed for this run ({fixtureImg}); extracting with it as chosen\n', result.stderr)
+        # The option and the variable naming different images is a conflict, even when one is the recorded image.
+        case = self.NewCaseWithoutOutput()
+        self.AssertRefusedWithoutOutput(
+            case, case.RunWithOption(other),
+            f'Option --guestfs-image {other} differs from BSOD_DET__GUEST_FS__CTR_IMG {fixtureImg}: give one image')
+        # v2 metadata must record a digest-pinned image: a missing or invalid one is not taken for "nothing recorded".
+        for value in (None, '', 7, 'registry.test/guestfs:latest', 'drop'):
+            with self.subTest(recoveryImage=value):
+                case = self.NewCaseWithoutOutput()
+                case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+                if value == 'drop':
+                    del case.metadata['recoveryImage']
+                else:
+                    case.metadata['recoveryImage'] = value
+                shown = value if isinstance(value, str) and value not in ('', 'drop') else '<none>'
+                self.AssertRefusedWithoutOutput(
+                    case, case.RunRecovery(), 'Metadata of contract bash+guestfish-v2 must record a digest-pinned guestfs '
+                                              f'image (.recoveryImage): {shown}')
+        # Older metadata records no extraction image: its recoveryImage was only probed and is never used or compared,
+        #   so the default (or an exported image) applies as before, and the output says the image is not validated.
+        for metadata in ({'recoveryImageContract': 'bash+guestfish-v1'}, {'recoveryImageContract': None},
+                         {'recoveryImageContract': None, 'recoveryImage': None}):
+            for exported in (None, other):
+                with self.subTest(metadata=metadata, exported=exported):
+                    case = self.NewCase()
+                    case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+                    if exported:
+                        case.env['BSOD_DET__GUEST_FS__CTR_IMG'] = exported
+                    case.metadata.update(metadata)
+                    case.metadata = {key: value for key, value in case.metadata.items() if value is not None}
+                    result = case.RunRecovery()
+                    case.AssertRunsImage(result, exported or dfltImg,
+                                         'the metadata records no image preflight validated for the extraction')
+                    argv, = case.VirtctlArgv()
+                    self.assertNotIn(fixtureImg, ' '.join(argv))
 
     def test_missing_or_unpinned_default_is_refused_before_any_call(self):
         # An extractor copy in a tree of the repository's layout, whose src/data/guestfs-image.json the cases replace.

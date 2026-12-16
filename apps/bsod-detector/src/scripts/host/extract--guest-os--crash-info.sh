@@ -5,13 +5,14 @@ umask 077
 
 typeset scrDir=''; scrDir="$(dirname -- "${BASH_SOURCE[0]}")"
 typeset scrName="${BASH_SOURCE[0]##*/}"
-typeset metadataFile='' outDir=''
+typeset metadataFile='' outDir='' argImg=''
 
 while (($#)); do
     case "${1}" in
       (--metadata)    metadataFile="${2:?}"; shift 2;;
+      (--guestfs-image) argImg="${2:?}"; shift 2;;
       (-h|--help)
-        echo "usage: ${scrName} --metadata METADATA.json"
+        echo "usage: ${scrName} --metadata METADATA.json [--guestfs-image IMAGE@sha256:DIGEST]"
         exit 0
         ;;
       (*) echo "${scrName%.sh}: unknown argument: ${1}" 1>&2; exit 2;;
@@ -30,19 +31,44 @@ for tool in oc jq virtctl; do
     }
 done
 
-# The `virtctl guestfs` image: BSOD_DET__GUEST_FS__CTR_IMG, which bsod-watcher.sh sets to the image preflight-rhov.sh
-# probed and recorded, else the pinned default in src/data/guestfs-image.json. Either must be digest-pinned. The retired
-# BSOD_DET__GUESTFS__NTFS_IMAGE is refused rather than ignored.
-[ -z "${BSOD_DET__GUESTFS__NTFS_IMAGE:-}" ] || {
-    : 'BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read; unset it and select the image with BSOD_DET__GUEST_FS__CTR_IMG.'
-    false
-}
-typeset ctrImg="${BSOD_DET__GUEST_FS__CTR_IMG:-}" ctrImgFile="${scrDir}/../../data/guestfs-image.json"
+# The `virtctl guestfs` image: --guestfs-image (an explicit choice for a run on its own), else BSOD_DET__GUEST_FS__CTR_IMG
+# (bsod-watcher.sh sets it to the image preflight-rhov.sh probed and recorded), else the pinned default in
+# src/data/guestfs-image.json. It must be digest-pinned, and the option and the variable must not name different images.
+# The image is never read from the metadata; the selection is checked against the run's record below, before any file or
+# cluster change. The legacy BSOD_DET__RECOVERY__IMAGE (it named only the image preflight probed) and
+# BSOD_DET__GUESTFS__NTFS_IMAGE (no longer read) never select the image: a non-empty one is accepted, with a deprecation
+# warning, only when the given image (option or variable) is the same, and refused otherwise rather than taken for the
+# image or ignored.
+typeset givenImg="${argImg:-${BSOD_DET__GUEST_FS__CTR_IMG:-}}" ctrImg='' ctrImgFile="${scrDir}/../../data/guestfs-image.json"
+typeset ctrImgFrom='' ctrImgCheck='' legacyImgVar='' recordedContract='' recordedImg=''
 typeset ctrImgRe='^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}$'
-[ -n "${ctrImg}" ] || ctrImg="$(jq -er '.image | strings' "${ctrImgFile}")" || {
-    : "Cannot read the default guestfs image (.image) of: ${ctrImgFile}"
+[ -z "${argImg}" ] || [ -z "${BSOD_DET__GUEST_FS__CTR_IMG:-}" ] || [ "${argImg}" = "${BSOD_DET__GUEST_FS__CTR_IMG}" ] || {
+    : "Option --guestfs-image ${argImg} differs from BSOD_DET__GUEST_FS__CTR_IMG ${BSOD_DET__GUEST_FS__CTR_IMG}: give one image"
     false
 }
+for legacyImgVar in BSOD_DET__RECOVERY__IMAGE BSOD_DET__GUESTFS__NTFS_IMAGE; do
+    [ -n "${!legacyImgVar:-}" ] || continue
+    [ -n "${givenImg}" ] || {
+        : "Deprecated ${legacyImgVar} selects no image, so it is not used as the guestfs image: ${!legacyImgVar}; give the digest-pinned image to extract with as --guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG, or unset ${legacyImgVar}"
+        false
+    }
+    [ "${!legacyImgVar}" = "${givenImg}" ] || {
+        : "Deprecated ${legacyImgVar} selects no image and differs from the given guestfs image (${givenImg}): ${!legacyImgVar}; unset ${legacyImgVar}"
+        false
+    }
+    : "Deprecated ${legacyImgVar} names the given guestfs image, so it is accepted; unset it."
+done
+if [ -n "${argImg}" ]; then
+    ctrImg="${argImg}" ctrImgFrom='--guestfs-image'
+elif [ -n "${BSOD_DET__GUEST_FS__CTR_IMG:-}" ]; then
+    ctrImg="${BSOD_DET__GUEST_FS__CTR_IMG}" ctrImgFrom='BSOD_DET__GUEST_FS__CTR_IMG'
+else
+    ctrImgFrom="the pinned default of ${ctrImgFile}"
+    ctrImg="$(jq -er '.image | strings' "${ctrImgFile}")" || {
+        : "Cannot read the default guestfs image (.image) of: ${ctrImgFile}"
+        false
+    }
+fi
 [[ "${ctrImg}" =~ ${ctrImgRe} ]] || {
     : "The guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): ${ctrImg}"
     false
@@ -71,6 +97,31 @@ for k in "${!fldChk[@]}"; do
         false
     }
 done
+# The selection against the run's record, before any file or cluster change. Metadata of contract bash+guestfish-v2 records
+# the image preflight probed, which bsod-watcher.sh exports, so it must name a digest-pinned image. Run on its own, the
+# extractor runs another image only when --guestfs-image chooses it (with a warning); an inherited variable or the pinned
+# default that differs from the record stops it. Older metadata (contract v1 or none) records no image for the extraction:
+# a v1 recoveryImage was only probed, so it is never used or compared.
+recordedContract="$(jq -r '.recoveryImageContract | strings' "${metadataFile}")"
+if [ "${recordedContract}" = bash+guestfish-v2 ]; then
+    recordedImg="$(jq -r '.recoveryImage | strings' "${metadataFile}")"
+    [[ "${recordedImg}" =~ ${ctrImgRe} ]] || {
+        : "Metadata of contract bash+guestfish-v2 must record a digest-pinned guestfs image (.recoveryImage): ${recordedImg:-<none>}"
+        false
+    }
+    if [ "${ctrImg}" = "${recordedImg}" ]; then
+        ctrImgCheck='the image preflight probed and recorded for this run'
+    elif [ "${ctrImgFrom}" = --guestfs-image ]; then
+        ctrImgCheck="explicitly chosen, not the image preflight probed for this run (${recordedImg})"
+        echo "${scrName%.sh}: WARN: --guestfs-image ${ctrImg} is not the guestfs image preflight probed for this run (${recordedImg}); extracting with it as chosen" 1>&2
+    else
+        : "The preflight of this run probed and recorded the guestfs image ${recordedImg} (metadata .recoveryImage), not ${ctrImg} (from ${ctrImgFrom}): export BSOD_DET__GUEST_FS__CTR_IMG with the recorded image to extract as the pipeline does, or choose another image explicitly with --guestfs-image"
+        false
+    fi
+else
+    ctrImgCheck='the metadata records no image preflight validated for the extraction'
+fi
+: "Guestfs image: ${ctrImg} (from ${ctrImgFrom}; ${ctrImgCheck})"
 mkdir -p "${outDir}" || {
     : "Cannot create output directory: ${outDir}"
     false

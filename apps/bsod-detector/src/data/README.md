@@ -66,7 +66,8 @@ including LiveKernelEvent), WHEA (18), and Kernel-LiveDump (System/1).
 ### `guestfs-image.json`
 The default guestfs image of a run, pinned by digest: preflight's probe Pod checks it for `bash` and `guestfish`, the
 metadata records it as `recoveryImage`, and `bsod-watcher.sh` hands that recorded image to the offline extractor, which
-runs it with `virtctl guestfs --image`. A digest-pinned `BSOD_DET__GUEST_FS__CTR_IMG` replaces it for a run.
+runs it with `virtctl guestfs --image`. A digest-pinned `BSOD_DET__GUEST_FS__CTR_IMG` (or preflight's and the watcher's
+`--guestfs-image`) replaces it for a run.
 - `image`: `source.repository@source.digest`, the only field the scripts read.
 - `source`: the repository, the tag the digest was taken from (`20261112_5c3989e66e`), the digest, its media type (an
   OCI image index) and its platforms. The digest is the one the registry reports for that tag. It was verified on

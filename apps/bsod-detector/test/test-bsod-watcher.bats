@@ -133,11 +133,13 @@ EOF
 # Mock offline extractor: records its arguments, sleeps MOCK_EXTRACT_SLEEP seconds, writes the dummy archive MOCK_EXTRACT_ARCHIVE
 # names into the run directory with `tar zc -C <dir> ./` as the real extractor does (complete: a page file copy and both EVTX
 # logs; partial: no System.evtx; corrupt: not a gzip stream; two: two archives; none), reports its exit status on STDERR and
-# exits with MOCK_EXTRACT_STATUS. The guestfs image it got (BSOD_DET__GUEST_FS__CTR_IMG) goes to MOCK_DIR/extract-image.
+# exits with MOCK_EXTRACT_STATUS. The guestfs image it got (BSOD_DET__GUEST_FS__CTR_IMG) goes to MOCK_DIR/extract-image, and
+# the legacy image variables it inherited to MOCK_DIR/extract-legacy.
 set -euo pipefail; shopt -s inherit_errexit
 typeset tree="${MOCK_DIR}/extract-tree" archive="${MOCK_DIR}/out/guest-fs--crash-info--sda3.tgz"
 printf 'extract %s\n' "$*" >> "${MOCK_DIR}/calls"
 printf '%s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" > "${MOCK_DIR}/extract-image"
+printf '%s %s\n' "${BSOD_DET__RECOVERY__IMAGE-<unset>}" "${BSOD_DET__GUESTFS__NTFS_IMAGE-<unset>}" > "${MOCK_DIR}/extract-legacy"
 sleep "${MOCK_EXTRACT_SLEEP:-0}"
 rm -rf "${tree}"; mkdir -p "${tree}/Windows/System32/winevt/Logs"
 printf 'synthetic page file copy' > "${tree}/MEMORY.DMP"
@@ -233,19 +235,22 @@ exit 97
 EOF
   cat > "${MOCK_DIR}/preflight-records.sh" <<'EOF'
 #!/usr/bin/env bash
-# Stand-in for preflight-rhov.sh run by a standalone watcher: records its arguments and the BSOD_DET__GUEST_FS__CTR_IMG it
-# inherited, then writes synthetic v2 metadata for --out and --run-id whose recoveryImage is MOCK_RECORDED_IMAGE, else
-# --recovery-image, else that variable, else SYNTHETIC_IMAGE (as preflight resolves it, with its default made synthetic).
+# Stand-in for preflight-rhov.sh run by a standalone watcher: records its arguments, the BSOD_DET__GUEST_FS__CTR_IMG it
+# inherited and any legacy image variable, then writes synthetic v2 metadata for --out and --run-id whose recoveryImage is
+# MOCK_RECORDED_IMAGE, else --guestfs-image, else that variable, else SYNTHETIC_IMAGE (as preflight resolves it, with its
+# default made synthetic).
 set -euo pipefail; shopt -s inherit_errexit
 typeset out='' metadata='' run='' image=''
 printf 'preflight-rhov.sh %s\n' "$*" >> "${MOCK_DIR}/calls"
 printf 'preflight-image %s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" >> "${MOCK_DIR}/calls"
+printf 'preflight-legacy %s %s\n' "${BSOD_DET__RECOVERY__IMAGE-<unset>}" "${BSOD_DET__GUESTFS__NTFS_IMAGE-<unset>}" \
+  >> "${MOCK_DIR}/calls"
 while (($#)); do
   case "${1}" in
     (--out) out="${2}";;
     (--metadata) metadata="${2}";;
     (--run-id) run="${2}";;
-    (--recovery-image) image="${2}";;
+    (--guestfs-image) image="${2}";;
   esac
   shift 2
 done
@@ -372,8 +377,8 @@ MakeWatcherCopy() {
 
 # RunArm DIR PING_STATUS [VAR=VALUE...]: runs DIR/bsod-watcher.sh on synthetic preflight metadata with the arming mocks first on
 # PATH, no inherited BSOD_DET__ setting besides the given ones, and the bridge stand-in exiting with PING_STATUS. metaImage and
-# metaContract replace the metadata's recoveryImage (default SYNTHETIC_IMAGE) and recoveryImageContract (bash+guestfish-v2);
-# armArgArr holds extra watcher arguments. A passing ping
+# metaContract replace the metadata's recoveryImage (default SYNTHETIC_IMAGE) and recoveryImageContract (bash+guestfish-v2),
+# and metaDrop names a field to leave out; armArgArr holds extra watcher arguments. A passing ping
 # is followed by the event watch, which the mock ends at once, so the watcher always stops before it arms. Its output is printed
 # so that a failing test shows it.
 RunArm() {
@@ -385,7 +390,8 @@ RunArm() {
     --arg contract "${metaContract:-bash+guestfish-v2}" '{schema: 2, runId: "synthetic-run", outputDir: $outputDir,
     namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic", domain: "synthetic-ns_synthetic-vm",
     node: "synthetic-node", guestPvc: "synthetic-pvc", diskTarget: "vda", memoryDumpPvc: "synthetic-memdump-pvc",
-    recoveryImage: $image, recoveryImageContract: $contract}' > "${BATS_TMPDIR}/metadata.json"
+    recoveryImage: $image, recoveryImageContract: $contract} | del(.[$ARGS.positional[]])' \
+    --args ${metaDrop:+"${metaDrop}"} > "${BATS_TMPDIR}/metadata.json"
   unset "${!BSOD_DET__@}"
   run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS="${pingStatus}" \
     BSOD_DET__TIMEOUT__ARMED=60 "$@" bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${outDir}" \
@@ -511,6 +517,22 @@ AssertBridgePing() {
   printf '%s\n' "${output}"
   [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
   [ "$(<"${MOCK_DIR}/extract-image")" = "${SYNTHETIC_IMAGE}" ]
+}
+
+@test 'watcher recovery: accepted legacy image settings are dropped at startup, so the extractor sees only the recorded image' {
+  rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/extract-image" "${MOCK_DIR}/extract-legacy"
+  # ValidateConfig (with the run directory as --out) and then StopVMAndRecover, in one watcher shell.
+  function ValidateThenRecover () { cfgArr[out]="${outDir}"; ValidateConfig; StopVMAndRecover; }
+  export -f ValidateThenRecover
+  run env MOCK_EXTRACT_STATUS=0 MOCK_EXTRACT_ARCHIVE=complete MOCK_EXTRACT_SLEEP=0 BSOD_DET__TIMEOUT__ARMED=60 \
+    BSOD_DET__GUEST_FS__CTR_IMG="${SYNTHETIC_IMAGE}" BSOD_DET__RECOVERY__IMAGE="${SYNTHETIC_IMAGE}" \
+    BSOD_DET__GUESTFS__NTFS_IMAGE="${SYNTHETIC_IMAGE}" bash "${driver}" recovery ValidateThenRecover
+  printf '%s\n' "${output}"
+  grep -q '^status=0 ' "${MOCK_DIR}/result"
+  [ "$(grep -c '^bsod-watcher: WARN: BSOD_DET__\(RECOVERY__IMAGE\|GUESTFS__NTFS_IMAGE\) is deprecated' <<<"${output}")" -eq 2 ]
+  [ "$(<"${MOCK_DIR}/extract-image")" = "${SYNTHETIC_IMAGE}" ]
+  [ "$(<"${MOCK_DIR}/extract-legacy")" = '<unset> <unset>' ]
+  [ ! -e "${MOCK_DIR}/unexpected" ]
 }
 
 # AssertRecoveryFailed STATUS MESSAGE: the watcher exited with STATUS 1 without the stabilization pause, recorded MESSAGE as its
@@ -642,18 +664,25 @@ AssertRecoveryFailed() {
 @test 'watcher arming: the recorded guestfs image must be pinned, current and the only one given, or the watcher stops first' {
   typeset dir="${BATS_TMPDIR}/image/src/scripts/host" outDir="${BATS_TMPDIR}/evidence/synthetic-run" item='' message=''
   typeset other=''; other="registry.test/other@sha256:$(printf '7%.0s' {1..64})"
+  typeset fresh='start a fresh run, whose preflight-rhov.sh probes and records the guestfs image in a new run directory (bsod-runner.sh, or bsod-watcher.sh without --metadata)'
+  typeset probeHint='it named only the image preflight probed, never the one the offline extraction ran'
   MakeWatcherCopy "${dir}" bridge
-  # <metadata field=value, BSOD_DET__ variable=value or --recovery-image=value>|<error after "bsod-watcher: ERROR: ">
+  # <metadata field=value, metaDrop=field, BSOD_DET__ variable=value or --option=value>|<error after "bsod-watcher: ERROR: ">
   typeset -a caseArr=(
-    "metaContract=bash+guestfish-v1|preflight metadata ${BATS_TMPDIR}/metadata.json has recoveryImageContract bash+guestfish-v1, not bash+guestfish-v2"
+    # Metadata that does not record the extraction image cannot arm the run: refused, never upgraded or completed.
+    "metaContract=bash+guestfish-v1|preflight metadata ${BATS_TMPDIR}/metadata.json has recoveryImageContract bash+guestfish-v1, not bash+guestfish-v2: its recoveryImage is only an image an earlier preflight probed, not the one validated for the offline extraction, so it cannot arm this run; ${fresh}"
+    "metaDrop=recoveryImageContract|missing or invalid \`.recoveryImageContract\` in preflight metadata ${BATS_TMPDIR}/metadata.json: it was not written by a preflight that records the guestfs image of the offline extraction (recoveryImageContract bash+guestfish-v2), so it cannot arm this run; ${fresh}"
+    "metaImage=|missing or invalid \`.recoveryImage\` in preflight metadata ${BATS_TMPDIR}/metadata.json"
+    "metaDrop=recoveryImage|missing or invalid \`.recoveryImage\` in preflight metadata ${BATS_TMPDIR}/metadata.json"
     "metaImage=registry.test/guestfs:synthetic|preflight metadata .recoveryImage is not digest-pinned: registry.test/guestfs:synthetic"
-    "metaImage=|missing or invalid \`.recoveryImage\` in preflight metadata"
     "BSOD_DET__GUEST_FS__CTR_IMG=${other}|BSOD_DET__GUEST_FS__CTR_IMG ${other} differs from the guestfs image preflight probed: ${SYNTHETIC_IMAGE}"
-    "--recovery-image=${other}|--recovery-image ${other} differs from the guestfs image preflight probed: ${SYNTHETIC_IMAGE}"
-    "BSOD_DET__GUESTFS__NTFS_IMAGE=${other}|BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read"
-    "BSOD_DET__RECOVERY__IMAGE=${other}|BSOD_DET__RECOVERY__IMAGE is no longer read"
+    "--guestfs-image=${other}|--guestfs-image ${other} differs from the guestfs image preflight probed: ${SYNTHETIC_IMAGE}"
+    # A legacy setting alone is never taken for the image, not even when it names the recorded one.
+    "--recovery-image=${SYNTHETIC_IMAGE}|--recovery-image is deprecated and no longer selects an image (${probeHint}), so it is not used as the guestfs image: ${SYNTHETIC_IMAGE}; give the digest-pinned image to probe and to extract with as --guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG, or drop --recovery-image (the image is then the one recorded in --metadata, or the pinned default for a new preflight)"
+    "BSOD_DET__RECOVERY__IMAGE=${other}|BSOD_DET__RECOVERY__IMAGE is deprecated and no longer selects an image (${probeHint})"
+    "BSOD_DET__GUESTFS__NTFS_IMAGE=${other}|BSOD_DET__GUESTFS__NTFS_IMAGE is deprecated and no longer selects an image (the offline extraction no longer reads it)"
     "BSOD_DET__GUEST_FS__CTR_IMG=registry.test/guestfs:latest|the guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): registry.test/guestfs:latest"
-    "--recovery-image=registry.test/guestfs:latest|the guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): registry.test/guestfs:latest"
+    "--guestfs-image=registry.test/guestfs:latest|the guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): registry.test/guestfs:latest"
   )
   for item in "${caseArr[@]}"; do
     echo "case: ${item%%|*}"
@@ -662,34 +691,63 @@ AssertRecoveryFailed() {
     case "${item}" in
       (metaContract=*) metaContract="${item#*=}" RunArm "${dir}" 0;;
       (metaImage=*) metaImage="${item#*=}" RunArm "${dir}" 0;;
-      (--recovery-image=*) armArgArr=(--recovery-image "${item#*=}"); RunArm "${dir}" 0;;
+      (metaDrop=*) metaDrop="${item#*=}" RunArm "${dir}" 0;;
+      (--*=*) armArgArr=("${item%%=*}" "${item#*=}"); RunArm "${dir}" 0;;
       (*) RunArm "${dir}" 0 "${item}";;
     esac
     [ "${status}" -eq 1 ]
     grep -qF "bsod-watcher: ERROR: ${message}" <<<"${output}"
-    # Stopped while reading the run: no ping, event watch or other mocked call, and no run file written.
+    # Stopped while reading the run: no ping, event watch or other mocked call, no run file written, and the metadata is
+    #   left as it was.
     [ ! -e "${MOCK_DIR}/calls" ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -e "${outDir}" ]
   done
-  # The same image given again, or an empty legacy setting, is accepted: the watcher goes on to ping and the event watch.
-  for item in "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE}" "--recovery-image=${SYNTHETIC_IMAGE}" BSOD_DET__GUESTFS__NTFS_IMAGE=; do
+  # Refused v1 or contract-less metadata is neither upgraded nor completed in place: the same contract (or none), the same
+  #   image and nothing else.
+  metaContract=bash+guestfish-v1 RunArm "${dir}" 0
+  [ "${status}" -eq 1 ]
+  [ "$(jq -c '[.recoveryImageContract, .recoveryImage, length]' "${BATS_TMPDIR}/metadata.json")" = \
+    "$(jq -nc --arg image "${SYNTHETIC_IMAGE}" '["bash+guestfish-v1", $image, 13]')" ]
+  metaDrop=recoveryImageContract RunArm "${dir}" 0
+  [ "${status}" -eq 1 ]
+  [ "$(jq -c '[.recoveryImageContract, .recoveryImage, length]' "${BATS_TMPDIR}/metadata.json")" = \
+    "$(jq -nc --arg image "${SYNTHETIC_IMAGE}" '[null, $image, 12]')" ]
+  # The given image once, or a legacy setting next to the same given image (with a warning), is accepted: the watcher goes
+  #   on to ping and the event watch. An empty legacy setting counts as unset.
+  for item in "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE}" "--guestfs-image=${SYNTHETIC_IMAGE}" \
+      "--recovery-image=${SYNTHETIC_IMAGE} --guestfs-image=${SYNTHETIC_IMAGE}" \
+      "BSOD_DET__RECOVERY__IMAGE=${SYNTHETIC_IMAGE} BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE}" \
+      "BSOD_DET__GUESTFS__NTFS_IMAGE=${SYNTHETIC_IMAGE} --guestfs-image=${SYNTHETIC_IMAGE}" BSOD_DET__GUESTFS__NTFS_IMAGE=; do
     echo "case: ${item}"
+    typeset -a envArr=() wordArr=()
     armArgArr=()
-    if [[ "${item}" == --* ]]; then armArgArr=(--recovery-image "${item#*=}"); RunArm "${dir}" 0; else RunArm "${dir}" 0 "${item}"; fi
+    read -ra wordArr <<<"${item}"
+    for message in "${wordArr[@]}"; do
+      if [[ "${message}" == --* ]]; then armArgArr+=("${message%%=*}" "${message#*=}"); else envArr+=("${message}"); fi
+    done
+    RunArm "${dir}" 0 "${envArr[@]}"
     AssertStoppedBeforeArming 'event watcher exited before arming'
+    if [[ "${item}" == *RECOVERY__IMAGE=?* || "${item}" == *--recovery-image* || "${item}" == *NTFS_IMAGE=?* ]]; then
+      [ "$(grep -c '^bsod-watcher: WARN: .* is deprecated and no longer selects an image; it names the same image as --guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG, so it is accepted; drop it' <<<"${output}")" -eq 1 ]
+    else
+      [[ "${output}" != *'is deprecated'* ]]
+    fi
   done
   armArgArr=()
 }
 
-@test 'watcher startup: retired, unpinned or conflicting image settings stop a standalone watcher before preflight' {
+@test 'watcher startup: legacy, unpinned or conflicting image settings stop a standalone watcher before preflight' {
   typeset dir="${BATS_TMPDIR}/standalone/src/scripts/host" item='' other=''
   other="registry.test/other@sha256:$(printf '8%.0s' {1..64})"
   MakeWatcherCopy "${dir}" bridge
   # <NAME=value...> [-- watcher arguments]|<error after "bsod-watcher: ERROR: ">
   typeset -a caseArr=(
-    "BSOD_DET__RECOVERY__IMAGE=${other}|BSOD_DET__RECOVERY__IMAGE is no longer read"
-    "BSOD_DET__GUESTFS__NTFS_IMAGE=${other}|BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read"
+    "BSOD_DET__RECOVERY__IMAGE=${other}|BSOD_DET__RECOVERY__IMAGE is deprecated and no longer selects an image"
+    "BSOD_DET__GUESTFS__NTFS_IMAGE=${other}|BSOD_DET__GUESTFS__NTFS_IMAGE is deprecated and no longer selects an image"
+    "BSOD_DET__TIMEOUT__ARMED=60 -- --recovery-image ${other}|--recovery-image is deprecated and no longer selects an image"
+    "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE} -- --recovery-image ${other}|--recovery-image ${other} differs from the guestfs image ${SYNTHETIC_IMAGE} (--guestfs-image or BSOD_DET__GUEST_FS__CTR_IMG)"
+    "BSOD_DET__RECOVERY__IMAGE=${other} -- --guestfs-image ${SYNTHETIC_IMAGE}|BSOD_DET__RECOVERY__IMAGE ${other} differs from the guestfs image ${SYNTHETIC_IMAGE}"
     'BSOD_DET__GUEST_FS__CTR_IMG=registry.test/guestfs|the guestfs image must be digest-pinned'
-    "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE} -- --recovery-image ${other}|--recovery-image ${other} differs from BSOD_DET__GUEST_FS__CTR_IMG ${SYNTHETIC_IMAGE}"
+    "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE} -- --guestfs-image ${other}|--guestfs-image ${other} differs from BSOD_DET__GUEST_FS__CTR_IMG ${SYNTHETIC_IMAGE}"
   )
   typeset -a envArr=() argArr=()
   for item in "${caseArr[@]}"; do
@@ -716,14 +774,20 @@ AssertRecoveryFailed() {
   other="registry.test/other@sha256:$(printf '9%.0s' {1..64})"
   MakeWatcherCopy "${dir}" bridge
   cp "${MOCK_DIR}/preflight-records.sh" "${dir}/preflight-rhov.sh"
-  # <how the image is given>|<forwarded --recovery-image (none: no option)>|<image preflight inherits>
-  for item in "flag|${SYNTHETIC_IMAGE}|<unset>" "env|none|${SYNTHETIC_IMAGE}" "both|${SYNTHETIC_IMAGE}|${SYNTHETIC_IMAGE}"; do
+  # <how the image is given>|<forwarded --guestfs-image (none: no option)>|<image preflight inherits>. `legacy` adds the
+  #   deprecated --recovery-image and BSOD_DET__RECOVERY__IMAGE with the same image to `both`: accepted, but neither reaches
+  #   preflight.
+  for item in "flag|${SYNTHETIC_IMAGE}|<unset>" "env|none|${SYNTHETIC_IMAGE}" "both|${SYNTHETIC_IMAGE}|${SYNTHETIC_IMAGE}" \
+      "legacy|${SYNTHETIC_IMAGE}|${SYNTHETIC_IMAGE}"; do
     echo "case: ${item}"
     rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${BATS_TMPDIR}/evidence"
     mkdir "${BATS_TMPDIR}/evidence"
     typeset -a envArr=() argArr=()
-    [[ "${item%%|*}" == env ]] || argArr=(--recovery-image "${SYNTHETIC_IMAGE}")
+    [[ "${item%%|*}" == env ]] || argArr=(--guestfs-image "${SYNTHETIC_IMAGE}")
     [[ "${item%%|*}" == flag ]] || envArr=(BSOD_DET__GUEST_FS__CTR_IMG="${SYNTHETIC_IMAGE}")
+    if [[ "${item%%|*}" == legacy ]]; then
+      argArr+=(--recovery-image "${SYNTHETIC_IMAGE}"); envArr+=(BSOD_DET__RECOVERY__IMAGE="${SYNTHETIC_IMAGE}")
+    fi
     unset "${!BSOD_DET__@}"
     run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS=0 BSOD_DET__TIMEOUT__ARMED=60 \
       "${envArr[@]}" bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${BATS_TMPDIR}/evidence" \
@@ -731,12 +795,15 @@ AssertRecoveryFailed() {
     printf '%s\n' "${output}"
     # Preflight ran once with the image as given, and the watcher accepted what it recorded: it pinged and started the event
     #   watch, which the mock ends at once, so it stops just before arming.
-    item="${item#*|}"
     [ "$(grep -c '^preflight-rhov\.sh ' "${MOCK_DIR}/calls")" -eq 1 ]
+    if grep -q -- '--recovery-image' "${MOCK_DIR}/calls"; then false; fi
+    grep -qxF 'preflight-legacy <unset> <unset>' "${MOCK_DIR}/calls"
+    [ "$(grep -c '^bsod-watcher: WARN: .* is deprecated' <<<"${output}")" -eq "$([[ "${item%%|*}" == legacy ]] && echo 2 || echo 0)" ]
+    item="${item#*|}"
     if [[ "${item%%|*}" == none ]]; then
-      if grep -q -- '--recovery-image' "${MOCK_DIR}/calls"; then false; fi
+      if grep -q -- '--guestfs-image' "${MOCK_DIR}/calls"; then false; fi
     else
-      grep -qF -- "--recovery-image ${item%%|*}" <<<"$(grep '^preflight-rhov\.sh ' "${MOCK_DIR}/calls")"
+      grep -qF -- "--guestfs-image ${item%%|*}" <<<"$(grep '^preflight-rhov\.sh ' "${MOCK_DIR}/calls")"
     fi
     grep -qxF "preflight-image ${item#*|}" "${MOCK_DIR}/calls"
     [ "$(jq -r .recoveryImage "${BATS_TMPDIR}/evidence/synthetic-run/recovery-metadata.json")" = "${SYNTHETIC_IMAGE}" ]
@@ -749,10 +816,10 @@ AssertRecoveryFailed() {
   run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS=0 BSOD_DET__TIMEOUT__ARMED=60 \
     MOCK_RECORDED_IMAGE="${other}" \
     bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${BATS_TMPDIR}/evidence" --run-id synthetic-run \
-    --recovery-image "${SYNTHETIC_IMAGE}"
+    --guestfs-image "${SYNTHETIC_IMAGE}"
   printf '%s\n' "${output}"
   [ "${status}" -eq 1 ]
-  grep -qF "bsod-watcher: ERROR: --recovery-image ${SYNTHETIC_IMAGE} differs from the guestfs image preflight probed: ${other}" <<<"${output}"
+  grep -qF "bsod-watcher: ERROR: --guestfs-image ${SYNTHETIC_IMAGE} differs from the guestfs image preflight probed: ${other}" <<<"${output}"
   if grep -E '^bridge |get events' "${MOCK_DIR}/calls"; then false; fi
   [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -e "${BATS_TMPDIR}/evidence/synthetic-run/watcher-ready" ]
 }

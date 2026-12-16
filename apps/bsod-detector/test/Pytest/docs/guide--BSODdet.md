@@ -150,7 +150,8 @@ A packaged variant of this example, configured from the command line instead of 
 | `evidenceDir` | yes | Existing, readable and writable evidence directory, passed as `BSOD_DET__EVIDENCE__DIR`, so the runner never creates its default `${HOME}/bsod-evidence` |
 | `armedTimeoutSec` | no | Watch deadline, 1 to 86400 seconds, passed as `BSOD_DET__ARMED__TIMEOUT` (default 3600) |
 | `timeoutSec` | no | The fixture's bound for the whole run, more than `armedTimeoutSec` and at most 97200 seconds (default: `armedTimeoutSec` + 10800, above the runner's and watcher's own step bounds; only the watcher's memory-dump download has no hard limit) |
-| `guestFsImage` | no | Digest-pinned guestfs image, passed as `BSOD_DET__GUEST_FS__CTR_IMG`: preflight probes it and the offline extraction runs it; empty: the pinned default. It replaces the former `recoveryImage` key, which now raises `TypeError` like any unknown key |
+| `guestFsImage` | no | Digest-pinned guestfs image, passed as `BSOD_DET__GUEST_FS__CTR_IMG`: preflight probes it and the offline extraction runs it; empty: the pinned default |
+| `recoveryImage` | no | Deprecated; it never selects an image. It was passed as `BSOD_DET__RECOVERY__IMAGE`, the image preflight only probed. A digest-pinned value equal to `guestFsImage` is accepted with a logged warning and not passed on; alone, next to another `guestFsImage` or unpinned, `Watch()` raises `WatchRefused` with a migration message. Move the image to `guestFsImage` (a guestfs image that `virtctl guestfs` can run), or drop the key for the pinned default |
 
 `Watch(**overrides)` takes the same keys for one call; an unknown key raises `TypeError`. Before anything starts,
 `Watch()` raises `WatchRefused` when the opt-in is missing or names another target, or a value is missing or outside the
@@ -192,8 +193,9 @@ set. Every other runner setting keeps its documented default and cannot be chang
 
 [`test--unit/fixtures/test_BSODdet.py`](../test--unit/fixtures/test_BSODdet.py), in the offline suite, covers
 registration, setup without any start and the absence of a teardown, the opt-in for exactly the configured target,
-target and setting bounds, the exact runner path, arguments and environment (inherited `BSOD_*` and bash startup
-settings removed), a non-executable runner and a failed start, result handling (this run's directory only, passing,
+target and setting bounds, the deprecated `recoveryImage` key (refused alone, next to another image or unpinned, accepted
+with a warning next to the same `guestFsImage` and not passed on), the exact runner path, arguments and environment
+(inherited `BSOD_*` and bash startup settings removed), a non-executable runner and a failed start, result handling (this run's directory only, passing,
 failing and unproven runs, symlinked summaries), the timeout, kill and interruption paths, and one output file per call.
 Every process start goes to an inert stand-in (without one, the suite's guard refuses it), and bsod-runner.sh is only
 read as text.
