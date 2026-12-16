@@ -43,3 +43,11 @@ load test-helper
     "$DATA_DIR/host-signals.json"
   [ "$status" -eq 0 ]
 }
+
+@test "guestfs-image pins its image to the recorded source repository and digest" {
+  run jq -e '(.image | test("^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}$")) and
+    (.source.digest | test("^sha256:[0-9a-f]{64}$")) and (.image == "\(.source.repository)@\(.source.digest)") and
+    (.source.tag | type == "string" and length > 0)' \
+    "$DATA_DIR/guestfs-image.json"
+  [ "$status" -eq 0 ]
+}

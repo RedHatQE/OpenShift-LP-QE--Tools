@@ -12,6 +12,8 @@ else:
 
 
 dfltImg = fixtures.dfltImg
+fixtureImg = fixtures.fixtureImg
+guestFsImageFile = fixtures.hostDir.parents[1] / 'data' / 'guestfs-image.json'
 helperRef = 'pod/libguestfs-tools-rootdisk'
 deleteCall = ['delete', '-n', 'fixture-ns', helperRef,
               '--ignore-not-found', '--timeout=60s', '--wait=true']
@@ -87,9 +89,8 @@ class GuestfsLifecycleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.VirtctlArgv(), [[
             '-n', 'fixture-ns', 'guestfs', '--vm', 'fixture-vm',
-            '--image', 'registry.test/guestfs:fixture', 'rootdisk']])
-        self.assertIn('Use image: registry.test/guestfs:fixture',
-                      result.stderr)
+            '--image', fixtureImg, 'rootdisk']])
+        self.assertIn('Use image: ' + fixtureImg, result.stderr)
         self.assertNotIn('Use image:', result.stdout)
         labels = self.Labels()
         self.assertEqual(labels[:3], ['oc get vm', 'oc get pod',
@@ -143,10 +144,16 @@ class GuestfsLifecycleTests(unittest.TestCase):
         self.assertGreaterEqual(int(number), 10)
         self.assertEqual(slot, 'unset')
 
-    def test_default_tag_and_literal_image_override(self):
-        for value, image in ((None, dfltImg), ('', dfltImg),
-                             ('registry.test/a b:"c" $(x)',
-                              'registry.test/a b:"c" $(x)')):
+    def test_default_pin_and_literal_image_override(self):
+        # The default is the digest-pinned image of src/data/guestfs-image.json, the tag it was pinned from (verified
+        # against the registry) recorded next to it; a digest-pinned override is passed as given.
+        data = json.loads(guestFsImageFile.read_text())
+        self.assertEqual(data['image'], dfltImg)
+        self.assertEqual(data['image'], data['source']['repository'] + '@' + data['source']['digest'])
+        self.assertEqual(data['source']['tag'], '20261112_5c3989e66e')
+        pinnedTag = 'registry.test/a:tag@sha256:' + 'c' * 64
+        for value, image in ((None, dfltImg), ('', dfltImg), (pinnedTag, pinnedTag),
+                             (fixtureImg, fixtureImg)):
             with self.subTest(value=value):
                 case = GuestfsLifecycleTests(
                     'test_success_waits_for_create_and_ready_then_eof_reap')
@@ -159,6 +166,71 @@ class GuestfsLifecycleTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 argv, = case.VirtctlArgv()
                 self.assertEqual(argv[argv.index('--image') + 1], image)
+
+    def test_default_is_found_when_run_by_bare_name_from_its_directory(self):
+        # `bash extract--guest-os--crash-info.sh` from the host directory still finds src/data/guestfs-image.json.
+        self.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+        result = self.RunRecovery('', fixtures.recovery.name, '--metadata', str(self.meta), script='bash',
+                                  cwd=fixtures.hostDir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv, = self.VirtctlArgv()
+        self.assertEqual(argv[argv.index('--image') + 1], dfltImg)
+
+    def AssertRefusedBeforeAnyCall(self, result, message):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertFalse(self.Calls())
+        self.assertFalse(self.VirtctlArgv())
+        self.AssertNoChildCleanup(result)
+        self.AssertNoExec()
+
+    def test_unpinned_or_malformed_image_is_refused_before_any_call(self):
+        digest = 'd' * 64
+        for value in ('registry.test/guestfs:fixture', 'registry.test/guestfs',
+                      'registry.test/guestfs@sha256:' + digest[:63],
+                      'registry.test/guestfs@sha256:' + digest + '0',
+                      'registry.test/guestfs@sha512:' + digest + digest,
+                      'registry.test/guestfs@sha256:' + digest + ' extra',
+                      'registry.test/a b:"c" $(touch injected)@sha256:' + digest,
+                      'registry.test/guestfs\n@sha256:' + digest,
+                      '/registry.test/guestfs@sha256:' + digest):
+            with self.subTest(value=value):
+                case = GuestfsLifecycleTests('test_success_waits_for_create_and_ready_then_eof_reap')
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                case.env['BSOD_DET__GUEST_FS__CTR_IMG'] = value
+                result = case.RunRecovery(cwd=case.root)
+                case.AssertRefusedBeforeAnyCall(result, 'The guestfs image must be digest-pinned')
+                self.assertFalse((case.root / 'injected').exists())
+
+    def test_retired_legacy_image_variable_is_refused_not_ignored(self):
+        self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy@sha256:' + 'b' * 64
+        result = self.RunRecovery()
+        self.AssertRefusedBeforeAnyCall(result, 'BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read')
+        # An empty value counts as unset.
+        self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = ''
+        self.assertEqual(self.RunRecovery().returncode, 0)
+
+    def test_missing_or_unpinned_default_is_refused_before_any_call(self):
+        # An extractor copy in a tree of the repository's layout, whose src/data/guestfs-image.json the cases replace.
+        tree = self.root / 'app'
+        script = tree / 'src' / 'scripts' / 'host' / fixtures.recovery.name
+        script.parent.mkdir(parents=True)
+        script.write_bytes(fixtures.recovery.read_bytes())
+        script.chmod(0o755)
+        data = tree / 'src' / 'data'
+        data.mkdir()
+        self.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')
+        for content, message in ((None, 'Cannot read the default guestfs image (.image) of: '),
+                                 ('{}', 'Cannot read the default guestfs image (.image) of: '),
+                                 ('{"image": "registry.test/guestfs:latest"}',
+                                  'The guestfs image must be digest-pinned')):
+            with self.subTest(content=content):
+                (data / 'guestfs-image.json').unlink(missing_ok=True)
+                if content is not None:
+                    (data / 'guestfs-image.json').write_text(content)
+                result = self.RunRecovery(script=script)
+                self.AssertRefusedBeforeAnyCall(result, message)
 
     def test_preexisting_helper_is_not_adopted_or_deleted(self):
         (self.root / 'helper-pod').write_text('foreign')

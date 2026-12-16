@@ -31,7 +31,7 @@ typeset -A cfgArr=(
     [evidenceKind]=''               # --evidence-volume-kind, else BSOD_DET__EVIDENCE__VOLUME_KIND, else legacy BSOD_EVIDENCE_VOLUME_KIND
     [evidenceId]=''                 # --evidence-storage-id (BSOD_DET__EVIDENCE__STORAGE_ID)
     [snapClass]=''                  # --snap-class (BSOD_DET__SNAPSHOT__CLASS)
-    [recoveryImage]=''              # --recovery-image (BSOD_DET__RECOVERY__IMAGE)
+    [recoveryImage]=''              # --recovery-image (BSOD_DET__GUEST_FS__CTR_IMG, else the pinned default); see PrepareRun
     [memoryPvc]=''                  # --memory-dump-pvc (BSOD_DET__MEMORY__DUMP_PVC)
     [diskTarget]=''                 # --disk-target (discovered from the VMI and domain XML)
     # Timeout budgets in seconds: BSOD_DET__TIMEOUT__*, else the legacy name in parentheses, else the default.
@@ -46,6 +46,8 @@ typeset -A cfgArr=(
 # Commands reach the guest only through bridge--host-guest.py next to this script (ValidateTools requires it); PrepareRun exports
 # its target.
 typeset bridgeScript="${scriptDir}/bridge--host-guest.py"
+# A digest-pinned image reference, the form preflight-rhov.sh, bsod-runner.sh and the extractor accept too.
+typeset -r guestFsImageRe='^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}$'
 # Seconds allowed for reliability.py to read the extraction archive, and for the evidence summary, which reads every
 # artifact in full (the memory dump and the archive can each be many GiB).
 typeset -ri evidenceCheckTimeout=900
@@ -143,7 +145,7 @@ function ParseArgs () {
           (-h|--help)
             echo 'usage: bsod-watcher.sh --ns NS --vm VM --out EVIDENCE_MOUNT_OR_RUN_DIR [--metadata PREFLIGHT.json --run-id ID]' \
                 '--evidence-mount MOUNT --evidence-volume-kind KIND --evidence-storage-id ID --snap-class CLASS' \
-                '--recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [options]'
+                '[--recovery-image IMAGE@sha256:DIGEST] --memory-dump-pvc PVC [options]'
             exit 0;;
           (*) Die "unknown argument: ${1}";;
         esac
@@ -158,7 +160,7 @@ function ValidateTools () {
     true
 }
 function ValidateConfig () {
-    typeset key=''
+    typeset key='' image=''
     [[ -n "${cfgArr[ns]}" && -n "${cfgArr[vm]}" && -n "${cfgArr[out]}" ]] || Die '--ns, --vm, and --out are required'
     [[ -n "${cfgArr[armedTimeout]}" ]] ||
         Die 'BSOD_DET__TIMEOUT__ARMED (or legacy BSOD_DET__ARMED__TIMEOUT) must be set by the caller, e.g. bsod-runner.sh'
@@ -170,6 +172,18 @@ function ValidateConfig () {
     if [[ -n "${cfgArr[metadata]}" ]]; then
         [[ -r "${cfgArr[metadata]}" && -n "${cfgArr[runId]}" ]] || Die '--metadata requires a readable file and --run-id'
     fi
+    # The guestfs image, before preflight runs or any run file is written: retired image settings are refused rather than
+    # ignored, and a given image must be digest-pinned and the only one (PrepareRun compares it with the recorded image).
+    for key in BSOD_DET__RECOVERY__IMAGE BSOD_DET__GUESTFS__NTFS_IMAGE; do
+        [[ -z "${!key:-}" ]] || Die "${key} is no longer read; unset it (BSOD_DET__GUEST_FS__CTR_IMG selects the guestfs image)"
+    done
+    for image in "${cfgArr[recoveryImage]}" "${BSOD_DET__GUEST_FS__CTR_IMG:-}"; do
+        [[ -z "${image}" || "${image}" =~ ${guestFsImageRe} ]] ||
+            Die "the guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): ${image}"
+    done
+    [[ -z "${cfgArr[recoveryImage]}" || -z "${BSOD_DET__GUEST_FS__CTR_IMG:-}" ||
+        "${cfgArr[recoveryImage]}" == "${BSOD_DET__GUEST_FS__CTR_IMG}" ]] ||
+        Die "--recovery-image ${cfgArr[recoveryImage]} differs from BSOD_DET__GUEST_FS__CTR_IMG ${BSOD_DET__GUEST_FS__CTR_IMG}: the probe and the offline extraction use one image"
     true
 }
 
@@ -179,7 +193,8 @@ function ReadMetadata () {
     # the watcher relies on must be non-empty single-line strings; .guestPvc (checked before recovery) is kept only if it is one;
     # .node is informational only and read as is. jq prints `ok`, one line per field and .guestPvc, the .node lines and `end`, or
     # why the metadata is invalid. Values are shaped as `$(jq -r ...)` returns them (NUL bytes dropped, trailing newlines removed).
-    typeset -a keyArr=(runId outputDir namespace vm launcherPod domain diskTarget memoryDumpPvc) lineArr=()
+    typeset -a keyArr=(runId outputDir namespace vm launcherPod domain diskTarget memoryDumpPvc recoveryImage recoveryImageContract)
+    typeset -a lineArr=()
     typeset output='' key=''
     typeset -i i=0
     output="$(jq -sr '
@@ -236,6 +251,17 @@ function PrepareRun () {
         ReadMetadata
     fi
     [[ "${metaArr[namespace]}" == "${cfgArr[ns]}" && "${metaArr[vm]}" == "${cfgArr[vm]}" ]] || Die 'metadata target does not match watcher target'
+    # The run's one guestfs image is the one preflight probed and recorded; StopVMAndRecover hands exactly it to the
+    # extractor. Checked before arming: metadata of an earlier preflight (contract v1) does not name that image, and a
+    # different image given here is refused rather than ignored (ValidateConfig already refused retired settings).
+    [[ "${metaArr[recoveryImageContract]}" == bash+guestfish-v2 ]] ||
+        Die "preflight metadata ${metadataFile} has recoveryImageContract ${metaArr[recoveryImageContract]}, not bash+guestfish-v2, so it does not name the image the offline extraction runs; run preflight-rhov.sh again"
+    [[ "${metaArr[recoveryImage]}" =~ ${guestFsImageRe} ]] ||
+        Die "preflight metadata .recoveryImage is not digest-pinned: ${metaArr[recoveryImage]}"
+    [[ -z "${cfgArr[recoveryImage]}" || "${cfgArr[recoveryImage]}" == "${metaArr[recoveryImage]}" ]] ||
+        Die "--recovery-image ${cfgArr[recoveryImage]} differs from the guestfs image preflight probed: ${metaArr[recoveryImage]}"
+    [[ -z "${BSOD_DET__GUEST_FS__CTR_IMG:-}" || "${BSOD_DET__GUEST_FS__CTR_IMG}" == "${metaArr[recoveryImage]}" ]] ||
+        Die "BSOD_DET__GUEST_FS__CTR_IMG ${BSOD_DET__GUEST_FS__CTR_IMG} differs from the guestfs image preflight probed: ${metaArr[recoveryImage]}; unset it, or run preflight with it"
     # Target of bridge--host-guest.py. It derives the domain <ns>_<vm>, which is what preflight-rhov.sh records as .domain.
     export BSOD_DET__NS="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}"
     mkdir -p "${outDir}"; chmod 0700 "${outDir}"
@@ -572,6 +598,9 @@ function StopVMAndRecover () {
     ((SECONDS <= deadline)) || Fatal stop 'VM stop and recovery readiness confirmed only after the 120s deadline'
     Log "VM stopped, virt-launcher pod gone, guest PVC ${metaArr[guestPvc]} Bound; starting the offline extraction"
     [[ -x "${recoveryBin}" ]] || Fatal recovery "recovery script missing: ${recoveryBin}"
+    # The extractor runs `virtctl guestfs` with exactly the image preflight probed (checked in PrepareRun). The watcher adds
+    # it to the environment only now, after its last bridge call; the remaining steps ignore it.
+    export BSOD_DET__GUEST_FS__CTR_IMG="${metaArr[recoveryImage]}"
     # Bounded, so a hung extraction cannot hold the run. Its exit status alone proves nothing (it can return 0
     # without an archive, or with an empty or partial one), so only a complete archive written by this run counts.
     : > "${runDir}/extraction-start"

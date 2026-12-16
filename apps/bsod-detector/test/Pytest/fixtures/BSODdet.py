@@ -37,7 +37,7 @@ SHELL_STARTUP_ENV = frozenset({'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS'})
 SHELL_FUNCTION_ENV_PREFIX = 'BASH_FUNC_'
 # A Kubernetes DNS label, the form bsod-runner.sh requires for the namespace and the VM name.
 DNS_LABEL_RE = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?')
-# A recovery image pinned by digest, as bsod-runner.sh requires for BSOD_DET__RECOVERY__IMAGE.
+# A guestfs image pinned by digest, as bsod-runner.sh requires for BSOD_DET__GUEST_FS__CTR_IMG.
 DIGEST_PINNED_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}')
 MAX_ARMED_TIMEOUT_SEC = 86400
 # Default extra wait after the armed deadline. The runner and the watcher bound their later steps (preflight 1800 s,
@@ -68,15 +68,16 @@ class CfgBSODdet:
       - armedTimeoutSec: The runner's watch deadline (BSOD_DET__ARMED__TIMEOUT), 1 to MAX_ARMED_TIMEOUT_SEC.
       - timeoutSec:     The fixture's own bound for the whole run, more than armedTimeoutSec and at most
                         MAX_TIMEOUT_SEC (default: armedTimeoutSec + RUNNER_OVERHEAD_SEC).
-      - recoveryImage:  Optional digest-pinned recovery image (BSOD_DET__RECOVERY__IMAGE); empty: the runner's
-                        default lookup.
+      - guestFsImage:   Optional digest-pinned guestfs image (BSOD_DET__GUEST_FS__CTR_IMG), which preflight probes and
+                        the offline extraction runs; empty: the pinned default. It replaces the former recoveryImage,
+                        which is no longer accepted (an unknown field).
     '''
     ns: str = ''
     vmName: str = ''
     evidenceDir: str | os.PathLike = ''
     armedTimeoutSec: int = 3600
     timeoutSec: int | None = None
-    recoveryImage: str = ''
+    guestFsImage: str = ''
 
 
 @dataclasses.dataclass(frozen=True)
@@ -135,9 +136,9 @@ def CheckWatchCfg(cfg: CfgBSODdet, watchTarget: str) -> None:
             or not os.access(evidenceDir, os.R_OK | os.W_OK | os.X_OK)):
         raise WatchRefused(f'evidenceDir must be an existing, absolute, non-symlink, readable and writable directory '
                            f'(got: {cfg.evidenceDir!r})')
-    if cfg.recoveryImage and not (isinstance(cfg.recoveryImage, str) and DIGEST_PINNED_RE.fullmatch(cfg.recoveryImage)):
-        raise WatchRefused(f'recoveryImage must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or empty '
-                           f'(got: {cfg.recoveryImage!r})')
+    if cfg.guestFsImage and not (isinstance(cfg.guestFsImage, str) and DIGEST_PINNED_RE.fullmatch(cfg.guestFsImage)):
+        raise WatchRefused(f'guestFsImage must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or empty '
+                           f'(got: {cfg.guestFsImage!r})')
     if not (RUNNER_SCRIPT.is_file() and os.access(RUNNER_SCRIPT, os.X_OK)):
         raise WatchRefused(f'the runner is missing or not executable: {RUNNER_SCRIPT}')
 
@@ -157,8 +158,8 @@ def RunnerEnv(cfg: CfgBSODdet) -> dict[str, str]:
         'BSOD_DET__ARMED__TIMEOUT': str(cfg.armedTimeoutSec),
         'BSOD_DET__EVIDENCE__DIR': str(Path(cfg.evidenceDir)),
     })
-    if cfg.recoveryImage:
-        env['BSOD_DET__RECOVERY__IMAGE'] = cfg.recoveryImage
+    if cfg.guestFsImage:
+        env['BSOD_DET__GUEST_FS__CTR_IMG'] = cfg.guestFsImage
     return env
 
 

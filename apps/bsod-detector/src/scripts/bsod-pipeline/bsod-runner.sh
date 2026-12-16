@@ -19,15 +19,17 @@ Environment:
                                              BSOD_DET__TIMEOUT__ARMED is refused.
     BSOD_DET__EVIDENCE__DIR                  Existing evidence directory, not a symlink. Default: ${HOME}/bsod-evidence
                                              (created, mode 0700, when missing).
-    BSOD_DET__RECOVERY__IMAGE                Recovery image, digest-pinned (IMAGE[:TAG]@sha256:DIGEST) as preflight requires;
-                                             used as given. When unset or empty, quay.io/konveyor/oadp-vmfr-access:latest is
-                                             resolved once per run with `skopeo inspect` to its current digest, and the
-                                             run stops if that lookup fails or returns no valid digest.
+    BSOD_DET__GUEST_FS__CTR_IMG              The run's one guestfs image, digest-pinned (IMAGE[:TAG]@sha256:DIGEST):
+                                             preflight probes it and the offline extraction runs it. Default when unset
+                                             or empty: the pinned image in src/data/guestfs-image.json. Nothing is looked
+                                             up in a registry.
     BSOD_EVIDENCE_VOLUME_KIND, BSOD_DET__EVIDENCE__STORAGE_ID, BSOD_DET__MEMORY__DUMP_PVC, BSOD_DET__SNAPSHOT__CLASS,
-    BSOD_DET__READY__TIMEOUT (300), BSOD_DET__PREFLIGHT__TIMEOUT (1800),
-    BSOD_DET__RECOVERY__RESOLVE_TIMEOUT (60)  Optional overrides.
+    BSOD_DET__READY__TIMEOUT (300), BSOD_DET__PREFLIGHT__TIMEOUT (1800)  Optional overrides.
     BSOD_DET__CONFIRM_TARGET, BSOD_DET__GUEST_AGENT__BIN
                                              Not supported: a non-empty value is refused before any check or call.
+    BSOD_DET__RECOVERY__IMAGE, BSOD_DET__RECOVERY__RESOLVE_TIMEOUT, BSOD_DET__GUESTFS__NTFS_IMAGE
+                                             Retired: a non-empty value is refused before any check or call; use
+                                             BSOD_DET__GUEST_FS__CTR_IMG to choose the image.
     The watcher's other settings still apply. See README.md next to this script.
 useMsg-EOF
 set -euxo pipefail; shopt -s inherit_errexit
@@ -47,15 +49,11 @@ typeset evidenceKind="${BSOD_EVIDENCE_VOLUME_KIND:-pvc}"
 typeset evidenceId="${BSOD_DET__EVIDENCE__STORAGE_ID:-shared-bsod-evidence}"
 typeset memoryPvc="${BSOD_DET__MEMORY__DUMP_PVC:-${vm}-memdump}"
 typeset snapClass="${BSOD_DET__SNAPSHOT__CLASS:-ocs-storagecluster-rbdplugin-snapclass}"
-# The trusted recovery image repository's tag that is resolved to a digest below when BSOD_DET__RECOVERY__IMAGE is unset.
-typeset recoveryRef='quay.io/konveyor/oadp-vmfr-access:latest'
-# Read from BSOD_DET__RECOVERY__IMAGE below, with xtrace off; see the trace note there.
-typeset recoveryImage='' recoveryTraced=''
 typeset readyTimeout="${BSOD_DET__READY__TIMEOUT:-300}"
 typeset preflightTimeout="${BSOD_DET__PREFLIGHT__TIMEOUT:-1800}"
-typeset resolveTimeout="${BSOD_DET__RECOVERY__RESOLVE_TIMEOUT:-60}"
-# Same patterns preflight-rhov.sh enforces (ValidName, evidence storage ID, positive integer values).
+# Same patterns preflight-rhov.sh enforces (ValidName, evidence storage ID, positive integer values, digest-pinned image).
 typeset dnsLabelRe='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' evidenceIdRe='^[A-Za-z0-9][A-Za-z0-9._:/-]+$' posIntRe='^[1-9][0-9]*$'
+typeset guestFsImageRe='^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}$'
 typeset -a timeoutArr=(timeout --signal=TERM --kill-after=5)
 
 # `set +x` keeps xtrace from printing the usage text a second time.
@@ -96,11 +94,19 @@ while (($#)); do
       (*)           Usage "unexpected argument: ${1} (this script takes no positional arguments)";;
     esac
 done
-# Settings this script does not support are refused rather than ignored, before any check, lookup or call.
+# Settings this script does not support are refused rather than ignored, before any check or call.
 for unsupportedName in BSOD_DET__CONFIRM_TARGET BSOD_DET__GUEST_AGENT__BIN; do
     [ -z "${!unsupportedName:-}" ] ||
         Die "${unsupportedName} is not supported by this script; unset it"
 done
+# Retired image settings likewise: one guestfs image now serves preflight's probe and the offline extraction, and no
+# registry is queried for it. Checked with xtrace off, so a retired image's digest stays out of the trace too.
+set +x
+for unsupportedName in BSOD_DET__RECOVERY__IMAGE BSOD_DET__RECOVERY__RESOLVE_TIMEOUT BSOD_DET__GUESTFS__NTFS_IMAGE; do
+    [ -z "${!unsupportedName:-}" ] ||
+        Die "${unsupportedName} is no longer read; unset it (BSOD_DET__GUEST_FS__CTR_IMG selects the guestfs image, digest-pinned)"
+done
+set -x
 
 # Without BSOD_DET__EVIDENCE__DIR the run uses a directory in the operator's home, which it may create (below, just
 # before the run directory). An explicit BSOD_DET__EVIDENCE__DIR is never created.
@@ -116,16 +122,15 @@ while [[ "${evidenceRoot}" == ?*/ ]]; do evidenceRoot="${evidenceRoot%/}"; done
 # Everything below up to `mkdir` fails closed before any file, cluster or guest change.
 [[ "${vm}" =~ ${dnsLabelRe} && "${ns}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify the disposable RHOV test VM as Kubernetes DNS labels (got: '${ns}/${vm}')"
-[[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} && "${resolveTimeout}" =~ ${posIntRe} ]] ||
-    Die 'BSOD_DET__READY__TIMEOUT, BSOD_DET__PREFLIGHT__TIMEOUT and BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
-# Trace note: the recovery image digest stays out of the shell trace. The few statements that carry the image run with
-# xtrace off, and digest-free `:` lines (recoveryTraced) stand in for them. Error messages, the reference preflight and
-# the watcher receive and the recorded metadata keep the full digest.
+[[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} ]] ||
+    Die 'BSOD_DET__READY__TIMEOUT and BSOD_DET__PREFLIGHT__TIMEOUT must be positive integers'
+# The runner passes no image: preflight and the watcher read BSOD_DET__GUEST_FS__CTR_IMG themselves (preflight falls back
+# to the pinned default), preflight probes and records the image, and the watcher hands that recorded image to the
+# offline extraction. An explicit one is checked here already, before any file or cluster change, with xtrace off so the
+# runner's own trace carries no image digest (the error message keeps the value).
 set +x
-recoveryImage="${BSOD_DET__RECOVERY__IMAGE:-}"
-# An explicit image is used as given, without a lookup, so it must already be pinned.
-[ -z "${recoveryImage}" ] || [[ "${recoveryImage}" =~ @sha256:[0-9a-fA-F]{64}$ ]] ||
-    Die "BSOD_DET__RECOVERY__IMAGE must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryImage}')"
+[ -z "${BSOD_DET__GUEST_FS__CTR_IMG:-}" ] || [[ "${BSOD_DET__GUEST_FS__CTR_IMG}" =~ ${guestFsImageRe} ]] ||
+    Die "BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset for the pinned default (got: '${BSOD_DET__GUEST_FS__CTR_IMG}')"
 set -x
 [[ "${snapClass}" =~ ${dnsLabelRe} && "${memoryPvc}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be Kubernetes DNS labels (got: '${snapClass}', '${memoryPvc}')"
@@ -147,34 +152,16 @@ armedTimeout="${armedTimeout:-3600}"
 # instead of being replaced silently.
 [ -z "${BSOD_DET__TIMEOUT__ARMED:-}" ] || [ "${BSOD_DET__TIMEOUT__ARMED}" = "${armedTimeout}" ] ||
     Die "BSOD_DET__TIMEOUT__ARMED ('${BSOD_DET__TIMEOUT__ARMED}') differs from the watcher deadline ${armedTimeout}s; unset it or set BSOD_DET__ARMED__TIMEOUT"
-# Without an explicit image, the trusted repository's :latest tag is resolved once, here, and that exact pinned reference
-# goes to preflight and the watcher. A failed, timed-out or malformed lookup stops the run; there is no fallback to the
-# unpinned tag. skopeo uses its own registry configuration and certificate verification.
-set +x
-if [ -z "${recoveryImage}" ]; then
-    typeset recoveryDigest='' pinHint='or set BSOD_DET__RECOVERY__IMAGE to a digest-pinned image'
-    # The lookup command is traced inside its subshell; its result, the digest, is not.
-    recoveryDigest="$(set -x
-        RunTimed "${resolveTimeout}" skopeo inspect --no-tags --format '{{.Digest}}' "docker://${recoveryRef}")" ||
-        Die "cannot resolve ${recoveryRef} to a digest (status $?; 124: BSOD_DET__RECOVERY__RESOLVE_TIMEOUT expired); ${pinHint}"
-    [[ "${recoveryDigest}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
-        Die "resolving ${recoveryRef} returned no valid digest (got: '${recoveryDigest}'); ${pinHint}"
-    recoveryImage="${recoveryRef}@${recoveryDigest}"
-fi
-set -x
-recoveryTraced="${recoveryImage%%@sha256:*}@sha256:<not traced>"
 
 typeset runId=''; runId="$(date -u +%Y%m%dT%H%M%SZ)-watch-$$-${RANDOM}"
 typeset outDir="${evidenceRoot}/${runId}"
 typeset metadataFile="${outDir}/recovery-metadata.json" readyFile="${outDir}/watcher-ready"
-set +x
 typeset -a commonArgArr=(
     --ns "${ns}" --vm "${vm}" --out "${outDir}" --metadata "${metadataFile}" --run-id "${runId}"
     --evidence-mount "${evidenceRoot}" --evidence-volume-kind "${evidenceKind}" --evidence-storage-id "${evidenceId}"
-    --snap-class "${snapClass}" --recovery-image "${recoveryImage}" --memory-dump-pvc "${memoryPvc}"
+    --snap-class "${snapClass}" --memory-dump-pvc "${memoryPvc}"
 )
 typeset -a preflightArgArr=("${commonArgArr[@]}") watchArgArr=("${commonArgArr[@]}" --ready-file "${readyFile}")
-set -x
 # The missing default is created only now, after every check above: one level, mode 0700 (umask 077), and
 # never through an existing path, so a symlink or file placed there in the meantime stops the run.
 if ((isEvidenceMissing)); then
@@ -184,11 +171,7 @@ mkdir "${outDir}" || Die "cannot create unique run directory ${outDir}"
 
 # `timeout` runs preflight in its own process group, so a foreground run would hold INT/TERM until preflight ends.
 # In the background, a trapped signal interrupts `wait` at once and Cleanup stops preflight through `timeout`.
-: "${timeoutArr[@]}" "${preflightTimeout}" "${hostDir}/preflight-rhov.sh" \
-    "${preflightArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
-set +x
 "${timeoutArr[@]}" "${preflightTimeout}" "${hostDir}/preflight-rhov.sh" "${preflightArgArr[@]}" &
-set -x
 preflightPid=$!
 wait "${preflightPid}" || es=$?
 preflightPid=''
@@ -220,11 +203,7 @@ Oc 10 get "vmi/${vm}" -o json 1> "${outDir}/vmi-spec.json" || rm -f "${outDir}/v
 
 # The watcher reads BSOD_DET__TIMEOUT__ARMED before the legacy BSOD_DET__ARMED__TIMEOUT, so the validated deadline goes
 # under that name.
-: BSOD_DET__TIMEOUT__ARMED="${armedTimeout}" bash "${hostDir}/bsod-watcher.sh" \
-    "${watchArgArr[@]/#*@sha256:*/"${recoveryTraced}"}"
-set +x
 BSOD_DET__TIMEOUT__ARMED="${armedTimeout}" bash "${hostDir}/bsod-watcher.sh" "${watchArgArr[@]}" &
-set -x
 watcherPid=$!
 
 # Poll with `read` (no subshell per check) until the watcher publishes this run's ID.

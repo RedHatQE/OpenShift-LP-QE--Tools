@@ -16,7 +16,7 @@ A catalog of what ships in this tool and why each file is kept.
 | File | Description |
 |---|---|
 | `bsod-watcher.sh` | Crash watcher run by `bsod-pipeline/bsod-runner.sh`: arms on preflight metadata, pings through `bridge--host-guest.py`, captures evidence, stops the VM and runs the offline extractor. |
-| `preflight-rhov.sh` | Fail-closed platform/guest/RBAC/storage validation plus a short-lived recovery-image capability probe before arming. |
+| `preflight-rhov.sh` | Fail-closed platform/guest/RBAC/storage validation plus a short-lived capability probe of the run's guestfs image before arming. |
 | `reliability.py` | Pure state-machine, disk-progress, artifact-signature, checksum, and summary primitives. |
 | `extract--guest-os--crash-info.sh` | Snapshot-based RHOV recovery using pre-stop metadata and direct durable streams. |
 | `collect-host-signals.sh` | Capture host-side crash-correlation signals (split-lock `#AC`, Hyper-V enlightenments). |
@@ -44,6 +44,7 @@ A catalog of what ships in this tool and why each file is kept.
 | `bugcheck-codes.json` | Stop-code name reference; `relatedBugCheck` values in `host-signals.json` must resolve in it |
 | `crash-control.json` | validate-crash-settings.ps1 (uploaded and run by preflight-rhov.sh) |
 | `event-sources.json` | Reference data only (no active script consumer) |
+| `guestfs-image.json` | preflight-rhov.sh (default image to probe and record) and extract--guest-os--crash-info.sh (default when run on its own) |
 | `host-signals.json` | collect-host-signals.sh (host-only) |
 
 ---

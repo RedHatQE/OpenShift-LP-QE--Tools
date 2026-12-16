@@ -89,7 +89,7 @@ By default, a run writes under `${HOME}/bsod-evidence/` (created when missing); 
 
 | File | Typical Size | Phase | Produced by | Description |
 |---|---|---|---|---|
-| `recovery-metadata.json` | ~1.3 KB | Pre-BSOD | `preflight-rhov.sh` | VM name, namespace, PVC names, storage class, recovery image digest, armed epoch |
+| `recovery-metadata.json` | ~1.3 KB | Pre-BSOD | `preflight-rhov.sh` | VM name, namespace, PVC names, storage class, guestfs image digest, armed epoch |
 | `watcher-ready` | 42 B | Pre-BSOD | `bsod-watcher.sh` | Arming marker — written when watcher begins polling |
 | `bsod-screenshot.png` | ~37 KB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virtctl vnc screenshot` | VNC screenshot of the Windows blue screen |
 | `vm-memory.elf.tar.gz` | ~1.5 GB | At BSOD (VM frozen) | `bsod-watcher.sh` → `virtctl memory-dump get` + `virtctl vmexport download --format gzip --port-forward` | **Primary memory artifact when capture succeeds.** KubeVirt exports physical RAM in ELF ET_CORE format independently of guest disk/pagefile state; API, PVC, export, or download failures are recorded and validated. Run `elf2dmp` offline to convert for WinDbg / Volatility |
@@ -133,7 +133,8 @@ This section explains what each artifact contains and how to use it, with illust
   "node": "integrity-gs04.sys.eng.rdu2.dc.redhat.com",
   "memoryDumpPvc": "win2022-vm-hjoshi1-memdump",
   "snapshotClass": "ocs-storagecluster-rbdplugin-snapclass",
-  "recoveryImage": "image-registry.../bsod-recovery:latest@sha256:4f46...",
+  "recoveryImage": "quay.io/kubevirt/libguestfs-tools@sha256:4091...",
+  "recoveryImageContract": "bash+guestfish-v2",
   "armedEpoch": 1791875063
 }
 ```
@@ -141,7 +142,7 @@ This section explains what each artifact contains and how to use it, with illust
 **Use cases**:
 - Verify target VM and namespace correctness
 - Find exact launcher pod for manual debugging
-- Confirm recovery image version (for reproducibility)
+- Confirm the guestfs image the probe and the offline extraction used (for reproducibility)
 - Track infrastructure (node, storage class, snapshot class)
 
 #### `watcher-ready` (42 B)
@@ -736,11 +737,12 @@ virtctl owns the helper Pod spec (upstream `pkg/virtctl/guestfs`): the security 
 It mounts the PVC read-write and keeps the default service-account token; guestfish sessions stay read-only.
 `--vm` (virtctl v1.6.0+) copies the VM's tolerations, affinity, node selector and template labels.
 `oc wait --for=create` needs an oc client built on kubectl 1.31 or later (OpenShift 4.18+). virtctl
-refuses a PVC used by any other Pod, in any phase. Unset or empty `BSOD_DET__GUEST_FS__CTR_IMG` uses the pinned
-default:
+refuses a PVC used by any other Pod, in any phase. The image is the one preflight probed and recorded; without a
+digest-pinned `BSOD_DET__GUEST_FS__CTR_IMG` it is the pinned default of `src/data/guestfs-image.json` (the
+`20261112_5c3989e66e` tag, verified against the registry):
 
 ```
-quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e
+quay.io/kubevirt/libguestfs-tools@sha256:409132560f8effdad2640c8cb978ac0441351d7d402638873bc550dd87c270b3
 ```
 
 Lifecycle tests mock virtctl and oc; they do not prove scheduling, KVM availability or guestfish success.
@@ -752,9 +754,9 @@ Lifecycle tests mock virtctl and oc; they do not prove scheduling, KVM availabil
 ```bash
 export BSOD_DET__VM__NAME=<your-vm-name>
 export BSOD_DET__NAMESPACE=<your-namespace>
-# Optional: a digest-pinned recovery image. When unset or empty, the runner resolves
-# quay.io/konveyor/oadp-vmfr-access:latest to its current digest once per run (needs skopeo).
-# export BSOD_DET__RECOVERY__IMAGE="quay.io/konveyor/oadp-vmfr-access:latest@sha256:<digest>"
+# Optional: another digest-pinned guestfs image for preflight's probe and the offline extraction. When unset or empty,
+# the pinned default in src/data/guestfs-image.json is used; nothing is looked up in a registry.
+# export BSOD_DET__GUEST_FS__CTR_IMG="<registry>/<repository>@sha256:<digest>"
 
 # Passive: waits up to BSOD_DET__ARMED__TIMEOUT seconds (default 3600) for a crash that happens on its own.
 bash src/scripts/bsod-pipeline/bsod-runner.sh --mode watch
@@ -779,14 +781,14 @@ tail -30 $run/watcher.log
 bsod-pipeline/bsod-runner.sh [--mode watch]
   │
   ├── Arguments, unsupported settings, names, explicit image digest and evidence mount checked before any cluster call
-  ├── Default recovery image: quay.io/konveyor/oadp-vmfr-access:latest resolved once to its digest (skopeo); no fallback
   ├── preflight-rhov.sh
+  │               ├── One digest-pinned guestfs image (BSOD_DET__GUEST_FS__CTR_IMG or src/data/guestfs-image.json), probed
   │               ├── Auto-create memory-dump PVC if missing
   │               ├── Auto-create evidence PVC if missing
   │               ├── QGA ping (5 retries) via bridge--host-guest.py
   │               ├── Read-only crash-settings check (validate-crash-settings.ps1) via bridge--host-guest.py
   │               ├── Read-only guest path check and pre-crash dump inventory via bridge--host-guest.py
-  │               └── Write recovery-metadata.json
+  │               └── Write recovery-metadata.json (recoveryImage: the probed guestfs image)
   ├── Best-effort pvpanic hot-add + on_crash=preserve; pre-bsod-domain.xml + vmi-spec.json
   ├── host/bsod-watcher.sh --metadata recovery-metadata.json (background)
   │               ├── Arm: ping via bridge--host-guest.py, Panicked event watch, publish watcher-ready
@@ -794,7 +796,7 @@ bsod-pipeline/bsod-runner.sh [--mode watch]
   │               ├── Capture domain-bsod.xml, screenshot, vm-memory.elf.tar.gz, host signals
   │               ├── Dump progress monitor (disk write quiescence)
   │               ├── Stop the VM (never restarted)
-  │               ├── extract--guest-os--crash-info.sh (metadata-only offline NTFS archive)
+  │               ├── extract--guest-os--crash-info.sh (metadata-only offline NTFS archive, recorded guestfs image)
   │               └── evidence-summary.json
   ├── Wait for watcher readiness (this run's ID in watcher-ready); nothing is injected
   └── Require watcher exit 0, an ok evidence-summary.json for this run and a Stopped VM
@@ -808,7 +810,7 @@ The pipeline attempts to write the following artifacts under a timestamped direc
 
 | File | Size | Phase | Description |
 |---|---|---|---|
-| `recovery-metadata.json` | ~1.2 KB | Pre-BSOD | VM name, namespace, PVC names, storage class, recovery image digest, armed epoch |
+| `recovery-metadata.json` | ~1.2 KB | Pre-BSOD | VM name, namespace, PVC names, storage class, guestfs image digest, armed epoch |
 | `watcher-ready` | 42 B | Pre-BSOD | Arming marker — written when watcher begins polling |
 | `vmi-spec.json` | ~13 KB | Pre-BSOD | KubeVirt VMI spec via `oc get vmi -o json` — available even when virt-launcher pod is Failed |
 | `pre-bsod-domain.xml` | ~13 KB | Pre-BSOD | Pre-crash domain XML copy written by `bsod-runner.sh` before arming (removed again if the copy fails) |
@@ -901,6 +903,7 @@ apps/bsod-detector/
 │       ├── crash-control.json                 # CrashControl registry values
 │       ├── bugcheck-codes.json                # Windows bugcheck code database
 │       ├── event-sources.json                 # EventLog source definitions (reference data)
+│       ├── guestfs-image.json                 # Pinned default guestfs image (probe + offline extraction)
 │       └── host-signals.json                  # Host signal definitions
 └── test/
     └── ...                                    # Unit tests
@@ -924,6 +927,5 @@ apps/bsod-detector/
 | `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout |
 | `BSOD_DET__TIMEOUT__RECOVERY` | No | `3600` | Seconds the watcher allows the offline extraction; a timeout is recorded as a `recovery` stage error and fails the run |
 | `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
-| `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned nightly tag | `virtctl guestfs` image; no legacy fallback |
-| `BSOD_DET__RECOVERY__IMAGE` | No | Unset or empty: `quay.io/konveyor/oadp-vmfr-access:latest` resolved to its digest once per run | Digest-pinned recovery image, used as given without a lookup |
-| `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` | No | `60` | Seconds `bsod-runner.sh` allows the default recovery image lookup |
+| `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned image in `src/data/guestfs-image.json` | The run's digest-pinned guestfs image: preflight probes it and the offline extraction runs it |
+| `BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT`, `BSOD_DET__GUESTFS__NTFS_IMAGE` | No | — | Retired: a non-empty value is refused by `bsod-runner.sh`, and the two image names also by preflight and the watcher (the legacy name by the extractor too); use `BSOD_DET__GUEST_FS__CTR_IMG` |

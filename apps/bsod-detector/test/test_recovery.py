@@ -16,19 +16,23 @@ import zlib
 
 hostDir = Path(__file__).resolve().parents[1] / 'src/scripts/host'
 recovery = hostDir / 'extract--guest-os--crash-info.sh'
-dfltImg = 'quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e'
+# The pinned default guestfs image (src/data/guestfs-image.json) and a synthetic digest-pinned override.
+dfltImg = 'quay.io/kubevirt/libguestfs-tools@sha256:409132560f8effdad2640c8cb978ac0441351d7d402638873bc550dd87c270b3'
+fixtureImg = 'registry.test/guestfs:fixture@sha256:' + 'f' * 64
 
 
 def WatcherDispatchCommand(watcherDir=hostDir):
     '''
     Return a bash script that runs the extractor exactly as bsod-watcher.sh StopVMAndRecover does: its RunTimed helper,
-    the extractor path and the bounded call are taken verbatim from the shipped watcher, with the default extraction
-    bound. The script reads scriptDir, metadataFile and pipelineLog from $1-$3.
+    the extractor path, the export of the recorded guestfs image and the bounded call are taken verbatim from the shipped
+    watcher, with the default extraction bound. The script reads scriptDir, metadataFile and pipelineLog from $1-$3 and
+    takes metaArr[recoveryImage] from the metadata's .recoveryImage, as the watcher's ReadMetadata does.
     '''
     watcher = (watcherDir / 'bsod-watcher.sh').read_text()
     lines = {
         'runTimed': r'^(function RunTimed \(\) \{ .* \})$',
         'recoveryBin': r'^ *typeset recoveryBin="(\$\{scriptDir\}/extract--guest-os--crash-info\.sh)"$',
+        'imageExport': r'^ *(export BSOD_DET__GUEST_FS__CTR_IMG="\$\{metaArr\[recoveryImage\]\}")$',
         'dispatch': r'^ *(RunTimed "\$\{cfgArr\[recoveryTimeout\]\}" "\$\{recoveryBin\}"'
                     r' --metadata "\$\{metadataFile\}" >>"\$\{pipelineLog\}" 2>&1) \|\|$',
         'recoveryTimeout': r'^ *\[recoveryTimeout\]="\$\{BSOD_DET__TIMEOUT__RECOVERY:-([1-9][0-9]*)\}"',
@@ -43,7 +47,9 @@ def WatcherDispatchCommand(watcherDir=hostDir):
             'typeset scriptDir="${1}" metadataFile="${2}" pipelineLog="${3}"\n'
             f'typeset -A cfgArr=([recoveryTimeout]={found["recoveryTimeout"]})\n'
             f'{found["runTimed"]}\n'
-            f'typeset recoveryBin="{found["recoveryBin"]}"\n' + found['dispatch'] + '\n')
+            f'typeset recoveryBin="{found["recoveryBin"]}"\n'
+            'typeset -A metaArr=(); metaArr[recoveryImage]="$(jq -er .recoveryImage "${metadataFile}")"\n'
+            f'{found["imageExport"]}\n' + found['dispatch'] + '\n')
 
 mockOC = r'''
 import json, os, signal, subprocess, sys, time
@@ -372,8 +378,8 @@ class RecoveryTests(unittest.TestCase):
             'schema': 2, 'runId': self.out.name, 'outputDir': str(self.out),
             'namespace': 'fixture-ns', 'vm': 'fixture-vm', 'guestPvc': 'rootdisk',
             'snapshotClass': 'snapshot', 'storageClass': 'storage', 'storageSize': '32Gi',
-            'volumeMode': 'Block', 'recoveryImage': 'registry.test/recovery@sha256:' + 'a' * 64,
-            'recoveryImageContract': 'bash+guestfish-v1', 'armedEpoch': 100, 'preCrashInventory': [],
+            'volumeMode': 'Block', 'recoveryImage': fixtureImg,
+            'recoveryImageContract': 'bash+guestfish-v2', 'armedEpoch': 100, 'preCrashInventory': [],
             'evidenceMount': {'target': str(self.root), 'source': 'server:/evidence',
                               'fsType': 'xfs', 'device': '0:99', 'kind': 'pvc', 'id': 'evidence'},
         }
@@ -396,7 +402,7 @@ class RecoveryTests(unittest.TestCase):
         (self.out / 'vm-memory.elf').write_bytes(memory)
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}',
                         MOCK_ROOT=str(self.root),
-                        BSOD_DET__GUEST_FS__CTR_IMG='registry.test/guestfs:fixture')
+                        BSOD_DET__GUEST_FS__CTR_IMG=fixtureImg)
 
     def RunRecovery(self, scenario='', *args, script=recovery, cwd=None):
         self.meta.write_text(json.dumps(self.metadata))
@@ -443,9 +449,10 @@ class RecoveryTests(unittest.TestCase):
         self.AssertDeleted()
 
     def test_Extractor_PassesImageEnvironmentLiterally(self):
-        image = 'registry.test/guestfs:"quote"\n$(touch injected) `touch injected` \\ end'
+        # A digest-pinned reference reaches virtctl as one argument; unpinned or malformed ones are refused (see
+        # test_guestfs_lifecycle.py).
+        image = 'registry.test/guestfs:literal@sha256:' + 'e' * 64
         self.env['BSOD_DET__GUEST_FS__CTR_IMG'] = image
-        self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
         result = self.RunRecovery(cwd=self.root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.VirtctlArgv(), [[
@@ -454,9 +461,10 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse((self.root / 'injected').exists())
         self.AssertDeleted()
 
-    def test_Extractor_UnsetOrEmptyImageUsesDefaultWithoutLegacyOverride(self):
-        for value, legacy in ((None, False), ('', False), (None, True), ('', True)):
-            with self.subTest(value=value, legacy=legacy):
+    def test_Extractor_UnsetOrEmptyImageUsesPinnedDefault(self):
+        # The retired BSOD_DET__GUESTFS__NTFS_IMAGE is refused (see test_guestfs_lifecycle.py), no longer ignored.
+        for value in (None, ''):
+            with self.subTest(value=value):
                 case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
@@ -464,8 +472,6 @@ class RecoveryTests(unittest.TestCase):
                 if value is not None:
                     case.env['BSOD_DET__GUEST_FS__CTR_IMG'] = value
                 case.env.pop('BSOD_DET__GUESTFS__NTFS_IMAGE', None)
-                if legacy:
-                    case.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
                 result = case.RunRecovery()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 argv, = case.VirtctlArgv()
@@ -559,7 +565,7 @@ class RecoveryTests(unittest.TestCase):
         source = recovery.read_text()
         self.assertNotRegex(source, r'\bDie\b')
         messages = re.findall(r'(?:^|\{)[ \t]*: ([\'"])(.*?)\1', source, re.MULTILINE)
-        self.assertEqual(len(messages), 4)
+        self.assertEqual(len(messages), 7)
         for quote, message in messages:
             with self.subTest(message=message):
                 self.assertTrue(message[0].isupper())
@@ -567,6 +573,8 @@ class RecoveryTests(unittest.TestCase):
                     self.assertTrue(message.endswith('.'))
         self.assertIn(('"', 'Required tool missing: ${tool}'), messages)
         self.assertIn(('"', r'Missing \`${fldChk[${k}]}\` in metadata.'), messages)
+        self.assertIn(('"', 'The guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): ${ctrImg}'),
+                      messages)
 
     def test_Extractor_RelativeHostPathResolvesHelpers(self):
         result = self.RunRecovery(script=f'./{recovery.name}', cwd=hostDir)
@@ -932,7 +940,6 @@ class RecoveryTests(unittest.TestCase):
 
     def test_Recover_UsesMetadataOnly(self):
         self.env.pop('BSOD_DET__GUEST_FS__CTR_IMG', None)
-        self.env['BSOD_DET__GUESTFS__NTFS_IMAGE'] = 'registry.test/legacy:ignored'
         command = WatcherDispatchCommand()
         self.meta.write_text(json.dumps(self.metadata))
         result = subprocess.run(['bash', '-c', command, 'watcher-fixture', str(hostDir),
@@ -940,8 +947,9 @@ class RecoveryTests(unittest.TestCase):
                                 cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr + (self.root / 'pipeline.log').read_text())
         self.assertTrue(json.loads((self.out / 'extraction-summary.json').read_text())['ok'])
+        # The watcher hands the extractor the image preflight probed and recorded, not the extractor's own default.
         argv, = self.VirtctlArgv()
-        self.assertEqual(argv[argv.index('--image') + 1], dfltImg)
+        self.assertEqual(argv[argv.index('--image') + 1], self.metadata['recoveryImage'])
         self.AssertDeleted()
 
     def test_Recover_ReportsTransientCleanupFailure(self):

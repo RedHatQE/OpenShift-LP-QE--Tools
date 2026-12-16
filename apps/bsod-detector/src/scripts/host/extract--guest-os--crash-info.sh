@@ -3,7 +3,7 @@
 set -euxo pipefail; shopt -s inherit_errexit
 umask 077
 
-typeset scrDir="${BASH_SOURCE[0]%/*}"
+typeset scrDir=''; scrDir="$(dirname -- "${BASH_SOURCE[0]}")"
 typeset scrName="${BASH_SOURCE[0]##*/}"
 typeset metadataFile='' outDir=''
 
@@ -29,6 +29,24 @@ for tool in oc jq virtctl; do
         false
     }
 done
+
+# The `virtctl guestfs` image: BSOD_DET__GUEST_FS__CTR_IMG, which bsod-watcher.sh sets to the image preflight-rhov.sh
+# probed and recorded, else the pinned default in src/data/guestfs-image.json. Either must be digest-pinned. The retired
+# BSOD_DET__GUESTFS__NTFS_IMAGE is refused rather than ignored.
+[ -z "${BSOD_DET__GUESTFS__NTFS_IMAGE:-}" ] || {
+    : 'BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read; unset it and select the image with BSOD_DET__GUEST_FS__CTR_IMG.'
+    false
+}
+typeset ctrImg="${BSOD_DET__GUEST_FS__CTR_IMG:-}" ctrImgFile="${scrDir}/../../data/guestfs-image.json"
+typeset ctrImgRe='^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}$'
+[ -n "${ctrImg}" ] || ctrImg="$(jq -er '.image | strings' "${ctrImgFile}")" || {
+    : "Cannot read the default guestfs image (.image) of: ${ctrImgFile}"
+    false
+}
+[[ "${ctrImg}" =~ ${ctrImgRe} ]] || {
+    : "The guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): ${ctrImg}"
+    false
+}
 
 typeset k=''
 typeset -A fldChk=(
@@ -119,7 +137,6 @@ function Cleanup () {
 
 typeset hlprPod="libguestfs-tools-${guestPVC}"
 typeset helperPodCtr='libguestfs'
-typeset defCtrImg='quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e'
 typeset podRef=''
 typeset -i guestfsPid=0 guestfsStdIn=0
 trap 'Cleanup $? ${guestfsPid} ${guestfsStdIn} "${hlprPod}"' EXIT
@@ -140,7 +157,7 @@ podRef="$(oc -n "${ns}" get -o name "Pod/${hlprPod}" --ignore-not-found)"
 coproc guestfsProc {
     exec virtctl -n "${ns}" guestfs \
         --vm "${vm}" \
-        --image "${BSOD_DET__GUEST_FS__CTR_IMG:-${defCtrImg}}" \
+        --image "${ctrImg}" \
         "${guestPVC}" \
         1>&2
 }

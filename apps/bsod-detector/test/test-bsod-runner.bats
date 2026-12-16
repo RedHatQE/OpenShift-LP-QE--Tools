@@ -1,7 +1,8 @@
 #!/usr/bin/env bats
-# Offline tests for src/scripts/bsod-pipeline/bsod-runner.sh. Every cluster, guest, virtctl and registry (skopeo)
-# command is a local mock, runs use a cleared environment (no in-cluster or kubeconfig credentials) and stdin is not a
-# terminal unless a test drives a pseudo-terminal. No VM is crashed and no cluster or guest is contacted.
+# Offline tests for src/scripts/bsod-pipeline/bsod-runner.sh. Every cluster, guest and virtctl command is a local mock, a
+# registry tool (skopeo) is a tripwire that fails any call, runs use a cleared environment (no in-cluster or kubeconfig
+# credentials) and stdin is not a terminal unless a test drives a pseudo-terminal. No VM is crashed and no cluster, guest
+# or registry is contacted.
 # test/run-tests.sh runs it with the other suites; to run it alone:
 #   bats apps/bsod-detector/test/test-bsod-runner.bats
 
@@ -16,11 +17,9 @@ setup() {
   callLog="$BATS_TMPDIR/calls.log"
   evidenceRoot="$BATS_TMPDIR/evidence"
   runStdin=/dev/null
-  # The synthetic digest the skopeo mock reports for the recovery image, and the reference the runner builds from it.
-  recoveryRef='quay.io/konveyor/oadp-vmfr-access:latest'
-  mockDigest="sha256:$(printf 'c%.0s' {1..64})"
-  defaultImage="${recoveryRef}@${mockDigest}"
-  resolveCall="skopeo inspect --no-tags --format {{.Digest}} docker://${recoveryRef}"
+  # The pinned default guestfs image preflight falls back to, and a synthetic digest-pinned override.
+  guestFsDefault="$(jq -r .image "$REPO_ROOT/src/data/guestfs-image.json")"
+  guestFsOverride="registry.test/guestfs:override@sha256:$(printf 'c%.0s' {1..64})"
   mkdir -p "$mockBin" "$evidenceRoot"
   : > "$callLog"
   runEnvArr=()
@@ -53,7 +52,7 @@ case "$1 ${2:-}" in
   'get events') exec sleep 30 ;;
   'auth can-i') echo yes ;;
   'api-resources '*) echo volumesnapshots.snapshot.storage.k8s.io ;;
-  'apply -f') cat > /dev/null ;;
+  'apply -f') cat >> "$CALL_LOG.apply" ;;
   'delete pod') exit 0 ;;
   'exec '*)
     if [[ "$*" == *'bash -o pipefail -xc'* ]]; then
@@ -107,14 +106,11 @@ printf 'virtctl %s\n' "$*" >> "$CALL_LOG"
 [[ "$*" == 'memory-dump get --help' || "$*" == 'memory-dump download --help' ]] && exit 0
 echo "unexpected virtctl: $*" >&2; exit 93
 EOF
-  # Registry lookup: records the call and prints SKOPEO_OUTPUT (default: the synthetic MOCK_DIGEST); it always shadows
-  # any installed skopeo, so no registry is contacted.
+  # Tripwire: nothing may query a registry any more. It shadows any installed skopeo, records the call and fails.
   cat > "$mockBin/skopeo" <<'EOF'
 #!/usr/bin/env bash
 printf 'skopeo %s\n' "$*" >> "$CALL_LOG"
-[[ -z "${SKOPEO_SLEEP:-}" ]] || exec sleep "$SKOPEO_SLEEP"
-printf '%s\n' "${SKOPEO_OUTPUT-$MOCK_DIGEST}"
-exit "${SKOPEO_STATUS:-0}"
+exit 97
 EOF
   # Preflight downloads the guest agent installer only when the guest agent does not answer; no download is made here.
   cat > "$mockBin/curl" <<'EOF'
@@ -141,6 +137,7 @@ MakeStubTree() {
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'preflight %s\n' "$*" >> "$CALL_LOG"
+printf 'preflight-image %s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" >> "$CALL_LOG"
 trap 'printf "preflight TERM\n" >> "$CALL_LOG"; exit 143' TERM
 metadata=''; run=''
 while (($#)); do
@@ -163,6 +160,7 @@ printf 'watcher %s\n' "$*" >> "$CALL_LOG"
 printf 'watcher-env armedTimeout=%s\n' "${BSOD_DET__TIMEOUT__ARMED-<unset>}" >> "$CALL_LOG"
 printf 'watcher-target pod=%s domain=%s\n' "${BSOD_DET__POD__NAME-<unset>}" "${BSOD_DET__DOMAIN__NAME-<unset>}" \
   >> "$CALL_LOG"
+printf 'watcher-image %s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" >> "$CALL_LOG"
 sleepPid=''
 trap '[[ -z "$sleepPid" ]] || kill "$sleepPid"; printf "watcher TERM\n" >> "$CALL_LOG"; exit 143' TERM
 function Pause () { sleep "$1" & sleepPid=$!; wait "$sleepPid"; sleepPid=''; }
@@ -192,7 +190,7 @@ EOF
 # SetRunnerEnv: the cleared runner environment (mocks first on PATH, no cluster credentials) plus runEnvArr.
 SetRunnerEnv() {
   runnerEnvArr=(PATH="$mockBin:$PATH" HOME="$BATS_TMPDIR" TMPDIR="$BATS_TMPDIR" KUBECONFIG="$BATS_TMPDIR/no-kubeconfig"
-    REAL_PYTHON="$REAL_PYTHON" CALL_LOG="$callLog" FIXTURE_DIR="$fixtures" MOCK_DIGEST="$mockDigest"
+    REAL_PYTHON="$REAL_PYTHON" CALL_LOG="$callLog" FIXTURE_DIR="$fixtures"
     EVIDENCE_ROOT="$evidenceRoot" BSOD_DET__NAMESPACE=fixture-ns BSOD_DET__VM__NAME=fixture-vm
     BSOD_DET__EVIDENCE__DIR="$evidenceRoot" "${runEnvArr[@]}")
 }
@@ -402,7 +400,7 @@ AssertNoSideEffects() {
   [ ! -e "$BATS_TMPDIR/missing" ]
 }
 
-@test 'a watch run resolves the image once, passes only passive arguments to its helpers and injects nothing' {
+@test 'a watch run passes only passive arguments to its helpers, looks nothing up and injects nothing' {
   MakeStubTree
   runEnvArr=(BSOD_DET__TIMEOUT__ARMED=3600)
   RunRunner "$stubRunner" --mode watch
@@ -416,13 +414,12 @@ AssertNoSideEffects() {
   typeset commonArgs="--ns fixture-ns --vm fixture-vm --out $outDir --metadata $outDir/recovery-metadata.json"
   commonArgs+=" --run-id $runId --evidence-mount $evidenceRoot --evidence-volume-kind pvc"
   commonArgs+=" --evidence-storage-id shared-bsod-evidence --snap-class ocs-storagecluster-rbdplugin-snapclass"
-  commonArgs+=" --recovery-image $defaultImage --memory-dump-pvc fixture-vm-memdump"
-  # Without an override the recovery image is resolved exactly once, before preflight. Preflight and the watcher both
-  # receive that one pinned reference and exactly these arguments, nothing more.
-  [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
-  [ "$(LineOf 'skopeo ')" -lt "$(LineOf 'preflight ')" ]
+  commonArgs+=" --memory-dump-pvc fixture-vm-memdump"
+  # Preflight and the watcher receive exactly these arguments, nothing more: no image argument, since preflight falls back
+  #   to the pinned default itself, and no registry is queried.
   grep -qxF "preflight $commonArgs" "$callLog"
   grep -qxF "watcher $commonArgs --ready-file $outDir/watcher-ready" "$callLog"
+  grep -qxF 'preflight-image <unset>' "$callLog"; grep -qxF 'watcher-image <unset>' "$callLog"
   grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
   # The watcher inherits the launcher Pod and domain preflight recorded.
   grep -qxF 'watcher-target pod=launcher-pod domain=fixture-ns_fixture-vm' "$callLog"
@@ -434,110 +431,81 @@ AssertNoSideEffects() {
   # The runner sends no guest command of its own: its only cluster calls are the domain patch, the two pre-crash copies
   #   and the final VM status.
   [ "$(grep -c '^oc ' "$callLog")" -eq 4 ]
-  RefuteCall '^virtctl |^oc .*(delete|patch|start|stop)|^oc-no-request-timeout |^unexpected '
+  RefuteCall '^virtctl |^oc .*(delete|patch|start|stop)|^oc-no-request-timeout |^unexpected |^skopeo '
 }
 
-@test 'a watch run uses a pinned image override as given and tolerates a failed domain patch' {
+@test 'a watch run leaves a pinned BSOD_DET__GUEST_FS__CTR_IMG to its helpers unchanged and tolerates a failed domain patch' {
   MakeStubTree
-  typeset image=''; image="registry.test/recovery@sha256:$(printf 'ab%.0s' {1..32})"
-  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=120 PATCH_STATUS=1 BSOD_DET__RECOVERY__IMAGE="$image" BSOD_DET__EVIDENCE__DIR="$evidenceRoot//")
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=120 PATCH_STATUS=1 BSOD_DET__GUEST_FS__CTR_IMG="$guestFsOverride"
+    BSOD_DET__EVIDENCE__DIR="$evidenceRoot//")
   RunRunner "$stubRunner" --mode watch
   [ "$status" -eq 0 ]
   [[ "$output" == *'watching passively; nothing is injected.'*'within 120s (BSOD_DET__ARMED__TIMEOUT).'* ]]
   [[ "$output" == *'evidence verified in'*'VM fixture-ns/fixture-vm left Stopped.'* ]]
   typeset runId=''; runId="$(RunId)"
   [[ "$runId" == *-watch-* ]]
-  # A pinned override is used as given, without a registry lookup, by preflight and the watcher.
-  grep -qE "^preflight .* --recovery-image $image --memory-dump-pvc fixture-vm-memdump\$" "$callLog"
-  grep -qE "^watcher .* --recovery-image $image --memory-dump-pvc fixture-vm-memdump " "$callLog"
+  # Both helpers see the one override; neither gets an image argument, and nothing is looked up.
+  grep -qxF "preflight-image $guestFsOverride" "$callLog"; grep -qxF "watcher-image $guestFsOverride" "$callLog"
+  RefuteCall '--recovery-image'
   grep -q "^watcher .* --ready-file $evidenceRoot/$runId/watcher-ready\$" "$callLog"
   grep -qF -- "--out $evidenceRoot/$runId --metadata $evidenceRoot/$runId/recovery-metadata.json" "$callLog"
   grep -qF -- "--evidence-mount $evidenceRoot --evidence-volume-kind" "$callLog"
-  [ "$(grep -o -- '--recovery-image' <<< "$(grep '^watcher ' "$callLog")" | wc -l)" -eq 1 ]
   grep -qxF 'watcher-env armedTimeout=120' "$callLog"
   grep -qxF "oc-patch-tail '' fixture-ns_fixture-vm" "$callLog"
+  # The runner's own trace carries no image digest; the helpers get the full reference.
+  [[ "$output" != *"${guestFsOverride#*@sha256:}"* ]]
   RefuteCall '^virtctl |^oc-no-request-timeout |^skopeo |^unexpected '
 }
 
-@test 'a failed, slow, unavailable or malformed recovery image lookup stops the run before any run directory or cluster call' {
+@test 'retired image settings are refused before any check or call; empty ones count as unset' {
   MakeStubTree
-  typeset item='' message='' hex=''
-  typeset -i started=0
-  hex="$(printf 'd%.0s' {1..64})"
-  typeset -a caseArr=(
-    "SKOPEO_STATUS=1|cannot resolve ${recoveryRef} to a digest (status 1;"
-    "SKOPEO_STATUS=127|cannot resolve ${recoveryRef} to a digest (status 127;"
-    "SKOPEO_SLEEP=30|cannot resolve ${recoveryRef} to a digest (status 124; 124: BSOD_DET__RECOVERY__RESOLVE_TIMEOUT expired)"
-    "SKOPEO_OUTPUT=|returned no valid digest (got: '')"
-    "SKOPEO_OUTPUT=latest|returned no valid digest (got: 'latest')"
-    "SKOPEO_OUTPUT=sha256:abc|returned no valid digest (got: 'sha256:abc')"
-    "SKOPEO_OUTPUT=sha256:${hex}0|returned no valid digest"
-    "SKOPEO_OUTPUT=sha256:${hex^^}|returned no valid digest"
-    "SKOPEO_OUTPUT=sha256:${hex}"$'\n'"sha256:${hex}|returned no valid digest"
-    "SKOPEO_OUTPUT=${recoveryRef}@sha256:${hex}|returned no valid digest"
-  )
-  for item in "${caseArr[@]}"; do
-    message="${item#*|}"
+  typeset item=''
+  for item in "BSOD_DET__RECOVERY__IMAGE=$guestFsOverride" 'BSOD_DET__RECOVERY__IMAGE=quay.io/konveyor/oadp-vmfr-access:latest' \
+      BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=60 "BSOD_DET__GUESTFS__NTFS_IMAGE=$guestFsOverride"; do
     ResetRun
-    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=1 "${item%%|*}")
-    started=SECONDS
+    # Refused even next to a valid BSOD_DET__GUEST_FS__CTR_IMG and before the target is checked.
+    runEnvArr=("$item" BSOD_DET__GUEST_FS__CTR_IMG="$guestFsOverride" BSOD_DET__VM__NAME=)
     RunRunner "$stubRunner" --mode watch
     [ "$status" -eq 1 ]
-    [[ "$output" == *"$message"* ]]
-    # The 30-second lookup is cut off by the 1-second bound (plus at most the 5-second kill grace).
-    [ "$((SECONDS - started))" -lt 15 ]
-    # One lookup and nothing else: no preflight, cluster or guest call and no run directory; the unpinned tag is never used.
-    [ "$(wc -l < "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
-    [ -z "$(find "$evidenceRoot" -mindepth 1 -print -quit)" ]
+    [[ "$output" == *"${item%%=*} is no longer read; unset it (BSOD_DET__GUEST_FS__CTR_IMG selects the guestfs image, digest-pinned)"* ]]
+    AssertNoSideEffects
+    # The runner's trace shows no image digest, the retired one included.
+    [[ "$output" != *"$(printf 'c%.0s' {1..64})"* ]]
   done
+  ResetRun
+  runEnvArr=(BSOD_DET__RECOVERY__IMAGE= BSOD_DET__RECOVERY__RESOLVE_TIMEOUT= BSOD_DET__GUESTFS__NTFS_IMAGE=)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]; grep -qxF 'preflight-image <unset>' "$callLog"; RefuteCall '^skopeo '
 }
 
-@test 'an unpinned or malformed explicit recovery image, or an invalid lookup bound, is refused without a lookup' {
+@test 'an unpinned or malformed BSOD_DET__GUEST_FS__CTR_IMG is refused before any run directory or call' {
   MakeStubTree
   typeset digest='' item=''
   digest="$(printf 'e%.0s' {1..64})"
-  typeset -a caseArr=(
-    "BSOD_DET__RECOVERY__IMAGE=${recoveryRef}|must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset (got: '${recoveryRef}')"
-    'BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:abc|BSOD_DET__RECOVERY__IMAGE must be digest-pinned'
-    "BSOD_DET__RECOVERY__IMAGE=registry.test/recovery@sha256:${digest}-extra|BSOD_DET__RECOVERY__IMAGE must be digest-pinned"
-    'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=0|BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
-    'BSOD_DET__RECOVERY__RESOLVE_TIMEOUT=abc|BSOD_DET__RECOVERY__RESOLVE_TIMEOUT must be positive integers'
-  )
-  for item in "${caseArr[@]}"; do
-    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 "${item%%|*}")
+  for item in 'quay.io/kubevirt/libguestfs-tools:20261112_5c3989e66e' 'registry.test/guestfs' \
+      'registry.test/guestfs@sha256:abc' "registry.test/guestfs@sha256:${digest}-extra" \
+      "registry.test/guestfs@sha512:${digest}${digest}" "registry.test/a b@sha256:${digest}" \
+      "registry.test/guestfs"$'\n'"@sha256:${digest}" "/registry.test/guestfs@sha256:${digest}"; do
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__GUEST_FS__CTR_IMG="$item")
     RunRunner "$stubRunner" --mode watch
     [ "$status" -eq 1 ]
-    [[ "$output" == *"${item#*|}"* ]]
-    # Refused before the lookup: no skopeo, helper, cluster or guest call and nothing under the evidence root.
+    [[ "$output" == *"BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>) or unset for the pinned default (got: '${item}')"* ]]
+    # No helper, cluster, guest or registry call, and nothing under the evidence root.
     AssertNoSideEffects
   done
 }
 
-@test 'an empty BSOD_DET__RECOVERY__IMAGE resolves the default once; a pinned override with a tag is used as given' {
+@test 'the runner needs no registry tool: its source names none and a failing skopeo is never run' {
   MakeStubTree
-  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__IMAGE=)
+  # Checked first, from the source alone: no registry tool or lookup is left in the runner.
+  [ "$(grep -ciE 'skopeo|docker://|oadp-vmfr' "$runner" || true)" -eq 0 ]
+  # The tripwire skopeo (MakeMocks) shadows any installed one and fails every call, so a run that succeeds without
+  #   calling it needs no registry tool; no registry is contacted.
+  [ "$(<"$mockBin/skopeo")" = "$(printf '%s\n' '#!/usr/bin/env bash' 'printf '"'"'skopeo %s\n'"'"' "$*" >> "$CALL_LOG"' 'exit 97')" ]
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60)
   RunRunner "$stubRunner" --mode watch
-  [ "$status" -eq 0 ]
-  [ "$(grep -c '^skopeo ' "$callLog")" -eq 1 ]; grep -qxF "$resolveCall" "$callLog"
-  grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
-  grep -qF -- "--recovery-image $defaultImage --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
-  # The runner's trace of a watch run shows the resolved reference without its digest (resolution, preflight and watcher
-  #   lines), while the helpers above receive the full reference.
-  [[ "$output" != *"${mockDigest#sha256:}"* ]]
-  [ "$(grep -cF "${recoveryRef}@sha256:<not traced>" <<< "$output")" -ge 3 ]
-  # The lookup command itself is still traced.
-  grep -qF "skopeo inspect --no-tags --format '{{.Digest}}' docker://${recoveryRef}" <<< "$output"
-
-  ResetRun
-  typeset image=''; image="registry.test/recovery:v1@sha256:$(printf 'f%.0s' {1..64})"
-  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__RECOVERY__IMAGE="$image")
-  RunRunner "$stubRunner" --mode watch
-  [ "$status" -eq 0 ]
-  grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^preflight ' "$callLog")"
-  grep -qF -- "--recovery-image $image --memory-dump-pvc" <<< "$(grep '^watcher ' "$callLog")"
+  [ "$status" -eq 0 ]; [[ "$output" == *'evidence verified in'* ]]
   RefuteCall '^skopeo '
-  [[ "$output" != *"${image#*@sha256:}"* ]]
-  [ "$(grep -cF 'registry.test/recovery:v1@sha256:<not traced>' <<< "$output")" -ge 3 ]
 }
 
 @test 'a piped watch run without BSOD_DET__ARMED__TIMEOUT uses 3600 seconds; overrides and errors are unchanged' {
@@ -585,15 +553,11 @@ AssertNoSideEffects() {
   MakeStubTree
   typeset homeEvidence="$BATS_TMPDIR/bsod-evidence" item=''
   typeset -a runDirArr=()
-  # A check that fails after the evidence check, or a failed recovery image lookup, leaves the default absent.
+  # A check that fails after the evidence check leaves the default absent.
   runEnvArr=(BSOD_DET__EVIDENCE__DIR= BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__TIMEOUT__ARMED=7200)
   RunRunner "$stubRunner" --mode watch
   [ "$status" -eq 1 ]; [[ "$output" == *"BSOD_DET__TIMEOUT__ARMED ('7200') differs from the watcher deadline 60s"* ]]
   [ ! -e "$homeEvidence" ]; [ ! -s "$callLog" ]
-  runEnvArr=(BSOD_DET__EVIDENCE__DIR= BSOD_DET__ARMED__TIMEOUT=60 SKOPEO_STATUS=1)
-  RunRunner "$stubRunner" --mode watch
-  [ "$status" -eq 1 ]; [[ "$output" == *"cannot resolve ${recoveryRef} to a digest"* ]]
-  [ ! -e "$homeEvidence" ]
 
   # Missing: created (mode 0700) just before the run directory, and passed to preflight and the watcher.
   ResetRun
@@ -808,6 +772,17 @@ AssertWatcherHandoff() {
   RefuteCall '^unexpected oc |^blocked '
 }
 
+# AssertOneGuestFsImage <outDir> <image>: preflight's single probe Pod ran exactly <image>, and the metadata records it as
+#   the run's guestfs image (contract bash+guestfish-v2), with no registry lookup.
+AssertOneGuestFsImage() {
+  typeset outDir="${1:?}" image="${2:?}"
+  [ "$(jq -sc '[.[] | select(.kind == "Pod") | .spec.containers[].image]' "$callLog.apply")" = \
+    "$(jq -nc --arg image "$image" '[$image]')" ]
+  jq -e --arg image "$image" '.recoveryImage == $image and .recoveryImageContract == "bash+guestfish-v2"' \
+    "$outDir/recovery-metadata.json"
+  RefuteCall '^skopeo '
+}
+
 @test 'real helpers: a watch run passes preflight through the bridge, arms bsod-watcher.sh and propagates its result' {
   # A non-canonical evidence path: preflight records the resolved output directory, which the watcher must accept.
   UseRealHelpers BSOD_DET__ARMED__TIMEOUT=3 BSOD_DET__EVIDENCE__DIR="$evidenceRoot/../${evidenceRoot##*/}"
@@ -818,14 +793,40 @@ AssertWatcherHandoff() {
   typeset outDir="$evidenceRoot/$runId"
   [ "$(jq -r .runId "$outDir/recovery-metadata.json")" = "$runId" ]
   [ "$(jq -r .outputDir "$outDir/recovery-metadata.json")" = "$(realpath "$evidenceRoot")/$runId" ]
-  [ "$(jq -r .recoveryImage "$outDir/recovery-metadata.json")" = "$defaultImage" ]
   [ "$(jq -c .preCrashInventory "$outDir/recovery-metadata.json")" = '[]' ]
+  # Without an override the probe Pod runs the pinned default guestfs image, which the metadata records for the watcher
+  #   to hand to the offline extraction; the watcher accepted it and armed.
+  AssertOneGuestFsImage "$outDir" "$guestFsDefault"
   grep -qxF "oc-patch-tail '' fixture-ns_fixture-vm" "$callLog"
   AssertWatcherHandoff "$outDir"
   [[ "$output" != *'--no-restart is deprecated'* ]]
   jq -e --arg run "$runId" '.runId == $run and .mode == "natural-rhov" and .ok == false' "$outDir/evidence-summary.json"
   grep -q 'armed observation phase exceeded 3s without a crash' "$outDir/stage-errors.jsonl"
   RefuteCall '^virtctl (stop|start)|^oc .*delete (pvc|dv|vm|vmi)'
+}
+
+@test 'real helpers: a pinned BSOD_DET__GUEST_FS__CTR_IMG is the image preflight probes and records and the watcher accepts' {
+  UseRealHelpers BSOD_DET__ARMED__TIMEOUT=3 BSOD_DET__GUEST_FS__CTR_IMG="$guestFsOverride"
+  RunRunner "$runner" --mode watch
+  [ "$status" -eq 1 ]; [[ "$output" == *'watcher/recovery pipeline failed with status 1'* ]]
+  typeset outDir=''; outDir="$evidenceRoot/$(RunId)"
+  AssertOneGuestFsImage "$outDir" "$guestFsOverride"
+  AssertWatcherHandoff "$outDir"
+  grep -q 'armed observation phase exceeded 3s without a crash' "$outDir/stage-errors.jsonl"
+}
+
+@test 'real helpers: a failed guestfs image probe stops preflight, so the watcher is never armed' {
+  UseRealHelpers BSOD_DET__ARMED__TIMEOUT=60 PROBE_PHASE=Failed
+  RunRunner "$runner" --mode watch
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'[recovery-image] recovery-image capability probe failed (bash/guestfish contract)'* ]]
+  [[ "$output" == *'preflight failed with status 1'* ]]
+  typeset outDir=''; outDir="$evidenceRoot/$(RunId)"
+  # No metadata, no guest call, no domain patch and no watcher: nothing was armed. The probe Pod is deleted.
+  [ ! -e "$outDir/recovery-metadata.json" ]; [ ! -e "$outDir/watcher-ready" ]; [ ! -e "$outDir/watcher.log" ]
+  [[ "$output" != *'watcher armed for'* ]]
+  RefuteCall 'qemu-agent-command|bash -o pipefail -xc|get events .*--watch-only'
+  grep -qE '^oc delete pod bsod-probe-[a-z0-9-]+ -n fixture-ns --ignore-not-found' "$callLog"
 }
 
 @test 'real helpers: TERM during preflight stops it at once and preflight deletes its probe Pod' {

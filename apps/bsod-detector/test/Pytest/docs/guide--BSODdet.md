@@ -110,8 +110,7 @@ listed under the runner README's [Effects](../../../src/scripts/bsod-pipeline/RE
 
 - A dedicated, disposable Windows test VM that the operator has authorized for this run, prepared as the runner README
   [Prerequisites](../../../src/scripts/bsod-pipeline/README.md#prerequisites) describe, and the host tools the runner
-  and its helpers need (`oc`, `virtctl`, `jq`, `skopeo` unless a pinned recovery image is given, and others listed
-  there). The fixture checks none of them and installs nothing.
+  and its helpers need (`oc`, `virtctl`, `jq` and others listed there; no registry tool such as `skopeo`). The fixture checks none of them and installs nothing.
 - An existing evidence directory (absolute path, not a symlink) on the validated evidence storage.
 - Cluster access as the runner expects it: the fixture passes the inherited environment through unchanged apart from
   the `BSOD_*` settings described below, and never reads, sets or logs credentials.
@@ -151,7 +150,7 @@ A packaged variant of this example, configured from the command line instead of 
 | `evidenceDir` | yes | Existing, readable and writable evidence directory, passed as `BSOD_DET__EVIDENCE__DIR`, so the runner never creates its default `${HOME}/bsod-evidence` |
 | `armedTimeoutSec` | no | Watch deadline, 1 to 86400 seconds, passed as `BSOD_DET__ARMED__TIMEOUT` (default 3600) |
 | `timeoutSec` | no | The fixture's bound for the whole run, more than `armedTimeoutSec` and at most 97200 seconds (default: `armedTimeoutSec` + 10800, above the runner's and watcher's own step bounds; only the watcher's memory-dump download has no hard limit) |
-| `recoveryImage` | no | Digest-pinned recovery image, passed as `BSOD_DET__RECOVERY__IMAGE`; empty: the runner's own lookup |
+| `guestFsImage` | no | Digest-pinned guestfs image, passed as `BSOD_DET__GUEST_FS__CTR_IMG`: preflight probes it and the offline extraction runs it; empty: the pinned default. It replaces the former `recoveryImage` key, which now raises `TypeError` like any unknown key |
 
 `Watch(**overrides)` takes the same keys for one call; an unknown key raises `TypeError`. Before anything starts,
 `Watch()` raises `WatchRefused` when the opt-in is missing or names another target, or a value is missing or outside the
@@ -160,7 +159,7 @@ bounds above.
 The runner gets exactly `bsod-runner.sh --mode watch`: a fixed path and argument list, no shell and no other option.
 Its environment is the inherited one with every `BSOD_*` variable (the opt-in included) and the bash startup settings
 `BASH_ENV`, `ENV`, `SHELLOPTS`, `BASHOPTS` and exported functions removed, and only `BSOD_DET__NAMESPACE`,
-`BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT`, `BSOD_DET__EVIDENCE__DIR` and, when given, `BSOD_DET__RECOVERY__IMAGE`
+`BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT`, `BSOD_DET__EVIDENCE__DIR` and, when given, `BSOD_DET__GUEST_FS__CTR_IMG`
 set. Every other runner setting keeps its documented default and cannot be changed through the fixture.
 
 ## Lifecycle and Results

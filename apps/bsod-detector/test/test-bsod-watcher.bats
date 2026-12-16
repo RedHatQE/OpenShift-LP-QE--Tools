@@ -16,6 +16,9 @@ setup() {
   typeset -g sentinelDir=''
   setup_temp
   export MOCK_BIN="${BATS_TMPDIR}/mockbin" MOCK_DIR="${BATS_TMPDIR}/mock"
+  # The synthetic digest-pinned guestfs image that the synthetic preflight metadata records.
+  SYNTHETIC_IMAGE="registry.test/guestfs:synthetic@sha256:$(printf '5%.0s' {1..64})"; export SYNTHETIC_IMAGE
+  typeset -ga armArgArr=()
   # A client that escaped the mocks would find no cluster: neither a kubeconfig nor the in-cluster settings of a pod.
   export KUBECONFIG="${BATS_TMPDIR}/no-kubeconfig"; unset KUBERNETES_SERVICE_HOST KUBERNETES_SERVICE_PORT
   REAL_TIMEOUT="$(command -v timeout)"; export REAL_TIMEOUT
@@ -130,10 +133,11 @@ EOF
 # Mock offline extractor: records its arguments, sleeps MOCK_EXTRACT_SLEEP seconds, writes the dummy archive MOCK_EXTRACT_ARCHIVE
 # names into the run directory with `tar zc -C <dir> ./` as the real extractor does (complete: a page file copy and both EVTX
 # logs; partial: no System.evtx; corrupt: not a gzip stream; two: two archives; none), reports its exit status on STDERR and
-# exits with MOCK_EXTRACT_STATUS.
+# exits with MOCK_EXTRACT_STATUS. The guestfs image it got (BSOD_DET__GUEST_FS__CTR_IMG) goes to MOCK_DIR/extract-image.
 set -euo pipefail; shopt -s inherit_errexit
 typeset tree="${MOCK_DIR}/extract-tree" archive="${MOCK_DIR}/out/guest-fs--crash-info--sda3.tgz"
 printf 'extract %s\n' "$*" >> "${MOCK_DIR}/calls"
+printf '%s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" > "${MOCK_DIR}/extract-image"
 sleep "${MOCK_EXTRACT_SLEEP:-0}"
 rm -rf "${tree}"; mkdir -p "${tree}/Windows/System32/winevt/Logs"
 printf 'synthetic page file copy' > "${tree}/MEMORY.DMP"
@@ -227,10 +231,34 @@ printf 'preflight-rhov.sh %s\n' "$*" >> "${MOCK_DIR}/calls"
 printf 'preflight-rhov.sh %s\n' "$*" >> "${MOCK_DIR}/unexpected"
 exit 97
 EOF
+  cat > "${MOCK_DIR}/preflight-records.sh" <<'EOF'
+#!/usr/bin/env bash
+# Stand-in for preflight-rhov.sh run by a standalone watcher: records its arguments and the BSOD_DET__GUEST_FS__CTR_IMG it
+# inherited, then writes synthetic v2 metadata for --out and --run-id whose recoveryImage is MOCK_RECORDED_IMAGE, else
+# --recovery-image, else that variable, else SYNTHETIC_IMAGE (as preflight resolves it, with its default made synthetic).
+set -euo pipefail; shopt -s inherit_errexit
+typeset out='' metadata='' run='' image=''
+printf 'preflight-rhov.sh %s\n' "$*" >> "${MOCK_DIR}/calls"
+printf 'preflight-image %s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" >> "${MOCK_DIR}/calls"
+while (($#)); do
+  case "${1}" in
+    (--out) out="${2}";;
+    (--metadata) metadata="${2}";;
+    (--run-id) run="${2}";;
+    (--recovery-image) image="${2}";;
+  esac
+  shift 2
+done
+image="${MOCK_RECORDED_IMAGE:-${image:-${BSOD_DET__GUEST_FS__CTR_IMG:-${SYNTHETIC_IMAGE}}}}"
+jq -n --arg outputDir "$(realpath -m "${out}")" --arg run "${run}" --arg image "${image}" '{schema: 2, runId: $run,
+  outputDir: $outputDir, namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic",
+  domain: "synthetic-ns_synthetic-vm", node: "synthetic-node", guestPvc: "synthetic-pvc", diskTarget: "vda",
+  memoryDumpPvc: "synthetic-memdump-pvc", recoveryImage: $image, recoveryImageContract: "bash+guestfish-v2"}' > "${metadata}"
+EOF
   chmod +x "${MOCK_BIN}/timeout" "${MOCK_BIN}/python3" "${MOCK_BIN}/recovery/oc" "${MOCK_BIN}/recovery/virtctl" \
     "${MOCK_BIN}/export/oc" "${MOCK_BIN}/export/virtctl" "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" \
     "${MOCK_BIN}/arm/bridge" "${MOCK_BIN}/arm/python3" "${MOCK_BIN}/arm/oc" "${MOCK_BIN}/arm/virtctl" "${MOCK_BIN}/real/oc" \
-    "${MOCK_BIN}/real/virtctl"
+    "${MOCK_BIN}/real/virtctl" "${MOCK_DIR}/preflight-records.sh"
   true
 }
 
@@ -272,6 +300,7 @@ done
 scriptDir="${MOCK_DIR}/host"
 cfgArr[ns]=synthetic-ns; cfgArr[vm]=synthetic-vm
 metaArr[launcherPod]=virt-launcher-synthetic; metaArr[guestPvc]=synthetic-pvc; metaArr[memoryDumpPvc]=synthetic-memdump-pvc
+metaArr[recoveryImage]="${SYNTHETIC_IMAGE}"
 runId=synthetic-run; outDir="${MOCK_DIR}/out"; metadataFile="${outDir}/recovery-metadata.json"
 runDir="${MOCK_DIR}/rundir"; mkdir -p "${runDir}"
 stageErrors="${outDir}/stage-errors.jsonl"; pipelineLog="${outDir}/watcher.log"
@@ -342,7 +371,9 @@ MakeWatcherCopy() {
 }
 
 # RunArm DIR PING_STATUS [VAR=VALUE...]: runs DIR/bsod-watcher.sh on synthetic preflight metadata with the arming mocks first on
-# PATH, no inherited BSOD_DET__ setting besides the given ones, and the bridge stand-in exiting with PING_STATUS. A passing ping
+# PATH, no inherited BSOD_DET__ setting besides the given ones, and the bridge stand-in exiting with PING_STATUS. metaImage and
+# metaContract replace the metadata's recoveryImage (default SYNTHETIC_IMAGE) and recoveryImageContract (bash+guestfish-v2);
+# armArgArr holds extra watcher arguments. A passing ping
 # is followed by the event watch, which the mock ends at once, so the watcher always stops before it arms. Its output is printed
 # so that a failing test shows it.
 RunArm() {
@@ -350,14 +381,16 @@ RunArm() {
   typeset pingStatus="${1:?}"; (($#)) && shift
   typeset outDir="${BATS_TMPDIR}/evidence/synthetic-run"
   rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/bridge-env" "${outDir}"
-  jq -n --arg outputDir "$(realpath -m "${outDir}")" '{schema: 2, runId: "synthetic-run", outputDir: $outputDir,
+  jq -n --arg outputDir "$(realpath -m "${outDir}")" --arg image "${metaImage-${SYNTHETIC_IMAGE}}" \
+    --arg contract "${metaContract:-bash+guestfish-v2}" '{schema: 2, runId: "synthetic-run", outputDir: $outputDir,
     namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic", domain: "synthetic-ns_synthetic-vm",
-    node: "synthetic-node", guestPvc: "synthetic-pvc", diskTarget: "vda", memoryDumpPvc: "synthetic-memdump-pvc"}' \
-    > "${BATS_TMPDIR}/metadata.json"
+    node: "synthetic-node", guestPvc: "synthetic-pvc", diskTarget: "vda", memoryDumpPvc: "synthetic-memdump-pvc",
+    recoveryImage: $image, recoveryImageContract: $contract}' > "${BATS_TMPDIR}/metadata.json"
   unset "${!BSOD_DET__@}"
   run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS="${pingStatus}" \
     BSOD_DET__TIMEOUT__ARMED=60 "$@" bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${outDir}" \
-    --metadata "${BATS_TMPDIR}/metadata.json" --run-id synthetic-run --ready-file "${outDir}/watcher-ready"
+    --metadata "${BATS_TMPDIR}/metadata.json" --run-id synthetic-run --ready-file "${outDir}/watcher-ready" \
+    "${armArgArr[@]}"
   printf '%s\n' "${output}"
   true
 }
@@ -465,6 +498,19 @@ AssertBridgePing() {
   grep -q 'guest PVC synthetic-pvc Bound; starting the offline extraction$' "${MOCK_DIR}/out/watcher.log"
   grep -q 'extraction archive guest-fs--crash-info--sda3.tgz is complete$' "${MOCK_DIR}/out/watcher.log"
   grep -q 'waiting for recovery artifacts to stabilize\.\.\.$' "${MOCK_DIR}/out/watcher.log"
+  # The extractor gets exactly the guestfs image preflight probed and recorded.
+  [ "$(<"${MOCK_DIR}/extract-image")" = "${SYNTHETIC_IMAGE}" ]
+}
+
+@test 'watcher recovery: the extractor runs the recorded guestfs image, not another one from the environment' {
+  # PrepareRun refuses a different BSOD_DET__GUEST_FS__CTR_IMG before arming (see the arming tests); this shows that the
+  # extraction itself takes the recorded image even so.
+  rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/extract-image"
+  run env MOCK_EXTRACT_STATUS=0 MOCK_EXTRACT_ARCHIVE=complete MOCK_EXTRACT_SLEEP=0 \
+    BSOD_DET__GUEST_FS__CTR_IMG="registry.test/other@sha256:$(printf '6%.0s' {1..64})" bash "${driver}" recovery StopVMAndRecover
+  printf '%s\n' "${output}"
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(<"${MOCK_DIR}/extract-image")" = "${SYNTHETIC_IMAGE}" ]
 }
 
 # AssertRecoveryFailed STATUS MESSAGE: the watcher exited with STATUS 1 without the stabilization pause, recorded MESSAGE as its
@@ -591,6 +637,124 @@ AssertRecoveryFailed() {
   AssertStoppedBeforeArming 'event watcher exited before arming'
   AssertBridgePing "${dir}"
   [ "$(grep -c '^oc --request-timeout=60s get events ' "${MOCK_DIR}/calls")" -eq 1 ]
+}
+
+@test 'watcher arming: the recorded guestfs image must be pinned, current and the only one given, or the watcher stops first' {
+  typeset dir="${BATS_TMPDIR}/image/src/scripts/host" outDir="${BATS_TMPDIR}/evidence/synthetic-run" item='' message=''
+  typeset other=''; other="registry.test/other@sha256:$(printf '7%.0s' {1..64})"
+  MakeWatcherCopy "${dir}" bridge
+  # <metadata field=value, BSOD_DET__ variable=value or --recovery-image=value>|<error after "bsod-watcher: ERROR: ">
+  typeset -a caseArr=(
+    "metaContract=bash+guestfish-v1|preflight metadata ${BATS_TMPDIR}/metadata.json has recoveryImageContract bash+guestfish-v1, not bash+guestfish-v2"
+    "metaImage=registry.test/guestfs:synthetic|preflight metadata .recoveryImage is not digest-pinned: registry.test/guestfs:synthetic"
+    "metaImage=|missing or invalid \`.recoveryImage\` in preflight metadata"
+    "BSOD_DET__GUEST_FS__CTR_IMG=${other}|BSOD_DET__GUEST_FS__CTR_IMG ${other} differs from the guestfs image preflight probed: ${SYNTHETIC_IMAGE}"
+    "--recovery-image=${other}|--recovery-image ${other} differs from the guestfs image preflight probed: ${SYNTHETIC_IMAGE}"
+    "BSOD_DET__GUESTFS__NTFS_IMAGE=${other}|BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read"
+    "BSOD_DET__RECOVERY__IMAGE=${other}|BSOD_DET__RECOVERY__IMAGE is no longer read"
+    "BSOD_DET__GUEST_FS__CTR_IMG=registry.test/guestfs:latest|the guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): registry.test/guestfs:latest"
+    "--recovery-image=registry.test/guestfs:latest|the guestfs image must be digest-pinned (IMAGE[:TAG]@sha256:<64 hex digits>): registry.test/guestfs:latest"
+  )
+  for item in "${caseArr[@]}"; do
+    echo "case: ${item%%|*}"
+    message="${item#*|}"; item="${item%%|*}"
+    armArgArr=()
+    case "${item}" in
+      (metaContract=*) metaContract="${item#*=}" RunArm "${dir}" 0;;
+      (metaImage=*) metaImage="${item#*=}" RunArm "${dir}" 0;;
+      (--recovery-image=*) armArgArr=(--recovery-image "${item#*=}"); RunArm "${dir}" 0;;
+      (*) RunArm "${dir}" 0 "${item}";;
+    esac
+    [ "${status}" -eq 1 ]
+    grep -qF "bsod-watcher: ERROR: ${message}" <<<"${output}"
+    # Stopped while reading the run: no ping, event watch or other mocked call, and no run file written.
+    [ ! -e "${MOCK_DIR}/calls" ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -e "${outDir}" ]
+  done
+  # The same image given again, or an empty legacy setting, is accepted: the watcher goes on to ping and the event watch.
+  for item in "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE}" "--recovery-image=${SYNTHETIC_IMAGE}" BSOD_DET__GUESTFS__NTFS_IMAGE=; do
+    echo "case: ${item}"
+    armArgArr=()
+    if [[ "${item}" == --* ]]; then armArgArr=(--recovery-image "${item#*=}"); RunArm "${dir}" 0; else RunArm "${dir}" 0 "${item}"; fi
+    AssertStoppedBeforeArming 'event watcher exited before arming'
+  done
+  armArgArr=()
+}
+
+@test 'watcher startup: retired, unpinned or conflicting image settings stop a standalone watcher before preflight' {
+  typeset dir="${BATS_TMPDIR}/standalone/src/scripts/host" item='' other=''
+  other="registry.test/other@sha256:$(printf '8%.0s' {1..64})"
+  MakeWatcherCopy "${dir}" bridge
+  # <NAME=value...> [-- watcher arguments]|<error after "bsod-watcher: ERROR: ">
+  typeset -a caseArr=(
+    "BSOD_DET__RECOVERY__IMAGE=${other}|BSOD_DET__RECOVERY__IMAGE is no longer read"
+    "BSOD_DET__GUESTFS__NTFS_IMAGE=${other}|BSOD_DET__GUESTFS__NTFS_IMAGE is no longer read"
+    'BSOD_DET__GUEST_FS__CTR_IMG=registry.test/guestfs|the guestfs image must be digest-pinned'
+    "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE} -- --recovery-image ${other}|--recovery-image ${other} differs from BSOD_DET__GUEST_FS__CTR_IMG ${SYNTHETIC_IMAGE}"
+  )
+  typeset -a envArr=() argArr=()
+  for item in "${caseArr[@]}"; do
+    echo "case: ${item%%|*}"
+    read -ra envArr <<<"${item%%|*}"; argArr=()
+    if [[ " ${envArr[*]} " == *' -- '* ]]; then
+      argArr=("${envArr[@]:2}"); envArr=("${envArr[0]}")
+    fi
+    rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${BATS_TMPDIR}/evidence"
+    unset "${!BSOD_DET__@}"
+    # Without --metadata the watcher would create a run directory under --out and run preflight (a stand-in that must not run).
+    run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" BSOD_DET__TIMEOUT__ARMED=60 "${envArr[@]}" \
+      bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${BATS_TMPDIR}/evidence" "${argArr[@]}"
+    printf '%s\n' "${output}"
+    [ "${status}" -eq 1 ]
+    grep -qF "bsod-watcher: ERROR: ${item#*|}" <<<"${output}"
+    AssertNoMockCalls
+    [ ! -e "${BATS_TMPDIR}/evidence" ]
+  done
+}
+
+@test 'watcher startup: a standalone watcher hands its guestfs image to its own preflight and arms only on the recorded one' {
+  typeset dir="${BATS_TMPDIR}/own-preflight/src/scripts/host" item='' other=''
+  other="registry.test/other@sha256:$(printf '9%.0s' {1..64})"
+  MakeWatcherCopy "${dir}" bridge
+  cp "${MOCK_DIR}/preflight-records.sh" "${dir}/preflight-rhov.sh"
+  # <how the image is given>|<forwarded --recovery-image (none: no option)>|<image preflight inherits>
+  for item in "flag|${SYNTHETIC_IMAGE}|<unset>" "env|none|${SYNTHETIC_IMAGE}" "both|${SYNTHETIC_IMAGE}|${SYNTHETIC_IMAGE}"; do
+    echo "case: ${item}"
+    rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${BATS_TMPDIR}/evidence"
+    mkdir "${BATS_TMPDIR}/evidence"
+    typeset -a envArr=() argArr=()
+    [[ "${item%%|*}" == env ]] || argArr=(--recovery-image "${SYNTHETIC_IMAGE}")
+    [[ "${item%%|*}" == flag ]] || envArr=(BSOD_DET__GUEST_FS__CTR_IMG="${SYNTHETIC_IMAGE}")
+    unset "${!BSOD_DET__@}"
+    run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS=0 BSOD_DET__TIMEOUT__ARMED=60 \
+      "${envArr[@]}" bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${BATS_TMPDIR}/evidence" \
+      --run-id synthetic-run "${argArr[@]}"
+    printf '%s\n' "${output}"
+    # Preflight ran once with the image as given, and the watcher accepted what it recorded: it pinged and started the event
+    #   watch, which the mock ends at once, so it stops just before arming.
+    item="${item#*|}"
+    [ "$(grep -c '^preflight-rhov\.sh ' "${MOCK_DIR}/calls")" -eq 1 ]
+    if [[ "${item%%|*}" == none ]]; then
+      if grep -q -- '--recovery-image' "${MOCK_DIR}/calls"; then false; fi
+    else
+      grep -qF -- "--recovery-image ${item%%|*}" <<<"$(grep '^preflight-rhov\.sh ' "${MOCK_DIR}/calls")"
+    fi
+    grep -qxF "preflight-image ${item#*|}" "${MOCK_DIR}/calls"
+    [ "$(jq -r .recoveryImage "${BATS_TMPDIR}/evidence/synthetic-run/recovery-metadata.json")" = "${SYNTHETIC_IMAGE}" ]
+    AssertStoppedBeforeArming 'event watcher exited before arming'
+  done
+  # A recorded image other than the one given stops the watcher before its first ping.
+  rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${BATS_TMPDIR}/evidence"
+  mkdir "${BATS_TMPDIR}/evidence"
+  unset "${!BSOD_DET__@}"
+  run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" MOCK_PING_STATUS=0 BSOD_DET__TIMEOUT__ARMED=60 \
+    MOCK_RECORDED_IMAGE="${other}" \
+    bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${BATS_TMPDIR}/evidence" --run-id synthetic-run \
+    --recovery-image "${SYNTHETIC_IMAGE}"
+  printf '%s\n' "${output}"
+  [ "${status}" -eq 1 ]
+  grep -qF "bsod-watcher: ERROR: --recovery-image ${SYNTHETIC_IMAGE} differs from the guestfs image preflight probed: ${other}" <<<"${output}"
+  if grep -E '^bridge |get events' "${MOCK_DIR}/calls"; then false; fi
+  [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -e "${BATS_TMPDIR}/evidence/synthetic-run/watcher-ready" ]
 }
 
 @test 'watcher arming: a failed bridge--host-guest.py ping stops the watcher before the event watch' {

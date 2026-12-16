@@ -24,12 +24,14 @@ TARGET = {'ns': 'bsod-test', 'vmName': 'win-test-vm'}
 TARGET_NAME = 'bsod-test/win-test-vm'
 FAKE_PID = 424242
 RUN_ID = f'20261210T000000Z-watch-{FAKE_PID}-1234'
-PINNED_IMAGE = 'quay.io/example/recovery:latest@sha256:' + '0' * 64
+PINNED_IMAGE = 'quay.io/example/guestfs:latest@sha256:' + '0' * 64
 # Inherited settings the runner would read; none of them may reach it.
 AMBIENT_BSOD_ENV = {
     'BSOD_DET__SNAPSHOT__CLASS': 'ambient-snapclass', 'BSOD_DET__CONFIRM_TARGET': 'yes',
     'BSOD_DET__GUEST_AGENT__BIN': '/ambient/agent', 'BSOD_EVIDENCE_VOLUME_KIND': 'csi',
     'BSOD_DET__ARMED__TIMEOUT': '1', 'BSOD_DET__NAMESPACE': 'ambient-ns',
+    'BSOD_DET__GUEST_FS__CTR_IMG': 'quay.io/ambient/guestfs@sha256:' + 'a' * 64,
+    'BSOD_DET__RECOVERY__IMAGE': 'quay.io/ambient/recovery@sha256:' + 'b' * 64,
 }
 # Inherited settings that would make bash run or change code at startup; none of them may reach the runner.
 AMBIENT_SHELL_ENV = {
@@ -143,6 +145,9 @@ def test_FxtBSODdet_RefusesUnknownSettingsBeforeAnyStart(fxtBSODdet, fxtOptedIn)
     fake = FakeRunner()
     with pytest.raises(TypeError):
         StartWatch(fxtBSODdet, fake, fxtOptedIn, extraArgs=['--interval', '1'])
+    # The former recoveryImage setting is gone (guestFsImage replaced it), so it is refused rather than ignored.
+    with pytest.raises(TypeError):
+        StartWatch(fxtBSODdet, fake, fxtOptedIn, recoveryImage=PINNED_IMAGE)
     assert fake.calls == []
 
 
@@ -154,7 +159,7 @@ def test_RunnerContract_TheFixedEntryPointTakesTheFixtureArgumentsAndSettings():
     assert BSODdet.RUNNER_ARGS == ('--mode', 'watch')
     assert '    bsod-runner.sh [--mode watch]\n' in runner
     for name in ('BSOD_DET__NAMESPACE', 'BSOD_DET__VM__NAME', 'BSOD_DET__ARMED__TIMEOUT', 'BSOD_DET__EVIDENCE__DIR',
-                 'BSOD_DET__RECOVERY__IMAGE'):
+                 'BSOD_DET__GUEST_FS__CTR_IMG'):
         assert f'    {name}' in runner or f', {name}' in runner, name
         assert f'"${{{name}:-' in runner, name
     assert BSODdet.WATCH_TARGET_ENV not in runner
@@ -224,10 +229,10 @@ def test_Watch_RefusesATargetThatIsNotTwoDnsLabels(fxtBSODdet, fxtOptedIn, monke
     pytest.param('evidenceDir', 'symlink', 'evidenceDir', id='evidence-symlink'),
     pytest.param('evidenceDir', 'read-only', 'evidenceDir', id='evidence-not-writable'),
     pytest.param('evidenceDir', b'/bytes/path', 'evidenceDir', id='evidence-bytes'),
-    pytest.param('recoveryImage', 'quay.io/example/recovery:latest', 'recoveryImage', id='image-unpinned'),
-    pytest.param('recoveryImage', 'quay.io/example/recovery@sha256:abc', 'recoveryImage', id='image-short-digest'),
-    pytest.param('recoveryImage', 'quay.io/x y@sha256:' + '0' * 64, 'recoveryImage', id='image-space'),
-    pytest.param('recoveryImage', 'quay.io/x\x00y@sha256:' + '0' * 64, 'recoveryImage', id='image-control-char'),
+    pytest.param('guestFsImage', 'quay.io/example/guestfs:latest', 'guestFsImage', id='image-unpinned'),
+    pytest.param('guestFsImage', 'quay.io/example/guestfs@sha256:abc', 'guestFsImage', id='image-short-digest'),
+    pytest.param('guestFsImage', 'quay.io/x y@sha256:' + '0' * 64, 'guestFsImage', id='image-space'),
+    pytest.param('guestFsImage', 'quay.io/x\x00y@sha256:' + '0' * 64, 'guestFsImage', id='image-control-char'),
 ])
 def test_Watch_RefusesAnUnboundedOrInvalidSettingBeforeAnyStart(fxtBSODdet, fxtOptedIn, tmp_path, field, value,
                                                                 message):
@@ -249,8 +254,8 @@ def test_Watch_RefusesAnUnboundedOrInvalidSettingBeforeAnyStart(fxtBSODdet, fxtO
 
 @pytest.mark.parametrize(('overrides', 'imageEnv', 'waitBound'), [
     pytest.param({}, {}, 3600 + BSODdet.RUNNER_OVERHEAD_SEC, id='defaults'),
-    pytest.param({'armedTimeoutSec': 900, 'timeoutSec': 1200, 'recoveryImage': PINNED_IMAGE},
-                 {'BSOD_DET__RECOVERY__IMAGE': PINNED_IMAGE}, 1200, id='explicit'),
+    pytest.param({'armedTimeoutSec': 900, 'timeoutSec': 1200, 'guestFsImage': PINNED_IMAGE},
+                 {'BSOD_DET__GUEST_FS__CTR_IMG': PINNED_IMAGE}, 1200, id='explicit'),
 ])
 def test_Watch_StartsOnlyTheFixedRunnerWithExactlyTheTargetSettings(fxtBSODdet, fxtOptedIn, overrides, imageEnv,
                                                                     waitBound):
@@ -401,7 +406,7 @@ def test_CfgBSODdet_DefaultsCarryNoOptionEnvironmentOrKubeconfigSetting():
     # Only the target, the evidence directory and bounded deadlines can be configured, and none has a discovered
     #   default: there is no watcher-option, extra-environment, kubeconfig or install-path setting.
     assert {field.name: field.default for field in dataclasses.fields(BSODdet.CfgBSODdet)} == {
-        'ns': '', 'vmName': '', 'evidenceDir': '', 'armedTimeoutSec': 3600, 'timeoutSec': None, 'recoveryImage': '',
+        'ns': '', 'vmName': '', 'evidenceDir': '', 'armedTimeoutSec': 3600, 'timeoutSec': None, 'guestFsImage': '',
     }
 
 

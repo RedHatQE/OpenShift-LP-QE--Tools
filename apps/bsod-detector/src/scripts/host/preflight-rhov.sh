@@ -19,13 +19,16 @@ typeset srcDir=''; srcDir="$(dirname -- "${BASH_SOURCE[0]}")"
 typeset scrName="${BASH_SOURCE[0]##*/}"
 typeset appDir="${srcDir}/../../.."
 # All configuration: environment defaults overridden by the flags in flagArr; paths are canonicalized in place once validated.
+# recoveryImage is the run's one guestfs image: --recovery-image, else BSOD_DET__GUEST_FS__CTR_IMG, else (resolved in the
+# local-inputs phase) the pinned default in src/data/guestfs-image.json. The probe below checks it, the metadata records it
+# and bsod-watcher.sh hands exactly it to the offline extractor.
 # BSOD_DET__VALIDATE__CRASH_SETTINGS overrides the read-only guest validator path.
 # BSOD_DET__CONFIGURE__DUMPS is a deprecated alias kept for existing callers; it must name a copy of
 # validate-crash-settings.ps1 (any other file name is refused before anything runs, and the output
 # must come from that validator). There is no fallback to the former configuration script.
 typeset -A cfgArr=(
     [ns]='' [vm]='' [outDir]='' [metadataFile]='' [runId]='' [diskTarget]=''
-    [snapClass]="${BSOD_DET__SNAPSHOT__CLASS:-}" [recoveryImage]="${BSOD_DET__RECOVERY__IMAGE:-}"
+    [snapClass]="${BSOD_DET__SNAPSHOT__CLASS:-}" [recoveryImage]="${BSOD_DET__GUEST_FS__CTR_IMG:-}"
     [memoryPvc]="${BSOD_DET__MEMORY__DUMP_PVC:-}" [evidenceRoot]="${BSOD_DET__EVIDENCE__MOUNT:-}"
     [evidenceKind]="${BSOD_EVIDENCE_VOLUME_KIND:-}" [evidenceId]="${BSOD_DET__EVIDENCE__STORAGE_ID:-}"
     [evidenceSize]="${BSOD_DET__EVIDENCE__STORAGE_SIZE:-200Gi}" [minFreeGiB]="${BSOD_DET__EVIDENCE__MIN_FREE_GIB:-20}"
@@ -42,6 +45,8 @@ typeset -A flagArr=(
 # Validated facts for the metadata document, keyed by metadata field name; every value is a string.
 typeset -A metaArr=()
 typeset phase=args probePod='' temporaryDir='' evidenceMount='' mountJson='' mountFs='' key='' item='' verb='' resource=''
+# A digest-pinned image reference, the form bsod-runner.sh, bsod-watcher.sh and the extractor accept too.
+typeset guestFsImageRe='^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}$'
 typeset -i isProbeCreated=0 isTestMode=0 isEvidencePvcRequired=0 isPingOk=0 i=0 waitSec=120 pingTries=5
 
 function Die () {
@@ -150,7 +155,7 @@ trap 'exit 143' TERM
 while (($#)); do
     case "${1}" in
       (-h|--help)
-        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda]"
+        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS [--recovery-image IMAGE@sha256:DIGEST] --memory-dump-pvc PVC [--disk-target vda]"
         exit 0
         ;;
       (*)
@@ -161,6 +166,11 @@ while (($#)); do
 done
 [[ -z "${BSOD_DET__GUEST_AGENT__BIN:-}" ]] ||
     Die 'BSOD_DET__GUEST_AGENT__BIN is not supported: every guest call uses bridge--host-guest.py; unset it'
+# Retired image settings are refused rather than ignored: one guestfs image serves the probe and the offline extraction.
+for item in BSOD_DET__RECOVERY__IMAGE BSOD_DET__GUESTFS__NTFS_IMAGE; do
+    [[ -z "${!item:-}" ]] ||
+        Die "${item} is no longer read: the probe and the offline extraction use one guestfs image; unset it (BSOD_DET__GUEST_FS__CTR_IMG selects that image, digest-pinned)"
+done
 
 phase=tools
 for item in oc virtctl jq python3 sha256sum findmnt timeout realpath sync; do command -v "${item}" 1> /dev/null || Die "required local tool '${item}' is not installed"; done
@@ -174,7 +184,7 @@ done
 typeset -a cfgRuleArr=(
     runId           '^[a-zA-Z0-9][a-zA-Z0-9._-]{5,80}$'      "run ID '${cfgArr[runId]}' is invalid"
     snapClass       .                                        'snapshot class is required'
-    recoveryImage   '@sha256:[0-9a-fA-F]{64}$'               "--recovery-image or BSOD_DET__RECOVERY__IMAGE must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, got: ${cfgArr[recoveryImage]:-<empty>}"
+    recoveryImage   "^$|${guestFsImageRe}"                   "--recovery-image or BSOD_DET__GUEST_FS__CTR_IMG must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, or both unset for the pinned default, got: ${cfgArr[recoveryImage]}"
     memoryPvc       .                                        'a dedicated KubeVirt memory-dump PVC is required'
     evidenceKind    '^(pvc|network|csi)$'                    'evidence volume kind must explicitly be pvc, network, or csi'
     evidenceId      '^[A-Za-z0-9][A-Za-z0-9._:/-]+$'         'evidence storage ID is required and must be stable'
@@ -185,6 +195,9 @@ for ((i = 0; i < ${#cfgRuleArr[@]}; i += 3)); do
     [[ "${cfgArr[${cfgRuleArr[i]}]}" =~ ${cfgRuleArr[i + 1]} ]] || Die "${cfgRuleArr[i + 2]}"
 done
 for item in ns:namespace vm:VM snapClass:snapshot-class memoryPvc:memory-dump-PVC; do ValidName "${cfgArr[${item%%:*}]}" "${item#*:}"; done
+# bsod-watcher.sh refuses a BSOD_DET__GUEST_FS__CTR_IMG that differs from the recorded image, so refuse it here first.
+[[ -z "${BSOD_DET__GUEST_FS__CTR_IMG:-}" || "${cfgArr[recoveryImage]}" == "${BSOD_DET__GUEST_FS__CTR_IMG}" ]] ||
+    Die "--recovery-image ${cfgArr[recoveryImage]} differs from BSOD_DET__GUEST_FS__CTR_IMG ${BSOD_DET__GUEST_FS__CTR_IMG}: the probe and the offline extraction use one image; give one of them or the same value"
 [[ -n "${BSOD_DET__CONFIGURE__DUMPS:-}" && -z "${BSOD_DET__VALIDATE__CRASH_SETTINGS:-}" ]] && : 'preflight-rhov: WARN: BSOD_DET__CONFIGURE__DUMPS is deprecated; set BSOD_DET__VALIDATE__CRASH_SETTINGS instead'
 
 phase=local-inputs
@@ -203,6 +216,12 @@ done
 [[ -n "${cfgArr[crashControlFile]}" ]] || cfgArr[crashControlFile]="$(FindFile crash-control.json)"
 [[ -r "${cfgArr[validatorScript]}" && -r "${cfgArr[crashControlFile]}" ]] || Die 'guest validation inputs are missing'
 typeset reliabilityPy=''; reliabilityPy="$(FindFile reliability.py)"
+# Without an explicit image, the pinned default the extractor falls back to as well.
+if [[ -z "${cfgArr[recoveryImage]}" ]]; then
+    typeset guestFsImageFile=''; guestFsImageFile="$(FindFile guestfs-image.json)"
+    cfgArr[recoveryImage]="$(jq -er '.image | strings' "${guestFsImageFile}")" || Die "cannot read the default guestfs image from ${guestFsImageFile}"
+    [[ "${cfgArr[recoveryImage]}" =~ ${guestFsImageRe} ]] || Die "the default guestfs image in ${guestFsImageFile} is not digest-pinned: ${cfgArr[recoveryImage]}"
+fi
 # Every guest call is a fixed read-only command (agent ping, crash-settings validation, guest paths, pre-crash dump
 # inventory) sent through bridge--host-guest.py, which targets only the exported Pod and <ns>_<vm> domain. Its psfile
 # adds no execution-policy override, so a guest policy that blocks the validator stops the run.
@@ -326,8 +345,8 @@ for item in "${permArr[@]}"; do
 done
 
 phase=recovery-image
-# Probe pod verifies the recovery image has bash + guestfish before watcher is armed. It is marked for
-# cleanup before the apply, so a pod created by an apply that still reports failure is deleted too.
+# Probe pod verifies the guestfs image the offline extraction runs has bash + guestfish before watcher is armed. It is marked
+# for cleanup before the apply, so a pod created by an apply that still reports failure is deleted too.
 probePod="bsod-probe-$(printf '%s' "${cfgArr[runId],,}" | tr -cd 'a-z0-9-' | cut -c1-35)-$$"
 isProbeCreated=1
 jq -n --arg name "${probePod}" --arg ns "${cfgArr[ns]}" --arg image "${cfgArr[recoveryImage]}" \
@@ -380,6 +399,8 @@ inventory="$(jq -cse 'select(length == 1) | .[0] | if . == null then [] else . e
 phase=metadata
 # Schema version 2: defines all fields expected by bsod-watcher.sh and extract--guest-os--crash-info.sh.
 # String fields come from metaArr through $ARGS.named; jq refuses to write a document with a missing top-level field.
+# recoveryImageContract bash+guestfish-v2: recoveryImage is the probed image that the offline extraction runs (v1 recorded
+# only the probed image; bsod-watcher.sh refuses it).
 metaArr+=([runId]="${cfgArr[runId]}" [outputDir]="${cfgArr[outDir]}" [namespace]="${cfgArr[ns]}" [vm]="${cfgArr[vm]}"
     [memoryDumpPvc]="${cfgArr[memoryPvc]}" [snapshotClass]="${cfgArr[snapClass]}" [recoveryImage]="${cfgArr[recoveryImage]}"
     [mountKind]="${cfgArr[evidenceKind]}" [mountId]="${cfgArr[evidenceId]}")
@@ -391,7 +412,7 @@ jq -ne "${metaArgArr[@]}" --argjson armedEpoch "${armedEpoch}" --argjson invento
   --argjson evidenceMount "${evidenceMount}" \
   '$ARGS.named | {schema:2,runId,outputDir,namespace,vm,launcherPod,domain,node,
     guestPvc,diskName,diskTarget,memoryDumpPvc,snapshotClass,storageClass,storageProvisioner,
-    storageSize,volumeMode,recoveryImage,recoveryImageContract:"bash+guestfish-v1",
+    storageSize,volumeMode,recoveryImage,recoveryImageContract:"bash+guestfish-v2",
     armedEpoch,preCrashInventory:.inventory,
     evidenceMount:(.evidenceMount + {kind:.mountKind,id:.mountId})} | select(all(.[]; . != null))' > "${temporary}" || { rm -f "${temporary}"; Die 'metadata document is incomplete'; }
 chmod 0600 "${temporary}"; mv -f "${temporary}" "${cfgArr[metadataFile]}"

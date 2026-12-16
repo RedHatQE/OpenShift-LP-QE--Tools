@@ -10,6 +10,7 @@ copy elsewhere has to be kept in sync by hand. Paths are relative to `apps/bsod-
 | `bugcheck-codes.json` | Bug-check (stop) code -> name and description | Stop-code name reference; non-null `relatedBugCheck` values in `host-signals.json` must resolve in it |
 | `crash-control.json` | Desired `CrashControl` registry values, values that must be absent, dump types, page-file location | Desired guest crash-dump policy, checked read-only by `src/scripts/guest/validate-crash-settings.ps1`, which `src/scripts/host/preflight-rhov.sh` runs with it |
 | `event-sources.json` | Crash-relevant Windows event log entries | Reference data only; not read at run time |
+| `guestfs-image.json` | The pinned default guestfs image and where its digest comes from | Read by `src/scripts/host/preflight-rhov.sh` (image to probe and record) and `src/scripts/host/extract--guest-os--crash-info.sh` (default when run on its own) |
 | `host-signals.json` | Host-side kernel-log patterns and Hyper-V enlightenments | Read by `src/scripts/host/collect-host-signals.sh` (host only) |
 
 The golden-image configuration script `src/scripts/guest/configure--OS.ps1` reads none of these files, and neither
@@ -61,6 +62,23 @@ boot markers (6009, 12, 13), Kernel-Power (41), WER buckets (Application/1001
 including LiveKernelEvent), WHEA (18), and Kernel-LiveDump (System/1).
 - **Consumers:** none in the active scripts; kept as reference for manual
   EventLog analysis (BugCheck, LiveKernelEvent, dirty shutdown).
+
+### `guestfs-image.json`
+The default guestfs image of a run, pinned by digest: preflight's probe Pod checks it for `bash` and `guestfish`, the
+metadata records it as `recoveryImage`, and `bsod-watcher.sh` hands that recorded image to the offline extractor, which
+runs it with `virtctl guestfs --image`. A digest-pinned `BSOD_DET__GUEST_FS__CTR_IMG` replaces it for a run.
+- `image`: `source.repository@source.digest`, the only field the scripts read.
+- `source`: the repository, the tag the digest was taken from (`20261112_5c3989e66e`), the digest, its media type (an
+  OCI image index) and its platforms. The digest is the one the registry reports for that tag. It was verified on
+  2026-12-16 in two ways: the `manifest_digest` of the tag in the public Quay API
+  (`https://quay.io/api/v1/repository/kubevirt/libguestfs-tools/tag/?specificTag=20261112_5c3989e66e`), and the
+  SHA-256 of the raw manifest the registry serves for the tag, over verified TLS. The amd64 image's configuration names
+  user 1001.
+- To move to another image, read the new tag's digest from the registry and update `image`, `source.tag` and
+  `source.digest` together; `test/test-json-validation.bats` checks that `image` is the repository at that digest. Then
+  replace the old digest and tag wherever they are quoted: the READMEs and the tests that pin the exact default
+  (`test/test-rhov-reliability.bats`, `test/test_recovery.py`, `test/test_guestfs_lifecycle.py`); search for the old
+  digest to find them.
 
 ### `host-signals.json`
 Linux/KVM **host-side** crash-correlation signals invisible from inside the guest: kernel-log patterns (e.g. Intel
