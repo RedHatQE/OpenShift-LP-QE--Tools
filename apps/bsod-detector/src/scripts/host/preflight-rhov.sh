@@ -115,6 +115,8 @@ function AwaitPhase () {
 # In namespace cfgArr[ns], only a PVC reported NotFound is created (Filesystem, ReadWriteOnce, given storage class and size)
 # and must bind within waitSec seconds; other read errors fail. The PVC must then be Bound and in Filesystem volume mode.
 # WaitForFirstConsumer storage classes are handled by creating a temporary consumer Pod to trigger binding.
+# An existing Pending PVC with a WaitForFirstConsumer storage class also gets a consumer (e.g. a previous run created
+# the PVC but the consumer Pod was denied before the PVC could bind); already Bound PVCs are left unchanged.
 function EnsurePVC () {
     typeset label="${1:?}"; (($#)) && shift
     typeset pvc="${1:?}"; (($#)) && shift
@@ -144,6 +146,22 @@ function EnsurePVC () {
         [[ "${bindState}" == Done ]] || Die "${label} PVC ${pvc} failed to bind within ${waitSec} seconds"
         pvcJson="$(oc --request-timeout=30s get pvc "${pvc}" -n "${cfgArr[ns]}" -o json)" || Die "cannot read ${label} PVC ${cfgArr[ns]}/${pvc}"
     }
+    # An existing Pending PVC with a WaitForFirstConsumer storage class needs a consumer to trigger binding
+    # (e.g. a previous run created it but the consumer Pod was denied before it could bind).
+    if jq -e '.status.phase == "Pending"' <<<"${pvcJson}" 1>/dev/null 2>&1; then
+        bindingMode="$(oc --request-timeout=30s get storageclass "${storageClass}" -o jsonpath='{.volumeBindingMode}' 2>/dev/null || true)"
+        if [[ "${bindingMode}" == WaitForFirstConsumer ]]; then
+            typeset bindConsumer="bsod-bind-${pvc}-$$"
+            bindConsumer="${bindConsumer:0:63}"; bindConsumer="${bindConsumer%-}"
+            jq -n --arg name "${bindConsumer}" --arg ns "${cfgArr[ns]}" --arg pvc "${pvc}" \
+              '{apiVersion:"v1",kind:"Pod",metadata:{name:$name,namespace:$ns},spec:{restartPolicy:"Never",terminationGracePeriodSeconds:0,containers:[{name:"bind",image:"registry.access.redhat.com/ubi9/ubi-minimal:latest",command:["sleep","5"],volumeMounts:[{name:"vol",mountPath:"/mnt"}]}],volumes:[{name:"vol",persistentVolumeClaim:{claimName:$pvc}}]}}' |
+              oc --request-timeout=30s apply -f - 1> /dev/null || Die "failed to create bind consumer Pod for ${label} PVC ${pvc}"
+            AwaitPhase bindState pvc "${pvc}" Bound '' 5
+            oc --request-timeout=30s delete pod "${bindConsumer}" -n "${cfgArr[ns]}" --ignore-not-found --wait=false 1>/dev/null 2>&1 || true
+            [[ "${bindState}" == Done ]] || Die "${label} PVC ${pvc} failed to bind within ${waitSec} seconds"
+            pvcJson="$(oc --request-timeout=30s get pvc "${pvc}" -n "${cfgArr[ns]}" -o json)" || Die "cannot read ${label} PVC ${cfgArr[ns]}/${pvc}"
+        fi
+    fi
     jq -e '.status.phase == "Bound" and (.spec.volumeMode // "Filesystem") == "Filesystem"' <<<"${pvcJson}" 1> /dev/null || Die "${label} PVC must be Bound and Filesystem mode"
     true
 }
