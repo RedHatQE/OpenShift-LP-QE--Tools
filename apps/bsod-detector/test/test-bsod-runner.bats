@@ -72,7 +72,8 @@ case "$1 ${2:-}" in
       case "$(jq -r .execute <<< "$qmp")" in
         guest-ping) echo '{"return":{}}'; exit 0 ;;
         guest-file-open) echo '{"return":1000}'; exit 0 ;;
-        guest-file-write) echo '{"return":{"count":1,"eof":false}}'; exit 0 ;;
+        # A write acknowledges exactly the bytes of its chunk, as the agent does (the bridge refuses anything else).
+        guest-file-write) printf '{"return":{"count":%d,"eof":false}}\n' "$(jq -r '.arguments."buf-b64"' <<< "$qmp" | base64 -d | wc -c)"; exit 0 ;;
         guest-file-close) echo '{"return":{}}'; exit 0 ;;
         guest-exec)
           case "$(jq -c .arguments <<< "$qmp")" in

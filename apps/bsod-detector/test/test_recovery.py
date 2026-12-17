@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -178,7 +179,7 @@ elif args[0] == 'exec':
                 print('/dev/sda1: vfat\n/dev/sda2: ntfs\n/dev/sda3: ntfs\n/dev/sda4: ntfs')
         else:
             part = command[command.index('mount-ro') + 1]
-            if part != '/dev/sda3':
+            if part != '/dev/sda3' and not (part == '/dev/sda2' and scenario.startswith('sda2-')):
                 sys.exit(21)
             for index, arg in enumerate(command):
                 if arg == 'download':
@@ -332,6 +333,58 @@ for destination in sys.argv[2:]:
 '''
 
 
+# A python3 stand-in for the extractor's read-only archive check: it records the arguments of each reliability.py call
+#   (after the script path) in MOCK_ROOT/reliability-calls.jsonl, then runs the real interpreter. With ARCHIVE_CHECK
+#   set, `validate-artifact` is not run: `accept` prints an accepting verdict and exits 0, `reject` prints a rejecting
+#   verdict and exits 1, a number exits with it and prints nothing (a crash or a timeout). For tests of mapping
+#   mechanics, whose archives never hold the Windows set, and of each outcome of the check.
+recordingPython = r'''
+import json, os, sys
+from pathlib import Path
+script = next((index for (index, arg) in enumerate(sys.argv[1:], 1) if arg.endswith('/reliability.py')), None)
+if script is not None:
+    with Path(os.environ['MOCK_ROOT'], 'reliability-calls.jsonl').open('a') as calls:
+        calls.write(json.dumps(sys.argv[script + 1:]) + '\n')
+    outcome = os.environ.get('ARCHIVE_CHECK')
+    if outcome and sys.argv[script + 1:script + 2] == ['validate-artifact']:
+        if outcome == 'accept':
+            print(json.dumps({'ok': True, 'format': 'archive'}))
+            sys.exit(0)
+        if outcome == 'reject':
+            print(json.dumps({'ok': False, 'error': 'invalid-signature', 'format': 'archive[incomplete]'}))
+            sys.exit(1)
+        sys.exit(int(outcome))
+os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+'''
+
+
+def WriteRecordingPython(binDir):
+    '''Install recordingPython as binDir/python3, run by this interpreter.'''
+    python = Path(binDir) / 'python3'
+    python.write_text(f'#!{sys.executable}\n' + recordingPython)
+    python.chmod(0o755)
+
+
+def ReliabilityCalls(root):
+    '''The recorded reliability.py calls (lists of arguments after the script), in order.'''
+    path = Path(root) / 'reliability-calls.jsonl'
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+# The helper's `mv` (the page file copy is renamed to MEMORY.DMP), applied to the helper filesystem stand-in.
+helperMv = r'''
+import json, os, subprocess, sys
+from pathlib import Path
+root = Path(os.environ['MOCK_ROOT'])
+args = sys.argv[1:]
+assert args[:2] == ['-T', '--']
+with (root / 'helper-argv.jsonl').open('a') as calls:
+    calls.write(json.dumps(['mv', *args]) + '\n')
+paths = [str(root / 'helper-fs' / value.lstrip('/')) for value in args[2:]]
+sys.exit(subprocess.run(['/usr/bin/mv', '-T', '--', *paths]).returncode)
+'''
+
+
 helperGuestfish = r'''
 import json, os, sys
 from pathlib import Path
@@ -339,18 +392,36 @@ root = Path(os.environ['MOCK_ROOT'])
 args = sys.argv[1:]
 with (root / 'helper-argv.jsonl').open('a') as calls:
     calls.write(json.dumps(['guestfish', *args]) + '\n')
+scenario = os.environ.get('SCENARIO', '')
+partition = args[args.index('mount-ro') + 1]
 assert args[:2] == ['-ra', '/dev/vda']
-assert args[args.index('mount-ro') + 1] == '/dev/sda3'
+# sda3 holds the complete set; the sda2-* scenarios add an earlier NTFS partition whose set is incomplete or invalid.
+assert partition == '/dev/sda3' or (partition == '/dev/sda2' and scenario.startswith('sda2-'))
 index = args.index('copy-out')
 source, destination = args[index + 1:index + 3]
-assert source in ('/Windows/System32/winevt/Logs/System.evtx', '/Windows/System32/winevt/Logs/Application.evtx')
+assert source in ('/pagefile.sys', '/Windows/System32/winevt/Logs/System.evtx', '/Windows/System32/winevt/Logs/Application.evtx')
 target = root / 'helper-fs' / destination.lstrip('/')
 assert target.is_dir(), 'copy-out destination must exist in helper filesystem'
-scenario = os.environ.get('SCENARIO', '')
 if scenario == 'copy-error' or (scenario == 'system-missing' and source.endswith('System.evtx')) or (scenario == 'partial-batch' and source.endswith('Application.evtx')):
     sys.exit(22)
-(target / Path(source).name).write_bytes((root / 'fixture.evtx').read_bytes())
+if source == '/pagefile.sys' and (scenario == 'pagefile-missing' or (scenario == 'sda2-incomplete' and partition == '/dev/sda2')):
+    sys.exit(22)
+if source == '/pagefile.sys':
+    # Inert synthetic bytes standing in for the raw page file copy (MEMORY.DMP in the archive).
+    content = b'synthetic page file\n' * 64
+elif scenario == 'sda2-rejected' and partition == '/dev/sda2':
+    # A copied EVTX without its signature: the read-only archive check rejects this partition's archive.
+    content = bytes(4096)
+else:
+    content = (root / 'fixture.evtx').read_bytes()
+(target / Path(source).name).write_bytes(content)
 '''
+
+
+# The archive members of a complete extraction (the extractor's fileArr destinations).
+ARCHIVE_MEMBERS = ['MEMORY.DMP', 'Windows/System32/winevt/Logs/Application.evtx',
+                   'Windows/System32/winevt/Logs/System.evtx']
+SYNTHETIC_PAGE_FILE = b'synthetic page file\n' * 64
 
 
 class RecoveryTests(unittest.TestCase):
@@ -371,7 +442,7 @@ class RecoveryTests(unittest.TestCase):
         helperBin = self.root / 'helper-bin'
         helperBin.mkdir()
         (self.root / 'helper-fs').mkdir()
-        for name, body in (('mkdir', helperMkdir), ('guestfish', helperGuestfish)):
+        for name, body in (('mkdir', helperMkdir), ('guestfish', helperGuestfish), ('mv', helperMv)):
             tool = helperBin / name
             tool.write_text(f'#!{sys.executable}\n' + body)
             tool.chmod(0o755)
@@ -429,6 +500,21 @@ class RecoveryTests(unittest.TestCase):
     def VirtctlArgv(self):
         return [event[1]['argv'] for event in self.Lifecycle()
                 if event[0] == 'virtctl' and 'argv' in event[1]]
+
+    def AssertOnlyArchiveChecks(self, count):
+        '''
+        reliability.py ran exactly `count` read-only archive checks (needs WriteRecordingPython), each on a private
+        temporary archive in the output directory that is gone now, and nothing else (no summary).
+        '''
+        calls = ReliabilityCalls(self.root)
+        self.assertEqual([call[:3] for call in calls], [['validate-artifact', '--type', 'archive']] * count)
+        for call in calls:
+            self.assertEqual(call[3:4], ['--path'])
+            temporary = Path(call[4])
+            self.assertEqual(temporary.parent.resolve(), self.out.resolve())
+            self.assertRegex(temporary.name, r'^\.guest-fs--crash-info--sda[0-9]+\.tgz\.[A-Za-z0-9]{6}$')
+            self.assertFalse(temporary.exists())
+        self.assertFalse(list(self.out.glob('.guest-fs--crash-info--*')))
 
     def AssertDeleted(self, waitCount=None, count=1):
         # One blocking delete of the run's helper Pod: the extractor writes no summary, so a summary already in the run
@@ -504,26 +590,29 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(probes), 2)
         self.assertTrue(all('-ra' in call for call in probes))
         self.assertEqual(probes[-1][probes[-1].index('mount-ro') + 1], '/dev/sda3')
-        # The extractor writes a partition archive, not loose files or generated reports.
+        # The extractor writes a partition archive, not loose files or generated reports: the complete set of one
+        #   partition, renamed into place from a private temporary file that is gone now.
         archive = self.out / 'guest-fs--crash-info--sda3.tgz'
         self.assertTrue(archive.is_file())
         self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
         with tarfile.open(archive) as payload:
             names = sorted(entry.name.removeprefix('./') for entry in payload if entry.isfile())
-        self.assertEqual(names, ['Windows/System32/winevt/Logs/Application.evtx',
-                                 'Windows/System32/winevt/Logs/System.evtx'])
+        self.assertEqual(names, ARCHIVE_MEMBERS)
+        self.assertFalse(list(self.out.glob('.guest-fs--crash-info--*')))
         self.assertFalse(list(self.out.rglob('*.evtx')))
         for name in ('events.json', 'checksums.sha256', 'extraction-summary.json'):
             self.assertFalse((self.out / name).exists(), name)
 
-    def test_Extractor_PartialBatchKeepsSystemLog(self):
+    def test_Extractor_PartialBatchIsNotArchived(self):
+        # Application.evtx is not copied: the partition's set is incomplete, so nothing is archived (no tar, no
+        #   archive or temporary file), the extractor still exits 0 and deletes its helper.
         result = self.RunRecovery('partial-batch')
         self.assertEqual(result.returncode, 0, result.stderr)
-        archive = self.out / 'guest-fs--crash-info--sda3.tgz'
-        with tarfile.open(archive) as payload:
-            names = [entry.name.removeprefix('./') for entry in payload if entry.isfile()]
-        self.assertEqual(len(names), 1)
-        self.assertTrue(names[0].endswith('System.evtx'))
+        self.assertFalse(list(self.out.glob('guest-fs--crash-info--*')))
+        self.assertFalse(list(self.out.glob('.guest-fs--crash-info--*')))
+        commands = [call[call.index('--') + 1:] for call in self.Calls() if call[0] == 'exec']
+        self.assertEqual(len([command for command in commands if command[0] == 'bash']), 3)
+        self.assertFalse([command for command in commands if command[0] in ('test', 'tar')])
         self.AssertDeleted()
 
     def test_Extractor_DirectOcPreservesOnlyScopedDeadlines(self):
@@ -553,8 +642,11 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(discovery[discovery.index('--') + 1:],
                          ['guestfish', '--ro', '-a', '/dev/vda', 'run', ':', 'list-filesystems'])
         self.assertLess(rawCalls.index(wait), rawCalls.index(discovery))
-        # No timeout calls (reliability.py write-summary is deferred).
-        self.assertFalse((self.root / 'timeouts.jsonl').exists())
+        # The only timeout bounds the read-only archive check (reliability.py write-summary stays deferred).
+        timeouts = [json.loads(line) for line in (self.root / 'timeouts.jsonl').read_text().splitlines()]
+        self.assertEqual([call[:10] for call in timeouts], [['--foreground', '--signal=TERM', '--kill-after=5', '900',
+                                                             'python3', str(hostDir / 'reliability.py'),
+                                                             'validate-artifact', '--type', 'archive', '--path']])
         cleanup = [call for call in rawCalls if call[:3] == ['-n', 'fixture-ns', 'delete'] or
                    (call[:3] == ['-n', 'fixture-ns', 'wait'] and '--for=delete' in call)]
         self.assertEqual(len(cleanup), 1)
@@ -579,7 +671,7 @@ class RecoveryTests(unittest.TestCase):
         source = recovery.read_text()
         self.assertNotRegex(source, r'\bDie\b')
         messages = re.findall(r'(?:^|\{)[ \t]*: ([\'"])(.*?)\1', source, re.MULTILINE)
-        self.assertEqual(len(messages), 13)
+        self.assertEqual(len(messages), 18)
         for quote, message in messages:
             with self.subTest(message=message):
                 self.assertTrue(message[0].isupper())
@@ -596,6 +688,44 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.AssertDeleted()
+
+    def LoneExtractor(self):
+        '''A copy of the extractor in a directory of its own, without the sibling reliability.py.'''
+        lone = self.root / 'lone'
+        lone.mkdir()
+        script = lone / recovery.name
+        shutil.copy2(recovery, script)
+        return script
+
+    def test_Extractor_MissingArchiveCheckStopsBeforeAnyChange(self):
+        # Without reliability.py next to it the extractor stops after reading its settings, before it creates the
+        #   output directory or makes any oc or virtctl call.
+        self.metadata['outputDir'] = str(self.root / 'not-yet-created')
+        result = self.RunRecovery(script=self.LoneExtractor())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Missing the read-only archive check: ', result.stderr)
+        self.assertEqual((self.Calls(), self.VirtctlArgv()), ([], []))
+        self.assertFalse((self.root / 'not-yet-created').exists())
+
+    def test_Extractor_MissingPython3OrTimeoutStopsBeforeAnyChange(self):
+        # The read-only check needs python3 and timeout: either one missing stops the extractor at its tool check,
+        #   before any file or cluster change. Only the oc and virtctl stand-ins and the other tools are reachable.
+        for missing in ('python3', 'timeout'):
+            with self.subTest(missing=missing):
+                tools = self.root / f'tools-without-{missing}'
+                tools.mkdir()
+                for tool in ('dirname', 'jq', 'python3', 'timeout'):
+                    if tool != missing:
+                        (tools / tool).symlink_to(shutil.which(tool))
+                self.metadata['outputDir'] = str(self.root / f'not-created-{missing}')
+                self.meta.write_text(json.dumps(self.metadata))
+                result = subprocess.run([shutil.which('bash'), str(recovery), '--metadata', str(self.meta)],
+                                        env=dict(self.env, PATH=f'{self.bin}:{tools}'), text=True,
+                                        capture_output=True, check=False, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f'Required tool missing: {missing}', result.stderr)
+                self.assertEqual((self.Calls(), self.VirtctlArgv()), ([], []))
+                self.assertFalse((self.root / f'not-created-{missing}').exists())
 
     def test_Extractor_TakesOutputOnlyFromMetadata(self):
         source = recovery.read_text()
@@ -644,7 +774,7 @@ class RecoveryTests(unittest.TestCase):
         for staleName in ('MEMORY.DMP', 'Minidump', 'guestFS_sda3', 'events.json',
                           'extraction-summary.json', 'checksums.sha256'):
             with self.subTest(staleName=staleName):
-                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndSummaryRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 alias = case.root / 'directory alias'
@@ -657,7 +787,7 @@ class RecoveryTests(unittest.TestCase):
                 result = case.RunRecovery()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn('Pre-existing extraction artifact rejected:', result.stderr)
-                self.assertEqual(len(case.ArchiveContents()), 2)
+                self.assertEqual(len(case.ArchiveContents()), 3)
                 case.AssertDeleted()
                 self.assertTrue(stale.exists())
                 if stale.is_dir():
@@ -1062,7 +1192,6 @@ class RecoveryTests(unittest.TestCase):
         #   ArchiveRecoveryTests covers the statuses of failed Kubernetes steps (wait, delete) and the discovery-error and
         #   copy-error cases. The extractor archives through `tar` and makes no `oc cp` call, so the mock's `oc cp`
         #   scenarios (empty-copy) no longer apply.
-        evtxLogs = ['Windows/System32/winevt/Logs/Application.evtx', 'Windows/System32/winevt/Logs/System.evtx']
         # scenario: (archive members, None for no archive; text on STDERR, if any)
         cases = {
             # guestfish is unavailable at the discovery.
@@ -1071,8 +1200,8 @@ class RecoveryTests(unittest.TestCase):
             'exec-error': (None, 'mock guestfish exec failure'),
             'no-ntfs': (None, None),
             'empty-filesystems': (None, None),
-            # The partition listed before the discovery failed is still searched.
-            'discovery-partial-error': (evtxLogs, 'mock discovery failure'),
+            # The partition listed before the discovery failed is still searched; its set is complete.
+            'discovery-partial-error': (ARCHIVE_MEMBERS, 'mock discovery failure'),
         }
         for (scenario, (members, message)) in cases.items():
             with self.subTest(scenario=scenario):
@@ -1264,16 +1393,11 @@ class ArchiveRecoveryTests(unittest.TestCase):
     Calls = RecoveryTests.Calls
     AssertDeleted = RecoveryTests.AssertDeleted
 
+    AssertOnlyArchiveChecks = RecoveryTests.AssertOnlyArchiveChecks
+
     def setUp(self):
         RecoveryTests.setUp(self)
-        python = self.bin / 'python3'
-        python.write_text(f'#!{sys.executable}\n'
-                          'import os, sys\n'
-                          'from pathlib import Path\n'
-                          'if any(arg.endswith("/reliability.py") for arg in sys.argv[1:]):\n'
-                          '    Path(os.environ["MOCK_ROOT"], "reliability-invoked").touch()\n'
-                          f'os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n')
-        python.chmod(0o755)
+        WriteRecordingPython(self.bin)
 
     def ArchiveContents(self):
         # The extractor writes partition-specific archives: guest-fs--crash-info--<partition>.tgz
@@ -1285,7 +1409,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
             return {member.name.removeprefix('./'): payload.extractfile(member).read()
                     for member in payload.getmembers() if member.isfile()}
 
-    def AssertSummaryBypassed(self, result):
+    def AssertSummaryBypassed(self, result, archiveChecks=1):
+        '''A clean exit, no generated summary or loose output, `archiveChecks` read-only archive checks, one delete.'''
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(list(self.out.rglob('*.evtx')))
         self.assertFalse(list(self.out.glob('guestFS_*')))
@@ -1296,15 +1421,16 @@ class ArchiveRecoveryTests(unittest.TestCase):
                                  'libguestfs-tools-rootdisk')
                 self.assertEqual(call[call.index('-c') + 1], 'libguestfs')
         self.assertFalse((self.out / 'extraction-summary.json').exists())
-        self.assertFalse((self.root / 'reliability-invoked').exists())
+        self.AssertOnlyArchiveChecks(archiveChecks)
         self.AssertDeleted()
 
-    def test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred(self):
+    def test_Extractor_ArchiveContainsOnlyRequestedFilesAndSummaryRemainsDeferred(self):
         result = self.RunRecovery()
         self.AssertSummaryBypassed(result)
         content = self.ArchiveContents()
         expected = {f'Windows/System32/winevt/Logs/{name}.evtx': (self.root / 'fixture.evtx').read_bytes()
                     for name in ('System', 'Application')}
+        expected['MEMORY.DMP'] = SYNTHETIC_PAGE_FILE
         self.assertEqual(content, expected)
 
     def test_Extractor_ExistingSummaryAndStageErrorsAreNotRevalidatedOrModified(self):
@@ -1315,9 +1441,9 @@ class ArchiveRecoveryTests(unittest.TestCase):
         before = {path: path.read_bytes() for path in (summary, stageErrors)}
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((self.root / 'reliability-invoked').exists())
+        self.AssertOnlyArchiveChecks(1)
         self.assertEqual({path: path.read_bytes() for path in before}, before)
-        self.assertEqual(len(self.ArchiveContents()), 2)
+        self.assertEqual(len(self.ArchiveContents()), 3)
         self.AssertDeleted(count=1)
 
     def test_Extractor_DoesNotWriteJsonStubsOrChecksumManifest(self):
@@ -1325,7 +1451,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         (self.out / 'stage-errors.jsonl').write_text('')
         result = self.RunRecovery()
         self.AssertSummaryBypassed(result)
-        self.assertEqual(len(self.ArchiveContents()), 2)
+        self.assertEqual(len(self.ArchiveContents()), 3)
         for name in ('parse-dump-header.json', 'events.json', 'checksums.sha256'):
             self.assertFalse((self.out / name).exists(), name)
         self.assertEqual((self.out / 'extra data.dat').read_bytes(), b'include this file')
@@ -1334,7 +1460,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
     def test_Extractor_PreservesExistingJsonAndChecksumFiles(self):
         for content in ('', '{"ok":true,"totalDumps":0,"dumps":[],"watcher":"preserve"}\n'):
             with self.subTest(parser=content):
-                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndSummaryRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 parser = case.out / 'parse-dump-header.json'
@@ -1354,7 +1480,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
                 self.assertEqual(events.read_text(), 'existing events')
                 self.assertEqual(checksum.stat().st_mode & 0o777, 0o644)
                 self.assertEqual(checksum.read_text(), 'existing checksum')
-                self.assertEqual(len(case.ArchiveContents()), 2)
+                self.assertEqual(len(case.ArchiveContents()), 3)
 
     def test_Extractor_ReplacesExistingArchiveInsteadOfAppending(self):
         # Pre-create an archive with the partition-specific name the extractor uses.
@@ -1364,7 +1490,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         archive.chmod(0o600)
         result = self.RunRecovery()
         self.AssertSummaryBypassed(result)
-        self.assertEqual(len(self.ArchiveContents()), 2)
+        self.assertEqual(len(self.ArchiveContents()), 3)
         replacement = archive.read_bytes()
         self.assertNotEqual(replacement, original)
         payload = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -1381,7 +1507,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         before = {path: path.read_bytes() for path in watched}
         result = self.RunRecovery()
         self.AssertSummaryBypassed(result)
-        self.assertEqual(len(self.ArchiveContents()), 2)
+        self.assertEqual(len(self.ArchiveContents()), 3)
         self.assertEqual({path: path.read_bytes() for path in watched}, before)
 
     def test_Extractor_CreatesTimestampedDirectoryInHelperFilesystem(self):
@@ -1391,7 +1517,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         tests = [call for call in calls if call[0] == 'exec' and call[call.index('--') + 1:][:2] == ['test', '-d']]
         self.assertEqual(len(tests), 1)
         destination = tests[0][-1]
-        self.assertRegex(destination, r'^/tmp/bsod--guest-files--[0-9]+/$')
+        self.assertRegex(destination, r'^/tmp/bsod--guest-files--[0-9]+--sda3/$')
         self.assertFalse(Path(destination).exists())
         self.assertTrue((self.root / 'helper-fs' / destination.lstrip('/')).is_dir())
         helperCalls = [json.loads(line) for line in (self.root / 'helper-argv.jsonl').read_text().splitlines()]
@@ -1403,7 +1529,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertIn(evtxDir, directories)
         self.assertNotIn('.bin', destination)
         copies = [call[call.index('--') + 1:] for call in calls if call[0] == 'exec' and 'bash' in call]
-        # Three bash exec calls: pagefile.sys (fails), System.evtx, Application.evtx.
+        # Three bash exec calls: pagefile.sys (renamed to MEMORY.DMP), System.evtx, Application.evtx.
         self.assertEqual(len(copies), 3)
         evtxCopies = [cmd for cmd in copies if cmd[-2].endswith('.evtx')]
         self.assertEqual(len(evtxCopies), 2)
@@ -1412,7 +1538,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
             self.assertIn('exec -a virt-sh guestfish', command[6])
             self.assertEqual(command[-4], '')
             self.assertEqual(command[-3], '/dev/sda3')
-        self.assertEqual(len(self.ArchiveContents()), 2)
+        self.assertEqual(len(self.ArchiveContents()), 3)
 
     def test_Extractor_GuestfishProbeAndEachCopyAreReadonly(self):
         result = self.RunRecovery()
@@ -1426,8 +1552,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertTrue(all(command[:5] == ['guestfish', '-ra', '/dev/vda', 'set-program', 'virt-sh'] for command in probes))
         helperCalls = [json.loads(line) for line in (self.root / 'helper-argv.jsonl').read_text().splitlines()]
         copies = [command for command in helperCalls if command[0] == 'guestfish']
-        # Two successful EVTX copies; pagefile.sys is also attempted but fails (assert error in mock).
-        self.assertGreaterEqual(len(copies), 2)
+        # The page file and both EVTX logs, each copied read-only.
+        self.assertEqual(len(copies), 3)
         self.assertTrue(all(command[1:3] == ['-ra', '/dev/vda'] and 'mount-ro' in command and command[-1] == 'umount-all'
                             for command in copies))
         tar = [command for command in commands if command[0] == 'tar']
@@ -1435,42 +1561,118 @@ class ArchiveRecoveryTests(unittest.TestCase):
         self.assertEqual(tar[0][1:3], ['zc', '-C'])
         self.assertEqual(tar[0][-1], './')
 
-    def test_Extractor_EachMissingFileDoesNotDiscardTheOther(self):
-        for scenario, expected in (('system-missing', 'Application.evtx'), ('partial-batch', 'System.evtx')):
+    def test_Extractor_EachMissingFileStopsTheArchiveButNotTheOtherCopies(self):
+        # One EVTX log is not copied: the other files are still copied, but the incomplete set is not archived.
+        for scenario, copied in (('system-missing', 'Application.evtx'), ('partial-batch', 'System.evtx')):
             with self.subTest(scenario=scenario):
-                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndSummaryRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
-                case.AssertSummaryBypassed(result)
-                self.assertEqual(list(case.ArchiveContents()), ['Windows/System32/winevt/Logs/' + expected])
+                case.AssertSummaryBypassed(result, archiveChecks=0)
+                self.assertFalse(list(case.out.glob('guest-fs--crash-info--*')))
+                staged = case.root / 'helper-fs'
+                self.assertEqual(sorted(path.name for path in staged.rglob('*') if path.is_file()),
+                                 sorted(['MEMORY.DMP', copied]))
 
-    def test_Extractor_FailedCopiesCanReturnZeroWithEmptyArchive(self):
+    def test_Extractor_FailedCopiesReturnZeroWithoutAnArchive(self):
         result = self.RunRecovery('copy-error')
-        self.AssertSummaryBypassed(result)
-        self.assertEqual(self.ArchiveContents(), {})
+        self.AssertSummaryBypassed(result, archiveChecks=0)
+        self.assertFalse(list(self.out.glob('guest-fs--crash-info--*')))
 
     def test_Extractor_RemoteMkdirFailureDoesNotCreateRunnerDestination(self):
         result = self.RunRecovery('mkdir-error')
-        self.AssertSummaryBypassed(result)
+        self.AssertSummaryBypassed(result, archiveChecks=0)
         self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.assertFalse(any('tar' in call for call in self.Calls()))
         self.assertFalse(list((self.root / 'helper-fs').rglob('*.evtx')))
 
     def test_Extractor_HelperDirectoryTestFailurePreventsTar(self):
         result = self.RunRecovery('helper-test-error')
-        self.AssertSummaryBypassed(result)
+        self.AssertSummaryBypassed(result, archiveChecks=0)
         self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.assertFalse(any('tar' in call for call in self.Calls()))
 
-    def test_Extractor_TarFailureKeepsStatusPartialArchiveAndCleansHelper(self):
+    def ExistingArchive(self):
+        '''Write a complete, valid archive of an earlier run at the final path; return its bytes.'''
+        files = {name: (SYNTHETIC_PAGE_FILE if name == 'MEMORY.DMP' else (self.root / 'fixture.evtx').read_bytes())
+                 for name in ARCHIVE_MEMBERS}
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w:gz') as payload:
+            for (name, content) in files.items():
+                info = tarfile.TarInfo('./' + name)
+                info.size = len(content)
+                payload.addfile(info, io.BytesIO(content))
+        data = buffer.getvalue()
+        archive = self.out / 'guest-fs--crash-info--sda3.tgz'
+        archive.write_bytes(data)
+        archive.chmod(0o600)
+        return data
+
+    def test_Extractor_TarFailureKeepsItsStatusAndTheExistingArchive(self):
+        # The helper's tar fails after writing some bytes: they never reach the final archive, which keeps the bytes of
+        #   the earlier run; the temporary file is removed, the check never runs, and the status is tar's.
+        before = self.ExistingArchive()
         result = self.RunRecovery('tar-error')
         self.assertEqual(result.returncode, 35, result.stderr)
-        archives = sorted(self.out.glob('guest-fs--crash-info--*.tgz'))
-        self.assertTrue(archives, 'partial archive not found')
-        self.assertEqual(archives[0].read_bytes(), b'partial archive')
+        self.assertEqual((self.out / 'guest-fs--crash-info--sda3.tgz').read_bytes(), before)
+        self.assertEqual(sorted(path.name for path in self.out.glob('*guest-fs--crash-info--*')),
+                         ['guest-fs--crash-info--sda3.tgz'])
+        self.AssertOnlyArchiveChecks(0)
         self.assertFalse((self.out / 'extraction-summary.json').exists())
         self.AssertDeleted()
+
+    def test_Extractor_RejectedOrFailedCheckNeverReplacesTheExistingArchive(self):
+        # The read-only check rejects the new archive (status 1 with its own verdict: the extractor tries the next
+        #   partition and exits 0 without an archive) or fails itself (status 1 without a verdict, as a crash; any other
+        #   status, such as a timeout: the extractor exits with it). Either way the temporary archive is removed and the
+        #   earlier run's archive keeps its bytes.
+        for (checkStatus, exitStatus) in (('reject', 0), ('1', 1), ('3', 3), ('124', 124)):
+            with self.subTest(checkStatus=checkStatus):
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndSummaryRemainsDeferred')
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                before = case.ExistingArchive()
+                case.env['ARCHIVE_CHECK'] = checkStatus
+                result = case.RunRecovery()
+                self.assertEqual(result.returncode, exitStatus, result.stderr)
+                self.assertEqual((case.out / 'guest-fs--crash-info--sda3.tgz').read_bytes(), before)
+                case.AssertOnlyArchiveChecks(1)
+                case.AssertDeleted()
+
+    def test_Extractor_IncompleteSetKeepsTheExistingArchive(self):
+        # The page file is not copied: nothing is archived or checked, and the earlier run's archive keeps its bytes.
+        before = self.ExistingArchive()
+        result = self.RunRecovery('pagefile-missing')
+        self.AssertSummaryBypassed(result, archiveChecks=0)
+        self.assertEqual((self.out / 'guest-fs--crash-info--sda3.tgz').read_bytes(), before)
+
+    def test_Extractor_EarlierPartitionWithAnIncompleteSetIsNotArchived(self):
+        # sda2 also holds Windows (its probe passes) but its page file is not copied: it is not archived, and sda3, the
+        #   next partition, gives the archive. Each partition stages into its own helper directory.
+        result = self.RunRecovery('sda2-incomplete')
+        self.AssertSummaryBypassed(result)
+        self.assertEqual(sorted(path.name for path in self.out.glob('guest-fs--crash-info--*')),
+                         ['guest-fs--crash-info--sda3.tgz'])
+        self.assertEqual(sorted(self.ArchiveContents()), ARCHIVE_MEMBERS)
+        helperCalls = [json.loads(line) for line in (self.root / 'helper-argv.jsonl').read_text().splitlines()]
+        destinations = {(call[call.index('mount-ro') + 1], call[call.index('copy-out') + 2].split('/')[2])
+                        for call in helperCalls if call[0] == 'guestfish'}
+        self.assertEqual({partition for (partition, _) in destinations}, {'/dev/sda2', '/dev/sda3'})
+        for (partition, staging) in destinations:
+            self.assertRegex(staging, r'^bsod--guest-files--[0-9]+--' + partition.split('/')[-1] + '$')
+
+    def test_Extractor_EarlierPartitionRejectedByTheCheckIsNotKept(self):
+        # sda2's files all copy, but its EVTX logs lack their signature: the real read-only check rejects that archive,
+        #   which is removed, and sda3's archive, accepted, is the only one written.
+        result = self.RunRecovery('sda2-rejected')
+        self.AssertSummaryBypassed(result, archiveChecks=2)
+        self.assertEqual(sorted(path.name for path in self.out.glob('guest-fs--crash-info--*')),
+                         ['guest-fs--crash-info--sda3.tgz'])
+        checked = [Path(call[4]).name for call in ReliabilityCalls(self.root)]
+        self.assertEqual([name.split('.tgz.')[0] for name in checked],
+                         ['.guest-fs--crash-info--sda2', '.guest-fs--crash-info--sda3'])
+        self.assertEqual(sorted(self.ArchiveContents()), ARCHIVE_MEMBERS)
 
     def test_Extractor_NativeWaitVirtctlAndCleanupFailuresReturnTheirStatus(self):
         for scenario, expected in (('wait-error', 19), ('virtctl-error', 41),
@@ -1478,7 +1680,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
                                    ('cleanup-wait-error', 28),
                                    ('transient-delete', 25), ('transient-wait', 28)):
             with self.subTest(scenario=scenario):
-                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndValidatorRemainsDeferred')
+                case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndSummaryRemainsDeferred')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
@@ -1495,7 +1697,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
 
     def test_Extractor_FailedDiscoveryStillCleansWithoutCopyOrArchive(self):
         result = self.RunRecovery('discovery-error')
-        self.AssertSummaryBypassed(result)
+        self.AssertSummaryBypassed(result, archiveChecks=0)
         self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.assertFalse(any(call[0] == 'exec' and 'bash' in call for call in self.Calls()))
 
@@ -1506,7 +1708,7 @@ class ArchiveRecoveryTests(unittest.TestCase):
                                  str(self.meta), str(self.root / 'pipeline.log')],
                                 cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10)
         self.AssertSummaryBypassed(result)
-        self.assertEqual(len(self.ArchiveContents()), 2)
+        self.assertEqual(len(self.ArchiveContents()), 3)
 
     def test_ExtractorAndRecover_EarlyVmFailuresSkipHelper(self):
         dispatch = WatcherDispatchCommand()

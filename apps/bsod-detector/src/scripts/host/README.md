@@ -2,7 +2,7 @@
 
 Scripts that run on the orchestration host (CI operator machine or laptop).
 
-Current extraction contract: `extract--guest-os--crash-info.sh --metadata METADATA.json` reads the shared output directory from metadata and streams `guest-fs--crash-info--<partition>.tgz`, recursively mapping raw pagefile.sys bytes to MEMORY.DMP and retaining EVTX source paths. It does not convert or validate dump bytes, retain loose EVTX or generate JSON/checksums. Its final reliability summary call remains commented out, and EXIT cleanup runs once. A successful exit does not establish archive completeness; the watcher summary validator remains separate.
+Current extraction contract: `extract--guest-os--crash-info.sh --metadata METADATA.json` reads the shared output directory from metadata and writes `guest-fs--crash-info--<partition>.tgz` from the complete set of one NTFS partition, recursively mapping raw pagefile.sys bytes to MEMORY.DMP and retaining EVTX source paths. The archive goes to a private temporary file in the output directory and replaces the final one only after the read-only archive check (`reliability.py validate-artifact --type archive`, the check the watcher also applies) accepts it, so a failed or rejected archive never replaces an existing one. It does not convert dump bytes, retain loose EVTX or generate JSON/checksums. Its final reliability summary call remains commented out, and EXIT cleanup runs once. A successful exit does not establish that an archive was written (no partition may hold the complete set); the watcher still requires one new complete archive.
 
 These scripts manage the full BSOD detection and artifact extraction pipeline orchestrated from outside the Kubernetes cluster.
 
@@ -78,6 +78,9 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 - The target comes from `BSOD_DET__NS` (or `BSOD_DET__NAMESPACE`), `BSOD_DET__VM__NAME` and `BSOD_DET__POD__NAME`, validated
   before any `oc` call; the domain is always `<ns>_<vm>` and nothing is discovered.
 - `psfile` adds no `-ExecutionPolicy` override, so the guest's configured policy applies.
+- `put` and `psfile` upload in 64 KiB chunks. Each `guest-file-write` reply must acknowledge the whole chunk (an integer
+  `count` equal to its length): a short, missing or malformed acknowledgment stops the upload with a one-line error
+  (exit 1), the guest file handle is still closed, and `psfile` runs no script.
 - `preflight-rhov.sh` runs it for every guest call: the agent ping, the read-only crash-settings validation and the two
   fixed read-only checks. `bsod-watcher.sh` runs it for its arming and watch pings.
 
@@ -327,17 +330,18 @@ upstream's 500s Pending limit).
   fail, and upstream's deferred delete then removes it; the extractor cannot prevent that.
 - Discover filesystems once through `FindNTFS "${hlprPod}" "${helperPodCtr}"`, whose required arguments select the
   pod/container independently of the caller's variables. Its process-substitution status remains unchecked:
-  failed/empty discovery can reach placeholder artifacts and return zero without the deferred summary gate; partial
-  valid producer output can still trigger extraction despite the producer failure.
+  failed/empty discovery returns zero without an archive (the deferred summary gate does not run); partial valid
+  producer output can still trigger extraction despite the producer failure.
 - Probe each NTFS partition with readonly `guestfish -ra /dev/vda ... mount-ro ... ls /Windows`; failed probes continue to the next partition. `set-program virt-sh` sets an informative name, not a different executable.
-- Iterate `fileArr` original keys, default empty mappings to the source path, normalize file/directory trailing slashes and anchor each final destination under the helper temporary directory. Recursively `copy-out` to the destination parent inside a subshell retaining `exec -a virt-sh`; then rename the source basename with native `mv -T` when necessary. A failed copy stops that helper Bash before rename and the outer loop continues independently. Each copy starts a separate guestfish session; the parent helper Bash survives the subshell exec to rename and reach its final `true`.
-- Test `/tmp/bsod--guest-files--<epoch>/` inside the helper, then stream helper `tar zc` to runner `guest-fs--crash-info--<partition>.tgz` and stop scanning partitions. The temporary name has no PID suffix. Directory existence does not prove any file copied: all failed copies can leave an empty archive. Tar failure can leave partial archive bytes on the runner; no transactional cleanup is claimed.
-- Archive-only output has no loose EVTX or implicit unpacking. The extractor final validator is commented out, so missing/empty archives can return zero. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result; it requires the archive, which the watcher and the summary check read-only (a complete gzip tar with `MEMORY.DMP` and both EVTX logs). The extractor no longer generates JSON or checksums.
+- Iterate `fileArr` original keys, default empty mappings to the source path, normalize file/directory trailing slashes and anchor each final destination under the helper temporary directory. Recursively `copy-out` to the destination parent inside a subshell retaining `exec -a virt-sh`; then rename the source basename with native `mv -T` when necessary. A failed copy stops that helper Bash before rename and the outer loop continues independently. Each copy starts a separate guestfish session; the parent helper Bash survives the subshell exec to rename and reach its final `true`. Only a partition whose every requested file was copied is archived; otherwise the next partition is tried.
+- Each partition stages into its own helper directory, `/tmp/bsod--guest-files--<epoch>--<partition>/`, so the files of different partitions never mix. For a partition whose every requested file was copied, test that directory inside the helper, then stream helper `tar zc` into a private `mktemp` file in the output directory, `.guest-fs--crash-info--<partition>.tgz.XXXXXX` (same filesystem, mode 0600; it does not match `guest-fs--crash-info--*.tgz`), and run the read-only archive check on it, bounded to 900 s. The check runs in the extractor's process group (`timeout --foreground`), so an interrupt or the watcher's TERM also stops it. If the check accepts it, it is renamed over `guest-fs--crash-info--<partition>.tgz` and scanning stops. If the check rejects it (status 1 with its own `"ok": false` verdict), it is removed and the next partition is tried. A tar failure or any other check result (a crash, or status 124 after 900 s, which `bsod-watcher.sh` reports with its `BSOD_DET__TIMEOUT__RECOVERY` wording while the extractor's own line in `watcher.log` names the check) removes it and exits with that status. The check reads the whole archive once within the extraction's time limit; the watcher reads it again in its own check. A failed or rejected archive never replaces or truncates an existing one. A terminating signal during tar or the check can leave the hidden temporary file; the EXIT cleanup does not remove it.
+- Archive-only output has no loose EVTX or implicit unpacking. The extractor's final summary call is commented out, so a run in which no partition gives an accepted archive returns zero without one; an archive it writes passed the read-only archive check. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result; it requires the archive, which the watcher and the summary check read-only (a complete gzip tar with `MEMORY.DMP` and both EVTX logs). The extractor no longer generates JSON or checksums.
 - Do not invoke the commented final `reliability.py write-summary` call or write a fresh `extraction-summary.json`
 
 **Output structure**:
 ```
-guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt/Logs/*.evtx)
+guest-fs--crash-info--<partition>.tgz  (archive members: MEMORY.DMP, Windows/System32/winevt/Logs/System.evtx and
+                                       Application.evtx)
 ```
 
 **Offline analysis**: EVTX files are archive members, not loose `guestFS_*` outputs. Unpack manually into a separate directory before opening them in Windows Event Viewer. Raw pagefile.sys bytes may be archived as MEMORY.DMP; this is not conversion or validation of a Windows dump. DedicatedDump.sys and Minidump/ are not requested; no platform-specific dump availability or verdict is promised here. KubeVirt memory capture is a separate fallible watcher operation.
@@ -505,9 +509,9 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
    the image, and create the shared output directory.
 2. Require target VM printableStatus Stopped; process-substitution producer status is not propagated.
 3. Reject a pre-existing helper, start the `virtctl guestfs` coprocess, then wait for its Pod to exist and be Ready.
-4. Probe each NTFS partition, independently copy requested EVTX files in the helper, then stream `guest-fs--crash-info--<partition>.tgz`.
+4. Probe each NTFS partition and copy the requested files independently into that partition's own helper directory. Archive only a complete set, into a private temporary file, and rename it over `guest-fs--crash-info--<partition>.tgz` only if the read-only archive check accepts it; otherwise try the next partition.
 5. Leave only `# Python Code to parse MEMORY.DMP` as a placeholder; no parser, JSON or checksum generation is performed.
-6. Skip the commented final summary validator; run EXIT cleanup once. Native errors remain visible, but zero is not extraction-completeness proof.
+6. Skip the commented final summary validator; run EXIT cleanup once. Native errors remain visible, but zero does not prove that an archive was written.
 
 Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may include raw pagefile.sys bytes named MEMORY.DMP; this rename is not conversion or validation as a Windows dump. No JSON/parser/checksum files, fresh extraction summary, loose EVTX or extraction log are produced. Existing watcher outputs are left unchanged.
 

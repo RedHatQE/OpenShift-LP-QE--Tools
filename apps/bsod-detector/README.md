@@ -701,8 +701,9 @@ Readonly guestfish Windows probe per NTFS partition
 Independent file sessions: helper mkdir -p, guestfish -ra /dev/vda
   run : mount-ro /dev/sda3 / : copy-out <source> <helper-directory> : umount-all
     ↓
-Helper test -d /tmp/bsod--guest-files--<epoch>/
-Helper tar zc -C <directory>/ ./ → guest-fs--crash-info--<partition>.tgz on runner
+Only a partition whose every requested file was copied (staged in /tmp/bsod--guest-files--<epoch>--<partition>/):
+Helper test -d, then helper tar zc -C <directory>/ ./ → private temporary file in the run directory
+Read-only archive check → accepted: renamed to guest-fs--crash-info--<partition>.tgz; rejected: removed, next partition
     ↓
 Close virtctl stdin, reap virtctl, delete the Pod if virtctl ran when cleanup began
 ```
@@ -718,7 +719,8 @@ guestfish list-filesystems returns:
   /dev/sda3: ntfs   ← C:\ Windows system partition ← extracted here
   /dev/sda4: ntfs   ← WinRE recovery partition (skipped — no evtx files)
 
-First NTFS partition where System.evtx is found = Windows C:\
+First NTFS partition whose complete set (page file, System.evtx, Application.evtx) copies and passes the read-only
+archive check = Windows C:\
 ```
 
 The partition name (`sda3`) is detected dynamically every run — never hardcoded.
@@ -826,7 +828,7 @@ The pipeline attempts to write the following artifacts under a timestamped direc
 | `evidence-summary.json` | ~3 KB | End | Final pipeline verdict — `ok: true/false`, artifact inventory, stage errors |
 | `watcher.log` | 500 KB–1 MB | Throughout | Full timestamped execution trace |
 
-NTFS partitions are discovered dynamically. The extractor consumes only `--metadata METADATA.json`; `outputDir` comes from that file. Its final summary validator remains commented out pending the Python refactor: no fresh `extraction-summary.json` is produced, and exit zero is not proof of a complete archive. The watcher summary (`natural-rhov`) validates the archive directly; archive-only output is the expected shape and loose EVTX files are not required.
+NTFS partitions are discovered dynamically. The extractor consumes only `--metadata METADATA.json`; `outputDir` comes from that file. Its final summary validator remains commented out pending the Python refactor: no fresh `extraction-summary.json` is produced, and exit zero does not prove that an archive was written. An archive it writes holds the complete set of one partition and passed the read-only archive check before it replaced the final file; a failed or rejected archive never replaces an existing one. The watcher summary (`natural-rhov`) validates the archive directly; archive-only output is the expected shape and loose EVTX files are not required.
 
 ---
 

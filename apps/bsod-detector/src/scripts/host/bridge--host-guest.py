@@ -340,8 +340,11 @@ class GuestAgent:
         Upload a local file to `guestPath` in 64 KiB chunks; return its size.
 
         The local file is read before any agent call, and closing the guest
-        handle is always attempted. The `count` that guest-file-write reports
-        is not checked.
+        handle is always attempted. Each guest-file-write reply must
+        acknowledge the whole chunk (an integer `count` equal to its length):
+        a short, missing or malformed acknowledgment raises RuntimeError
+        before any further write, so a psfile script never runs after an
+        incomplete upload.
         '''
         with open(localPath, 'rb') as localFile:
             fileData = localFile.read()
@@ -361,7 +364,7 @@ class GuestAgent:
         try:
             for offset in range(0, fileSize, chunkSize):
                 chunk = fileData[offset:(offset + chunkSize)]
-                self.SendCommand(
+                written = self.SendCommand(
                     {
                         'execute': 'guest-file-write',
                         'arguments': {
@@ -371,6 +374,15 @@ class GuestAgent:
                     },
                     timeout=600,
                 )
+                count = (written.get('count')
+                         if isinstance(written, dict) else None)
+                if ((not isinstance(count, int)) or isinstance(count, bool)
+                        or (count != len(chunk))):
+                    raise RuntimeError(
+                        'The `guest-file-write` reply does not acknowledge '
+                        f'all {len(chunk)} bytes at offset {offset} of '
+                        f'{guestPath}: {written}'
+                    )
                 uploadedSize = offset + chunkSize
                 if ((uploadedSize // progressStep) > (offset // progressStep)):
                     Log(f'  Uploaded {(uploadedSize // mebibyte)} MB...')

@@ -24,7 +24,7 @@ done
 }
 
 typeset tool=''
-for tool in oc jq virtctl; do
+for tool in oc jq virtctl python3 timeout; do
     command -v "${tool}" 1> /dev/null || {
         : "Required tool missing: ${tool}"
         false
@@ -122,6 +122,12 @@ else
     ctrImgCheck='the metadata records no image preflight validated for the extraction'
 fi
 : "Guestfs image: ${ctrImg} (from ${ctrImgFrom}; ${ctrImgCheck})"
+# The read-only archive check that bsod-watcher.sh also applies; an archive replaces the final one only if it passes.
+typeset archiveCheck="${scrDir}/reliability.py"
+[ -r "${archiveCheck}" ] || {
+    : "Missing the read-only archive check: ${archiveCheck}"
+    false
+}
 mkdir -p "${outDir}" || {
     : "Cannot create output directory: ${outDir}"
     false
@@ -240,11 +246,12 @@ typeset -A fileArr=(
     [/Windows/System32/winevt/Logs/System.evtx]=''
     [/Windows/System32/winevt/Logs/Application.evtx]=''
 )
-typeset ntfsPart=''
+typeset ntfsPart='' archiveTmp='' checkResult=''
+typeset -i copiedCount=0 archiveStatus=0 checkStatus=0
 while IFS= read -r ntfsPart; do
     # ntfsPart: /dev/sda<N>
-    # Copy file independently.
-    typeset podTmp="/tmp/bsod--guest-files--$(date -u +'%s')"
+    # Each partition stages into its own helper directory, so the files of different partitions never mix.
+    typeset podTmp="/tmp/bsod--guest-files--$(date -u +'%s')--${ntfsPart##*/}"
     typeset src='' dst=''
 
     {
@@ -260,6 +267,8 @@ while IFS= read -r ntfsPart; do
             : umount-all ||
         continue
     }
+    # Copy each file independently; only a partition whose every requested file was copied is archived.
+    copiedCount=0
     for src in "${!fileArr[@]}"; do
         dst="${fileArr[${src}]:-${src}}"
         src="/${src#/}"
@@ -292,22 +301,54 @@ while IFS= read -r ntfsPart; do
                 ' '' "${ntfsPart}" "${src}" "${dst}" ||
             continue
         }
+        copiedCount+=1
     done
-    {
-        oc -n "${ns}" exec \
-            "Pod/${hlprPod}" \
-            -c "${helperPodCtr}" \
-            -- \
-            test -d "${podTmp}/" &&
-        {
-            oc -n "${ns}" exec "Pod/${hlprPod}" \
-                -c "${helperPodCtr}" \
-                -- \
-                tar zc -C "${podTmp}/" ./ \
-                1> "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz"
-            break
-        }
+    ((copiedCount == ${#fileArr[@]})) || {
+        : "Partition ${ntfsPart}: ${copiedCount} of ${#fileArr[@]} requested files copied, not archived; trying the next partition"
+        continue
     }
+    oc -n "${ns}" exec \
+        "Pod/${hlprPod}" \
+        -c "${helperPodCtr}" \
+        -- \
+        test -d "${podTmp}/" ||
+    continue
+    # The archive goes to a private file next to the final one (same filesystem; mode 0600 under the umask above) and
+    # replaces it only once the read-only archive check accepts it: a failed or rejected archive never replaces or
+    # truncates an existing one. The temporary name does not match guest-fs--crash-info--*.tgz.
+    archiveTmp="$(mktemp "${outDir}/.guest-fs--crash-info--${ntfsPart##*/}.tgz.XXXXXX")"
+    archiveStatus=0
+    oc -n "${ns}" exec "Pod/${hlprPod}" \
+        -c "${helperPodCtr}" \
+        -- \
+        tar zc -C "${podTmp}/" ./ \
+        1> "${archiveTmp}" ||
+    archiveStatus=$?
+    ((! archiveStatus)) || {
+        rm -f -- "${archiveTmp}"
+        : "The archive of ${ntfsPart} failed with status ${archiveStatus}; no archive was replaced."
+        exit "${archiveStatus}"
+    }
+    # --foreground keeps the check in this process group, so an interrupt or the watcher's TERM also reaches it.
+    checkStatus=0
+    checkResult="$(
+        timeout --foreground --signal=TERM --kill-after=5 900 python3 "${archiveCheck}" validate-artifact \
+            --type archive --path "${archiveTmp}"
+    )" ||
+    checkStatus=$?
+    printf '%s\n' "${checkResult}" 1>&2
+    ((checkStatus)) || {
+        mv -fT -- "${archiveTmp}" "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz"
+        break
+    }
+    rm -f -- "${archiveTmp}"
+    # Only status 1 with the check's own verdict ({"ok": false, ...}) rejects the archive; any other result (a crash, a
+    # timeout) is a failure of the check itself.
+    { ((checkStatus == 1)) && jq -e '.ok == false' 1> /dev/null 0<<<"${checkResult}"; } || {
+        : "The read-only check of the ${ntfsPart} archive failed with status ${checkStatus}; no archive was replaced."
+        exit "${checkStatus}"
+    }
+    : "The archive of ${ntfsPart} failed the read-only check, not kept; trying the next partition."
 done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")
 kill -0 ${guestfsPid} # Ensure the `virtctl guestfs` process is alive.
 

@@ -238,8 +238,9 @@ PRODUCER_LINES = {
     'bsod-screenshot.png': ('host/bsod-watcher.sh', 'target="${outDir}/bsod-screenshot.${format}"'),
     'domain-bsod.xml': ('host/bsod-watcher.sh', 'typeset target="${outDir}/domain-bsod.xml"'),
     'evidence-summary.json': ('host/bsod-watcher.sh', '--run-id "${runId}" --filename evidence-summary.json'),
+    # Renamed into place from the private temporary archive once the read-only check accepts it.
     'guest-fs--crash-info--sda3.tgz': ('host/extract--guest-os--crash-info.sh',
-                                       '1> "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz"'),
+                                       'mv -fT -- "${archiveTmp}" "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz"'),
     'host-signals.json': ('host/bsod-watcher.sh', '> "${outDir}/host-signals.json"'),
     'launcher-compute.log': ('host/bsod-watcher.sh', 'typeset launcherLog="${outDir}/launcher-compute.log"'),
     'pre-bsod-domain.xml': ('bsod-pipeline/bsod-runner.sh', '1> "${outDir}/pre-bsod-domain.xml"'),

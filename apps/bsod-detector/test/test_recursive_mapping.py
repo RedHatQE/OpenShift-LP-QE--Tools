@@ -63,16 +63,12 @@ class RecursiveMappingTests(unittest.TestCase):
             command = self.root / 'helper-bin' / name
             command.write_text(f'#!{sys.executable}\n' + body)
             command.chmod(0o755)
-        python = self.bin / 'python3'
-        python.write_text(f'#!{sys.executable}\nimport os, sys\n'
-                         'from pathlib import Path\n'
-                         'if any(arg.endswith("/reliability.py") for arg in sys.argv[1:]):\n'
-                         '    Path(os.environ["MOCK_ROOT"], "reliability-invoked").touch()\n'
-                         f'os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n')
-        python.chmod(0o755)
+        fixtures.WriteRecordingPython(self.bin)
+        # The default mapping's files, synthetic: the EVTX logs start with their signature, so the archive passes the
+        #   real read-only check.
         self.files = {'pagefile.sys': b'RAW PAGEFILE NOT A CONVERTED DUMP',
-                      'Windows/System32/winevt/Logs/System.evtx': b'system fixture',
-                      'Windows/System32/winevt/Logs/Application.evtx': b'application fixture'}
+                      'Windows/System32/winevt/Logs/System.evtx': b'ElfFile\x00system fixture',
+                      'Windows/System32/winevt/Logs/Application.evtx': b'ElfFile\x00application fixture'}
         for name, content in self.files.items():
             self.WriteGuest(name, content)
 
@@ -82,6 +78,11 @@ class RecursiveMappingTests(unittest.TestCase):
         path.write_bytes(content)
 
     def MappedScript(self, mapping):
+        '''
+        The extractor with `mapping` as its fileArr. Such an archive never holds the Windows set the read-only check
+        requires, so that check is stood in for (ARCHIVE_CHECK=accept, recorded): these tests cover the mapping.
+        '''
+        self.env['ARCHIVE_CHECK'] = 'accept'
         source = fixtures.recovery.read_text()
         entries = '\n'.join(f"    ['{key}']='{value}'" for key, value in mapping.items())
         source, count = re.subn(r'typeset -A fileArr=\(\n.*?\n\)',
@@ -91,6 +92,8 @@ class RecursiveMappingTests(unittest.TestCase):
         script = self.root / fixtures.recovery.name
         script.write_text(source)
         script.chmod(0o755)
+        # The extractor needs the read-only archive check next to it, as in the repository.
+        (self.root / 'reliability.py').symlink_to(fixtures.hostDir / 'reliability.py')
         return script
 
     def Contents(self):
@@ -105,7 +108,8 @@ class RecursiveMappingTests(unittest.TestCase):
         for name in ('parse-dump-header.json', 'events.json', 'checksums.sha256',
                      'checksums.sha256.tmp', 'extraction-summary.json'):
             self.assertFalse((self.out / name).exists(), name)
-        self.assertFalse((self.root / 'reliability-invoked').exists())
+        self.assertEqual([call[:3] for call in fixtures.ReliabilityCalls(self.root)],
+                         [['validate-artifact', '--type', 'archive']])
         self.AssertBlockingDelete()
         self.assertFalse((self.root / 'helper-pod').exists())
         self.assertFalse(list(self.out.rglob('*.evtx')))
@@ -159,10 +163,17 @@ class RecursiveMappingTests(unittest.TestCase):
         self.AssertCompleted(self.RunRecovery(script=script))
         self.assertEqual(self.Contents(), {'new dir/new name': b'spaces'})
 
-    def test_Extractor_MissingItemDoesNotPreventOtherCopies(self):
+    def test_Extractor_MissingItemDoesNotPreventOtherCopiesButIsNotArchived(self):
+        # The page file is missing: both EVTX logs are still copied, but the incomplete set is not archived or checked.
         (self.disk / 'pagefile.sys').unlink()
-        self.AssertCompleted(self.RunRecovery())
-        self.assertEqual(self.Contents(), {key: value for key, value in self.files.items() if key != 'pagefile.sys'})
+        result = self.RunRecovery()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        staged = self.root / 'helper-fs'
+        self.assertEqual(sorted(path.name for path in staged.rglob('*') if path.is_file()),
+                         ['Application.evtx', 'System.evtx'])
+        self.assertFalse(list(self.out.glob('*guest-fs--crash-info--*')))
+        self.assertEqual(fixtures.ReliabilityCalls(self.root), [])
+        self.AssertBlockingDelete()
 
     def test_Extractor_PartitionArchiveReplacesExistingArchiveWithOneGzipMember(self):
         archive = self.out / 'guest-fs--crash-info--sda3.tgz'
@@ -203,7 +214,7 @@ class RecursiveMappingTests(unittest.TestCase):
             self.assertEqual(call[1:3], ['-ra', '/dev/vda'])
             self.assertIn('mount-ro', call)
             destination = call[call.index('copy-out') + 2]
-            self.assertRegex(destination, r'^/tmp/bsod--guest-files--[0-9]+(?:/.*)?$')
+            self.assertRegex(destination, r'^/tmp/bsod--guest-files--[0-9]+--sda3(?:/.*)?$')
             self.assertFalse(Path(destination).exists())
         self.assertEqual({key: (self.disk / key).read_bytes() for key in self.files}, self.files)
 

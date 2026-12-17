@@ -315,7 +315,7 @@ QGA_REPLIES = {
     'guest-exec-status-policy-blocked': {'return': {'exited': True, 'exitcode': 1, 'err-data': 'RmlsZSBDOlxXaW5kb3dzXFRlbXBcZml4dHVyZS1jaGVjay5wczEgY2Fubm90IGJlIGxvYWRlZCBiZWNhdXNlIHJ1bm5pbmcgc2NyaXB0cyBpcyBkaXNhYmxlZCBvbiB0aGlzIHN5c3RlbS4K'}},
     'guest-exec-without-pid': {'return': {}},
     'guest-file-open': {'return': 1000},
-    'guest-file-write': {'return': {'count': 3, 'eof': False}},
+    # guest-file-write: FakeOC acknowledges exactly the bytes of the chunk it was given, as the agent does (see FakeOC).
     'guest-file-close': {'return': {}},
     'reply-without-return': {'error': {'class': 'GenericError', 'desc': 'fixture agent error'}},
 }
@@ -375,9 +375,9 @@ class FakeOC:
     '''
     Inert `subprocess.run` stand-in: records each call and answers from QGA_REPLIES; it never starts a process.
 
-    Each scripted entry answers one call in order: a QGA_REPLIES key, an (exitCode, stdout, stderr) tuple, an exception
-    to raise, 'refuse' (a MockViolation) or one of these wrapped in Delayed. Unscripted calls get the reply for their
-    QMP command (guest-exec-status: exited with code 0). A call that is not a bridge agent command (exact argv shape,
+    Each scripted entry answers one call in order: a QGA_REPLIES key, 'guest-file-write' (acknowledges every byte of
+    its chunk), an (exitCode, stdout, stderr) tuple, an exception to raise, 'refuse' (a MockViolation) or one of these
+    wrapped in Delayed. Unscripted calls get the reply for their QMP command (guest-exec-status: exited with code 0). A call that is not a bridge agent command (exact argv shape,
     numeric --timeout, one of AGENT_COMMANDS), whose subprocess timeout is not the virsh wait plus 5s (a status poll's
     may be lower, but above 0) or whose scripted reply key names another command is recorded in `violations` and
     raises MockViolation. Each subprocess timeout is kept in `processTimeouts`; Delayed entries move `clock`.
@@ -438,6 +438,9 @@ class FakeOC:
             return subprocess.CompletedProcess(argv, exitCode, stdout, stderr)
         if entry is None:
             entry = 'guest-exec-status-exited-zero' if (execute == 'guest-exec-status') else execute
+        if (entry == 'guest-file-write'):
+            chunk = base64.b64decode(json.loads(argv[13])['arguments']['buf-b64'])
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'return': {'count': len(chunk), 'eof': False}}), '')
         return subprocess.CompletedProcess(argv, 0, json.dumps(QGA_REPLIES[entry]), '')
 
     def Commands(self):
@@ -760,6 +763,71 @@ class BridgeTransportTests(BridgeTestCase):
             fakeOC = self.AssertOneLineError(self.RunCLI('put', str(local), 'C:\\fixture\\fixture.bin', fakeOC=failing),
                                              'The `virsh` failed (timeout=600): error: fixture write lost')
             self.assertEqual(fakeOC.Commands(), ['guest-file-open', 'guest-file-write', 'guest-file-close'])
+
+    def test_Put_RejectsAWriteAcknowledgmentThatIsShortMissingOrMalformed(self):
+        # The first 64 KiB chunk of a two-chunk file gets each bad acknowledgment: the upload stops there (no second
+        #   write) and the guest handle is still closed.
+        replies = (
+            ({'return': {'count': 64 * 1024 - 1, 'eof': False}}, '65535'),
+            ({'return': {'count': 0, 'eof': False}}, "{'count': 0, 'eof': False}"),
+            ({'return': {'count': 64 * 1024 + 1, 'eof': False}}, '65537'),
+            ({'return': {'eof': False}}, "{'eof': False}"),
+            ({'return': {'count': '65536', 'eof': False}}, "'65536'"),
+            ({'return': {'count': 65536.0, 'eof': False}}, '65536.0'),
+            ({'return': {'count': True, 'eof': False}}, 'True'),
+            ({'return': [65536]}, '[65536]'),
+            ({'return': None}, 'None'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp, 'fixture.bin')
+            local.write_bytes(b'x' * (64 * 1024 + 1))
+            for (reply, shown) in replies:
+                with self.subTest(reply=reply):
+                    fakeOC = FakeOC('guest-file-open', (0, json.dumps(reply), ''), 'guest-file-close')
+                    (status, stdout, stderr, fakeOC, _) = self.RunCLI('put', str(local), 'C:\\fixture\\fixture.bin',
+                                                                      fakeOC=fakeOC)
+                    self.assertEqual((status, stdout), (1, ''))
+                    self.assertTrue(stderr.startswith('bridge--host-guest: The `guest-file-write` reply does not '
+                                                      'acknowledge all 65536 bytes at offset 0 of C:\\fixture\\fixture.bin: '),
+                                    stderr)
+                    self.assertIn(shown, stderr)
+                    self.assertEqual(fakeOC.Commands(), ['guest-file-open', 'guest-file-write', 'guest-file-close'])
+        # The last, 1-byte chunk is checked too: `true` equals 1 in Python but is not a byte count.
+        fakeOC = FakeOC('guest-file-open', 'guest-file-write', (0, json.dumps({'return': {'count': True, 'eof': False}}), ''),
+                        'guest-file-close')
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp, 'fixture.bin')
+            local.write_bytes(b'x' * (64 * 1024 + 1))
+            self.AssertOneLineError(self.RunCLI('put', str(local), 'C:\\fixture\\fixture.bin', fakeOC=fakeOC),
+                                    "The `guest-file-write` reply does not acknowledge all 1 bytes at offset 65536 of "
+                                    "C:\\fixture\\fixture.bin: {'count': True, 'eof': False}")
+        self.assertEqual(fakeOC.Commands(), ['guest-file-open', 'guest-file-write', 'guest-file-write', 'guest-file-close'])
+
+    def test_Psfile_RunsNothingAfterAnIncompleteUpload(self):
+        # A short acknowledgment for the script or for its companion: no guest-exec (the script never runs), every
+        #   opened handle is closed, and the bridge reports the upload error.
+        short = (0, json.dumps({'return': {'count': 1, 'eof': False}}), '')
+        cases = (
+            ('script', ('guest-file-open', short, 'guest-file-close'),
+             ['guest-file-open', 'guest-file-write', 'guest-file-close'], 'C:\\Windows\\Temp\\fixture-check.ps1'),
+            ('companion', ('guest-file-open', 'guest-file-write', 'guest-file-close', 'guest-file-open', short,
+                           'guest-file-close'), ['guest-file-open', 'guest-file-write', 'guest-file-close'] * 2,
+             'C:\\Windows\\Temp\\fixture.json'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            (script, companion) = (Path(tmp, 'fixture-check.ps1'), Path(tmp, 'fixture.json'))
+            script.write_text('Write-Output fixture\n')
+            companion.write_text('{"fixture": true}\n')
+            for (label, scripted, commands, guestPath) in cases:
+                with self.subTest(label=label):
+                    (status, stdout, stderr, fakeOC, _) = self.RunCLI(
+                        'psfile', str(script), '--companion', str(companion), 'C:\\Windows\\Temp\\fixture.json',
+                        fakeOC=FakeOC(*scripted))
+                    self.assertEqual((status, stdout), (1, ''))
+                    self.assertIn('bridge--host-guest: The `guest-file-write` reply does not acknowledge all ', stderr)
+                    self.assertIn(f' at offset 0 of {guestPath}: ' + "{'count': 1, 'eof': False}", stderr)
+                    self.assertEqual(fakeOC.Commands(), commands)
+                    self.assertNotIn('guest-exec', fakeOC.Commands())
 
     def test_Psfile_UploadsToWindowsTempThenRunsPowerShellOnOneTarget(self):
         with tempfile.TemporaryDirectory() as tmp:

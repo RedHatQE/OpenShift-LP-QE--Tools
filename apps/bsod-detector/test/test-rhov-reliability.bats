@@ -118,7 +118,8 @@ typeset qmp="${!#}" arguments='' out=''
 case "$(jq -r .execute <<<"${qmp}")" in
   (guest-ping) echo '{"return":{}}';;
   (guest-file-open) echo '{"return":1000}';;
-  (guest-file-write) echo '{"return":{"count":1,"eof":false}}';;
+  # A write acknowledges exactly the bytes of its chunk, as the agent does (the bridge refuses anything else).
+  (guest-file-write) printf '{"return":{"count":%d,"eof":false}}\n' "$(jq -r '.arguments."buf-b64"' <<<"${qmp}" | base64 -d | wc -c)";;
   (guest-file-close) echo '{"return":{}}';;
   (guest-exec)
     arguments="$(jq -c .arguments <<<"${qmp}")"
@@ -934,7 +935,7 @@ data = bytearray(4096)
 data[:8] = b'ElfFile\x00'
 (root / 'fixture.evtx').write_bytes(data)
 (root / 'oc.py').write_text(fixture.mockOC)
-for name, body in (('mkdir', fixture.helperMkdir), ('guestfish', fixture.helperGuestfish)):
+for name, body in (('mkdir', fixture.helperMkdir), ('guestfish', fixture.helperGuestfish), ('mv', fixture.helperMv)):
     path = root / 'helper-bin' / name
     path.write_text(f'#!{sys.executable}\n' + body)
     path.chmod(0o755)
