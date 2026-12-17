@@ -633,8 +633,8 @@ function StopVMAndRecover () {
     # exists, and the guest PVC is Bound and not being deleted. A failed or timed-out probe is never taken as proof. These are
     # readiness checks, not a storage lock: the helper's own in-use check (a pod list) remains the final gate.
     typeset recoveryBin="${scriptDir}/extract--guest-os--crash-info.sh"
-    typeset vmStatus='' podRef='' pvcState='' pending=''
-    typeset -i deadline=0 pause=0
+    typeset vmStatus='' podRef='' pvcState='' pending='' deadlineText=''
+    typeset -i deadline=0 pause=0 started=0 elapsed=0 extractStatus=0
     Log 'requesting VMI stop through virtctl'
     RunTimed 90 virtctl stop "${cfgArr[vm]}" -n "${cfgArr[ns]}" >>"${pipelineLog}" 2>&1 || Fatal stop 'virtctl stop failed or timed out'
     deadline=$((SECONDS + 120))
@@ -667,8 +667,26 @@ function StopVMAndRecover () {
     # Bounded, so a hung extraction cannot hold the run. Its exit status alone proves nothing (it can return 0
     # without an archive, or with an empty or partial one), so only a complete archive written by this run counts.
     : > "${runDir}/extraction-start"
+    started="${SECONDS}"
     RunTimed "${cfgArr[recoveryTimeout]}" "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 ||
-        Fatal recovery "offline extraction failed with status $? (124: BSOD_DET__TIMEOUT__RECOVERY expired)"
+        extractStatus=$?
+    if ((extractStatus)); then
+        # A failure is recorded with its status and duration; the extractor's output is in watcher.log. Neither shows that
+        # the deadline stopped it: RunTimed returns 124 (TERM) or 137 (KILL, 5s later) at the deadline, but the extractor
+        # can also return 124 itself (its 900s archive check) or be killed for another reason, and SECONDS counts whole
+        # seconds, so an exit in the last second before the deadline can count as the whole bound. So 124 or 137 once the
+        # bound has elapsed on the watcher's clock only notes that the deadline may have expired; earlier, they did not
+        # come from the bound.
+        elapsed=$((SECONDS - started))
+        deadlineText="${cfgArr[recoveryTimeout]}s BSOD_DET__TIMEOUT__RECOVERY deadline"
+        if ((extractStatus != 124 && extractStatus != 137)); then
+            Fatal recovery "offline extraction failed with status ${extractStatus} after ${elapsed}s (see watcher.log)"
+        elif ((elapsed >= cfgArr[recoveryTimeout])); then
+            Fatal recovery "offline extraction failed with status ${extractStatus} after ${elapsed}s; the ${deadlineText} may have expired (see watcher.log)"
+        else
+            Fatal recovery "offline extraction failed with status ${extractStatus} after ${elapsed}s, before the ${deadlineText} (see watcher.log)"
+        fi
+    fi
     CheckExtractionArchive "${runDir}/extraction-start"
     Log 'waiting for recovery artifacts to stabilize...'
     sleep 10

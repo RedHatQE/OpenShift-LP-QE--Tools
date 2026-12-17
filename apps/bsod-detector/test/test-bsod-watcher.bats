@@ -137,12 +137,14 @@ exit "${MOCK_DOWNLOAD_STATUS:?}"
 EOF
   cat > "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" <<'EOF'
 #!/usr/bin/env bash
-# Mock offline extractor: records its arguments, sleeps MOCK_EXTRACT_SLEEP seconds, writes the dummy archive MOCK_EXTRACT_ARCHIVE
-# names into the run directory with `tar zc -C <dir> ./` as the real extractor does (complete: a page file copy and both EVTX
-# logs; partial: no System.evtx; corrupt: not a gzip stream; two: two archives; none), reports its exit status on STDERR and
-# exits with MOCK_EXTRACT_STATUS. The guestfs image it got (BSOD_DET__GUEST_FS__CTR_IMG) goes to MOCK_DIR/extract-image, and
-# the legacy image variables it inherited to MOCK_DIR/extract-legacy.
+# Mock offline extractor: with MOCK_EXTRACT_TERM=ignore it ignores TERM from its start, so only a KILL stops it. It records its
+# arguments, sleeps MOCK_EXTRACT_SLEEP seconds, writes the dummy archive MOCK_EXTRACT_ARCHIVE names into the run directory with
+# `tar zc -C <dir> ./` as the real extractor does (complete: a page file copy and both EVTX logs; partial: no System.evtx;
+# corrupt: not a gzip stream; two: two archives; none), reports its exit status on STDERR and exits with MOCK_EXTRACT_STATUS.
+# The guestfs image it got (BSOD_DET__GUEST_FS__CTR_IMG) goes to MOCK_DIR/extract-image, and the legacy image variables it
+# inherited to MOCK_DIR/extract-legacy.
 set -euo pipefail; shopt -s inherit_errexit
+[[ "${MOCK_EXTRACT_TERM:-}" != ignore ]] || trap '' TERM
 typeset tree="${MOCK_DIR}/extract-tree" archive="${MOCK_DIR}/out/guest-fs--crash-info--sda3.tgz"
 printf 'extract %s\n' "$*" >> "${MOCK_DIR}/calls"
 printf '%s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" > "${MOCK_DIR}/extract-image"
@@ -341,7 +343,8 @@ MakeDriver() {
   cat > "${1:?}" <<'EOF'
 #!/usr/bin/env bash
 # driver.sh MOCK_SET FUNCTION ARG...: runs the watcher's FUNCTION once with the mocks of MOCK_BIN/MOCK_SET first on PATH, the
-# synthetic run below and the fake clock, and writes `status=EXIT_STATUS end=FAKE_TIME` to MOCK_DIR/result.
+# synthetic run below and the fake clock (the real one, and real pauses, with MOCK_REAL_CLOCK set), and writes
+# `status=EXIT_STATUS end=TIME` to MOCK_DIR/result.
 set -euo pipefail; shopt -s inherit_errexit
 typeset mockSet="${1:?}"; (($#)) && shift
 typeset tool=''
@@ -366,7 +369,7 @@ mkdir -p "${outDir}"; : > "${stageErrors}"; : > "${pipelineLog}"
 function CaptureCrashEvidence () { printf 'CaptureCrashEvidence %s\n' "$*" >> "${MOCK_DIR}/calls"; true; }
 function WaitForDumpMonitor () { printf 'WaitForDumpMonitor\n' >> "${MOCK_DIR}/calls"; true; }
 # Fake clock (see MakeFakeClock): only the fake sleep moves SECONDS.
-source "${FAKE_CLOCK}"
+[[ -n "${MOCK_REAL_CLOCK:-}" ]] || source "${FAKE_CLOCK}"
 trap 'printf "status=%s end=%s\n" "$?" "${SECONDS}" > "${MOCK_DIR}/result"' EXIT
 "$@"
 true
@@ -375,14 +378,41 @@ EOF
 }
 
 # RunResponse EXTRACT_STATUS FUNCTION ARG...: runs the watcher function with the stop and recovery mocks and that extractor exit
-# status; extractArchive (default complete), extractSleep (default 0) and recoveryTimeout (default: the watcher's own) select the
-# mock extractor's archive, its delay and BSOD_DET__TIMEOUT__RECOVERY. Its output is printed so that a failing test shows the
-# watcher log.
+# status; extractArchive (default complete), extractSleep (default 0), extractTerm (default: none) and recoveryTimeout (default:
+# the watcher's own) select the mock extractor's archive, its delay, whether it ignores TERM and BSOD_DET__TIMEOUT__RECOVERY.
+# stopSeconds and extractSeconds (default 0 each) are the fake seconds the VM stop request and the bounded extractor call are
+# taken to last, so the extraction starts at fake second stopSeconds (in a real run the watcher's clock is well past 0 then).
+# These commands run in other processes, which cannot move the watcher's clock, so a thin layer over the real RunTimed adds
+# the seconds to the fake clock when each call returns, whatever its status, and logs `stop|extract +SECONDS now=TIME` to
+# MOCK_DIR/clock (0 changes neither). With realClock set, the driver runs on the real clock instead (stopSeconds and
+# extractSeconds then stay unset). Its output is printed so that a failing test shows the watcher log.
 RunResponse() {
   typeset extractStatus="${1:?}"; (($#)) && shift
   typeset -a envArr=(MOCK_EXTRACT_STATUS="${extractStatus}" MOCK_EXTRACT_ARCHIVE="${extractArchive:-complete}"
-    MOCK_EXTRACT_SLEEP="${extractSleep:-0}")
+    MOCK_EXTRACT_SLEEP="${extractSleep:-0}" MOCK_EXTRACT_TERM="${extractTerm:-}" MOCK_STOP_SECONDS="${stopSeconds:-0}"
+    MOCK_EXTRACT_SECONDS="${extractSeconds:-0}" WATCHER_BASE_FUNCTIONS="${WATCHER_FUNCTIONS}"
+    WATCHER_FUNCTIONS="${BATS_TMPDIR}/response-functions.sh")
   [[ -z "${recoveryTimeout:-}" ]] || envArr+=(BSOD_DET__TIMEOUT__RECOVERY="${recoveryTimeout}")
+  [[ -z "${realClock:-}" ]] || envArr+=(MOCK_REAL_CLOCK=1)
+  cat > "${BATS_TMPDIR}/response-functions.sh" <<'EOF'
+# The watcher's functions, then the duration layer of RunResponse.
+source "${WATCHER_BASE_FUNCTIONS:?}"
+eval "Original$(declare -f RunTimed)"
+function RunTimed () {
+    typeset -i runStatus=0
+    OriginalRunTimed "$@" || runStatus=$?
+    case "${2:-} ${3:-}" in
+      ('virtctl stop') AddFakeSeconds stop "${MOCK_STOP_SECONDS}";;
+      ("${scriptDir}/extract--guest-os--crash-info.sh --metadata") AddFakeSeconds extract "${MOCK_EXTRACT_SECONDS}";;
+    esac
+    return "${runStatus}"
+}
+function AddFakeSeconds () {
+    typeset name="${1:?}"; typeset -i seconds="${2:?}"
+    ((seconds)) || return 0
+    SECONDS=$((SECONDS + seconds)); echo "${name} +${seconds} now=${SECONDS}" >> "${MOCK_DIR}/clock"
+}
+EOF
   rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected"
   run env "${envArr[@]}" bash "${driver}" recovery "$@"
   printf '%s\n' "${output}"
@@ -654,34 +684,108 @@ AssertBridgePing() {
   [ ! -e "${MOCK_DIR}/unexpected" ]
 }
 
-# AssertRecoveryFailed STATUS MESSAGE: the watcher exited with STATUS 1 without the stabilization pause, recorded MESSAGE as its
-# only stage error (stage `recovery`) and still wrote the evidence summary, which therefore cannot report success.
-AssertRecoveryFailed() {
+# AssertRecoveryStopped STATUS: the watcher exited with STATUS 1 after one extractor call and no unexpected command, still
+# wrote the evidence summary, which therefore cannot report success, and recorded one stage error, of stage `recovery`, whose
+# text goes to recoveryError.
+AssertRecoveryStopped() {
+  typeset -g recoveryError=''
   [ "${1:?}" -eq 1 ]
   [ ! -e "${MOCK_DIR}/unexpected" ]
-  [ "$(<"${MOCK_DIR}/result")" = 'status=1 end=0' ]
-  [ ! -s "${MOCK_DIR}/clock" ]
+  grep -q '^status=1 end=[0-9]*$' "${MOCK_DIR}/result"
   [ "$(grep -c '^extract ' "${MOCK_DIR}/calls")" -eq 1 ]
   [ "$(tail -n 1 "${MOCK_DIR}/calls" | cut -d ' ' -f 1-3)" = "python3 ${MOCK_DIR}/host/reliability.py write-summary" ]
-  [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = \
-    "$(jq -nc --arg m "${2:?}" '[["recovery", $m]]')" ]
+  [ "$(jq -sc 'map(.stage)' "${MOCK_DIR}/out/stage-errors.jsonl")" = '["recovery"]' ]
+  recoveryError="$(jq -r .error "${MOCK_DIR}/out/stage-errors.jsonl")"
 }
 
-@test 'watcher recovery: a failed extractor skips the pause, records a recovery error and still gets the evidence summary' {
-  RunResponse 3 StopVMAndRecover
-  AssertRecoveryFailed "${status}" 'offline extraction failed with status 3 (124: BSOD_DET__TIMEOUT__RECOVERY expired)'
-  [ "$(grep -c '^python3 ' "${MOCK_DIR}/calls")" -eq 1 ]
-  grep -q '^mock extractor: exiting with status 3$' "${MOCK_DIR}/out/watcher.log"
+# AssertRecoveryFailed STATUS MESSAGE [SECONDS [START]]: as AssertRecoveryStopped, with MESSAGE as the error and without the
+# stabilization pause, its only fake time being the START (default 0) the stop request took and the SECONDS (default 0) the
+# extractor call took (RunResponse stopSeconds and extractSeconds).
+AssertRecoveryFailed() {
+  typeset -i took="${3:-0}" start="${4:-0}"
+  typeset clock=''
+  ((! start)) || clock="stop +${start} now=${start}"
+  ((! took)) || clock+="${clock:+$'\n'}extract +${took} now=$((start + took))"
+  AssertRecoveryStopped "${1:?}"
+  [ "${recoveryError}" = "${2:?}" ]
+  [ "$(<"${MOCK_DIR}/result")" = "status=1 end=$((start + took))" ]
+  if [[ -n "${clock}" ]]; then [ "$(<"${MOCK_DIR}/clock")" = "${clock}" ]; else [ ! -s "${MOCK_DIR}/clock" ]; fi
 }
 
-@test 'watcher recovery: an extraction that outlasts BSOD_DET__TIMEOUT__RECOVERY is stopped and recorded as a failure' {
-  typeset -i started=SECONDS
-  recoveryTimeout=1 extractSleep=30 RunResponse 0 StopVMAndRecover
-  AssertRecoveryFailed "${status}" 'offline extraction failed with status 124 (124: BSOD_DET__TIMEOUT__RECOVERY expired)'
-  # Stopped at the 1 s bound (plus at most the 5 s kill grace), not after the extractor's 30 s.
-  [ "$((SECONDS - started))" -lt 15 ]
-  grep -qF -- "--signal=TERM --kill-after=5 1 ${MOCK_DIR}/host/extract--guest-os--crash-info.sh" "${MOCK_DIR}/timeout-calls"
+@test 'watcher recovery: a failed extractor skips the pause, records its status, not a timeout, and still gets the evidence summary' {
+  RunResponse 1 StopVMAndRecover
+  AssertRecoveryFailed "${status}" 'offline extraction failed with status 1 after 0s (see watcher.log)'
   [ "$(grep -c '^python3 ' "${MOCK_DIR}/calls")" -eq 1 ]
+  # The extractor's own output is in the watcher.log the stage error points to.
+  grep -q '^mock extractor: exiting with status 1$' "${MOCK_DIR}/out/watcher.log"
+}
+
+@test 'watcher recovery: only status 124 or 137 once BSOD_DET__TIMEOUT__RECOVERY has elapsed notes that the deadline may have expired' {
+  # Each mock extractor exits at once with the status, and its call is taken to last the given fake seconds, after a stop
+  # request that took the given start seconds, under the default 3600 s bound (no real timeout fires). Status 1 or 3 gets
+  # no deadline note, not even once the bound has elapsed; 124 (as from the extractor's own 900 s archive check) and 137
+  # (killed for another reason) before the bound did not come from it, also when the extraction starts late on the
+  # watcher's clock. 124 or 137 at or after the bound, the statuses RunTimed returns there, only get the note that the
+  # deadline may have expired: these synthetic ones show that the watcher cannot tell them from a real deadline (see the
+  # next test).
+  typeset item='' caseStatus='' caseSeconds='' caseStart='' message=''
+  typeset deadlineText='3600s BSOD_DET__TIMEOUT__RECOVERY deadline'
+  typeset -a caseArr=(
+    '1|0|0|offline extraction failed with status 1 after 0s (see watcher.log)'
+    '1|3600|0|offline extraction failed with status 1 after 3600s (see watcher.log)'
+    '3|120|0|offline extraction failed with status 3 after 120s (see watcher.log)'
+    "124|900|0|offline extraction failed with status 124 after 900s, before the ${deadlineText} (see watcher.log)"
+    "124|900|5000|offline extraction failed with status 124 after 900s, before the ${deadlineText} (see watcher.log)"
+    "124|3599|0|offline extraction failed with status 124 after 3599s, before the ${deadlineText} (see watcher.log)"
+    "137|60|0|offline extraction failed with status 137 after 60s, before the ${deadlineText} (see watcher.log)"
+    "124|3600|0|offline extraction failed with status 124 after 3600s; the ${deadlineText} may have expired (see watcher.log)"
+    "137|3605|5000|offline extraction failed with status 137 after 3605s; the ${deadlineText} may have expired (see watcher.log)"
+  )
+  for item in "${caseArr[@]}"; do
+    IFS='|' read -r caseStatus caseSeconds caseStart message <<<"${item}"
+    echo "case: status ${caseStatus} after ${caseSeconds} s, started at ${caseStart} s"
+    stopSeconds="${caseStart}" extractSeconds="${caseSeconds}" RunResponse "${caseStatus}" StopVMAndRecover
+    AssertRecoveryFailed "${status}" "${message}" "${caseSeconds}" "${caseStart}"
+    grep -q "^mock extractor: exiting with status ${caseStatus}\$" "${MOCK_DIR}/out/watcher.log"
+    grep -qF -- "ERROR [recovery]: ${message}" "${MOCK_DIR}/out/watcher.log"
+  done
+}
+
+@test 'watcher recovery: on the real clock, a real BSOD_DET__TIMEOUT__RECOVERY deadline gets the note and other failures do not' {
+  # No fake time: the watcher's own SECONDS measurement and the real timeout(1). A mock extractor that outlasts a 1 s bound
+  # gets TERM (status 124) or, ignoring TERM, KILL 5 s later (137); whole seconds measured on the real clock are more than
+  # the real time minus 1, so they reach the bound (1 s, or 6 s with the grace). One that exits at once with its own 124
+  # (as from its archive check) or with 1, under the default 3600 s bound, gets no deadline note.
+  typeset item='' caseTerm='' caseExit='' caseTimeout='' caseSleep='' caseStatus='' caseNote='' pattern=''
+  typeset -i started=0 minimum=0
+  typeset -a caseArr=(
+    'exit|0|1|30|124|1|; the 1s BSOD_DET__TIMEOUT__RECOVERY deadline may have expired'
+    'ignore|0|1|30|137|6|; the 1s BSOD_DET__TIMEOUT__RECOVERY deadline may have expired'
+    'exit|124||0|124|0|, before the 3600s BSOD_DET__TIMEOUT__RECOVERY deadline'
+    'exit|1||0|1|0|'
+  )
+  for item in "${caseArr[@]}"; do
+    IFS='|' read -r caseTerm caseExit caseTimeout caseSleep caseStatus minimum caseNote <<<"${item}"
+    echo "case: extractor exit ${caseExit}, TERM ${caseTerm}, bound ${caseTimeout:-3600} s, sleep ${caseSleep} s"
+    started=SECONDS
+    realClock=1 recoveryTimeout="${caseTimeout}" extractSleep="${caseSleep}" extractTerm="${caseTerm}" \
+      RunResponse "${caseExit}" StopVMAndRecover
+    AssertRecoveryStopped "${status}"
+    pattern="^offline extraction failed with status ${caseStatus} after ([0-9]+)s${caseNote} \(see watcher\.log\)$"
+    [[ "${recoveryError}" =~ ${pattern} ]]
+    # At least the bound (with the grace) when it was reached, at most the real time of the run, never the extractor's 30 s.
+    ((BASH_REMATCH[1] >= minimum && BASH_REMATCH[1] <= SECONDS - started + 1))
+    [ "$((SECONDS - started))" -lt 15 ]
+    [ ! -s "${MOCK_DIR}/clock" ]
+    [ "$(grep -c '^python3 ' "${MOCK_DIR}/calls")" -eq 1 ]
+    grep -qF -- "--signal=TERM --kill-after=5 ${caseTimeout:-3600} ${MOCK_DIR}/host/extract--guest-os--crash-info.sh" \
+      "${MOCK_DIR}/timeout-calls"
+    if ((caseSleep)); then
+      [ "$(grep -c '^mock extractor: exiting' "${MOCK_DIR}/out/watcher.log" || true)" -eq 0 ]
+    else
+      grep -q "^mock extractor: exiting with status ${caseExit}\$" "${MOCK_DIR}/out/watcher.log"
+    fi
+  done
 }
 
 @test 'watcher recovery: success without one complete new archive is a failure, and the rejected file is kept' {
