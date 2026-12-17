@@ -165,8 +165,13 @@ function Cleanup () {
     typeset -i hlprPodPid="${1?}"; (($#)) && shift
     typeset -i hlprPodStdIn="${1?}"; (($#)) && shift
     typeset hlprPodName="${1?}"; (($#)) && shift
+    typeset tmpArchive="${1?}"; (($#)) && shift
     typeset -i hlprPodDelES=0 hlprPodES=0
 
+    # This run's temporary archive, if it was neither renamed into place nor removed yet (for example after an
+    # interrupt or TERM during tar or the check; this trap runs for catchable signals only). Removed first, before the
+    # helper cleanup can take its time; a failed removal does not change the status. The final archive is never named.
+    [ -z "${tmpArchive}" ] || rm -f -- "${tmpArchive}" || true
     # An exited `virtctl` already requested deletion of any Pod it created, so
     # a same-name Pod is then not this run's to delete.
     ((hlprPodPid)) && kill -0 ${hlprPodPid} || hlprPodName=''
@@ -196,7 +201,8 @@ typeset hlprPod="libguestfs-tools-${guestPVC}"
 typeset helperPodCtr='libguestfs'
 typeset podRef=''
 typeset -i guestfsPid=0 guestfsStdIn=0
-trap 'Cleanup $? ${guestfsPid} ${guestfsStdIn} "${hlprPod}"' EXIT
+typeset archiveTmp=''
+trap 'Cleanup $? ${guestfsPid} ${guestfsStdIn} "${hlprPod}" "${archiveTmp}"' EXIT
 
 jq -es '
     ((length == 1) and (.[0].status.printableStatus == "Stopped"))
@@ -246,7 +252,7 @@ typeset -A fileArr=(
     [/Windows/System32/winevt/Logs/System.evtx]=''
     [/Windows/System32/winevt/Logs/Application.evtx]=''
 )
-typeset ntfsPart='' archiveTmp='' checkResult=''
+typeset ntfsPart='' checkResult=''
 typeset -i copiedCount=0 archiveStatus=0 checkStatus=0 renameStatus=0
 while IFS= read -r ntfsPart; do
     # ntfsPart: /dev/sda<N>
@@ -315,7 +321,8 @@ while IFS= read -r ntfsPart; do
     continue
     # The archive goes to a private file next to the final one (same filesystem; mode 0600 under the umask above) and
     # replaces it only once the read-only archive check accepts it: a failed or rejected archive never replaces or
-    # truncates an existing one. The temporary name does not match guest-fs--crash-info--*.tgz.
+    # truncates an existing one. The temporary name does not match guest-fs--crash-info--*.tgz. archiveTmp names it only
+    # until it is renamed or removed, so the EXIT cleanup removes nothing else.
     archiveTmp="$(mktemp "${outDir}/.guest-fs--crash-info--${ntfsPart##*/}.tgz.XXXXXX")"
     archiveStatus=0
     oc -n "${ns}" exec "Pod/${hlprPod}" \
@@ -325,7 +332,7 @@ while IFS= read -r ntfsPart; do
         1> "${archiveTmp}" ||
     archiveStatus=$?
     ((! archiveStatus)) || {
-        rm -f -- "${archiveTmp}"
+        rm -f -- "${archiveTmp}"; archiveTmp=''
         : "The archive of ${ntfsPart} failed with status ${archiveStatus}; no archive was replaced."
         exit "${archiveStatus}"
     }
@@ -341,13 +348,14 @@ while IFS= read -r ntfsPart; do
         renameStatus=0
         mv -fT -- "${archiveTmp}" "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz" || renameStatus=$?
         ((! renameStatus)) || {
-            rm -f -- "${archiveTmp}"
+            rm -f -- "${archiveTmp}"; archiveTmp=''
             : "The accepted archive of ${ntfsPart} cannot be renamed into place (status ${renameStatus}); no archive was replaced."
             exit "${renameStatus}"
         }
+        archiveTmp=''
         break
     }
-    rm -f -- "${archiveTmp}"
+    rm -f -- "${archiveTmp}"; archiveTmp=''
     # Only status 1 with the check's own verdict ({"ok": false, ...}) rejects the archive; any other result (a crash, a
     # timeout) is a failure of the check itself.
     { ((checkStatus == 1)) && jq -e '.ok == false' 1> /dev/null 0<<<"${checkResult}"; } || {

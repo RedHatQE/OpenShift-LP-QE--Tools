@@ -6,11 +6,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import tarfile
+import time
 import unittest
 import zlib
 
@@ -198,6 +200,13 @@ elif args[0] == 'exec':
         destination = root / 'helper-fs' / command[2].lstrip('/')
         sys.exit(0 if destination.is_dir() else 1)
     elif command[0] == 'tar':
+        if scenario == 'tar-hang':
+            # Some archive bytes, then a wait that only a signal ends.
+            sys.stdout.buffer.write(b'partial archive')
+            sys.stdout.flush()
+            (root / 'interrupt-ready').touch()
+            time.sleep(30)
+            sys.exit(36)
         if scenario == 'tar-error':
             sys.stdout.buffer.write(b'partial archive')
             sys.exit(35)
@@ -283,7 +292,12 @@ elif scenario == 'create-timeout':
 else:
     pod.write_text('foreign' if scenario == 'virtctl-foreign-race' else '')
     Log('created')
-    signal.signal(signal.SIGTERM, OnTerm)
+    if os.environ.get('VIRTCTL_STAYS_ATTACHED'):
+        # Still attached when the extractor's cleanup begins: interrupts and TERM do not end it, stdin EOF does.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    else:
+        signal.signal(signal.SIGTERM, OnTerm)
     if scenario in ('virtctl-attach-error', 'virtctl-foreign-race'):
         while not (root / 'ready-waited').exists():
             time.sleep(0.05)
@@ -336,10 +350,11 @@ for destination in sys.argv[2:]:
 # A python3 stand-in for the extractor's read-only archive check: it records the arguments of each reliability.py call
 #   (after the script path) in MOCK_ROOT/reliability-calls.jsonl, then runs the real interpreter. With ARCHIVE_CHECK
 #   set, `validate-artifact` is not run: `accept` prints an accepting verdict and exits 0, `reject` prints a rejecting
-#   verdict and exits 1, a number exits with it and prints nothing (a crash or a timeout). For tests of mapping
-#   mechanics, whose archives never hold the Windows set, and of each outcome of the check.
+#   verdict and exits 1, `hang` waits until a signal ends it, a number exits with it and prints nothing (a crash or a
+#   timeout). For tests of mapping mechanics, whose archives never hold the Windows set, and of each outcome of the
+#   check.
 recordingPython = r'''
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 script = next((index for (index, arg) in enumerate(sys.argv[1:], 1) if arg.endswith('/reliability.py')), None)
 if script is not None:
@@ -353,6 +368,11 @@ if script is not None:
         if outcome == 'reject':
             print(json.dumps({'ok': False, 'error': 'invalid-signature', 'format': 'archive[incomplete]'}))
             sys.exit(1)
+        if outcome == 'hang':
+            # A check that only a signal ends.
+            Path(os.environ['MOCK_ROOT'], 'interrupt-ready').touch()
+            time.sleep(30)
+            sys.exit(37)
         sys.exit(int(outcome))
 os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 '''
@@ -971,7 +991,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotIn("trap 'exit 143' TERM", source)
         self.assertEqual(re.findall(r'^trap .*$', source, re.MULTILINE), [(
             'trap \'Cleanup $? ${guestfsPid} ${guestfsStdIn} '
-            '"${hlprPod}"\' EXIT')])
+            '"${hlprPod}" "${archiveTmp}"\' EXIT')])
         cleanup = re.search(r'^function Cleanup \(\) \{\n.*?^\}', source, re.MULTILINE | re.DOTALL).group()
         self.assertNotIn('timeout --', cleanup)
         self.assertNotIn('--wait=false', cleanup)
@@ -980,11 +1000,11 @@ class RecoveryTests(unittest.TestCase):
     def test_CleanupAndFindNTFS_ValidateAndUseArgumentsOverGlobals(self):
         source = recovery.read_text()
         for name, arguments, expected in (
-            ('Cleanup', [], 1), ('Cleanup', ['0', '0', '0'], 1),
-            ('Cleanup', ['0', '0', '0', ''], 0),
-            ('Cleanup', ['0', '0', '0', 'other-pod'], 0),
-            ('Cleanup', ['0', 'LIVE', '0', 'other-pod'], 0),
-            ('Cleanup', ['3', 'LIVE', '0', 'other-pod', 'ignored'], 3),
+            ('Cleanup', [], 1), ('Cleanup', ['0', '0', '0'], 1), ('Cleanup', ['0', '0', '0', ''], 1),
+            ('Cleanup', ['0', '0', '0', '', ''], 0),
+            ('Cleanup', ['0', '0', '0', 'other-pod', ''], 0),
+            ('Cleanup', ['0', 'LIVE', '0', 'other-pod', ''], 0),
+            ('Cleanup', ['3', 'LIVE', '0', 'other-pod', '', 'ignored'], 3),
             ('FindNTFS', [], 1), ('FindNTFS', ['other-pod'], 1),
             ('FindNTFS', ['', 'other-container'], 1), ('FindNTFS', ['other-pod', ''], 1),
             ('FindNTFS', ['other-pod', 'other-container'], 0),
@@ -1030,11 +1050,39 @@ class RecoveryTests(unittest.TestCase):
                     ]])
                     self.assertEqual(result.stdout, '/dev/sda2\n/dev/sda3\n/dev/sda4\n')
 
+    def test_Cleanup_RemovesOnlyThisRunsTemporaryArchiveAndKeepsTheStatus(self):
+        # Cleanup's fifth argument names this run's temporary archive: only that file is removed, an archive at the
+        #   final path is left byte-identical, and the status is the original one even when the removal fails (the
+        #   path is a directory) or there is nothing to remove.
+        source = recovery.read_text()
+        helper = re.search(r'^function Cleanup \(\) \{\n.*?^\}', source, re.MULTILINE | re.DOTALL).group()
+        final = self.out / 'guest-fs--crash-info--sda3.tgz'
+        final.write_bytes(b'published archive bytes')
+        cases = (('3', 'file', 3), ('0', 'file', 0), ('3', 'directory', 3), ('0', 'missing', 0), ('3', '', 3))
+        for (status, kind, expected) in cases:
+            with self.subTest(status=status, kind=kind):
+                temporary = self.out / '.guest-fs--crash-info--sda3.tgz.AbC123'
+                if kind == 'file':
+                    temporary.write_bytes(b'partial archive')
+                elif kind == 'directory':
+                    temporary.mkdir()
+                path = '' if not kind else str(temporary)
+                command = ('set -euxo pipefail; shopt -s inherit_errexit\ntypeset ns=fixture-ns\n' + helper +
+                           '\nCleanup "$@"\n')
+                result = subprocess.run(['bash', '-c', command, 'cleanup-fixture', status, '0', '0', '', path],
+                                        env=self.env, text=True, capture_output=True, check=False, timeout=10)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(final.read_bytes(), b'published archive bytes')
+                self.assertEqual(temporary.exists(), kind == 'directory')
+                self.assertEqual(self.Calls(), [])
+                if kind == 'directory':
+                    temporary.rmdir()
+
     def test_CleanupAndFindNTFS_HaveDirectMainAndExitCallers(self):
         source = recovery.read_text()
         self.assertIn('done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")',
                       source)
-        self.assertIn('"${hlprPod}"\' EXIT', source)
+        self.assertIn('"${hlprPod}" "${archiveTmp}"\' EXIT', source)
         self.assertNotIn('ntfsOutput', source)
         self.assertNotRegex(source, r'\bcontainer=|\$\{container\}|\bdevice=|\$\{device\}')
         self.assertNotIn('Cleanup ||', source)
@@ -1639,6 +1687,46 @@ class ArchiveRecoveryTests(unittest.TestCase):
                 self.assertEqual((case.out / 'guest-fs--crash-info--sda3.tgz').read_bytes(), before)
                 case.AssertOnlyArchiveChecks(1)
                 case.AssertDeleted()
+
+    def Interrupt(self, signum, env):
+        '''
+        Run the extractor in a new session and, once a stand-in reports it is writing the archive or checking it, send
+        `signum` to the whole process group, as a terminal interrupt or the watcher's timeout does. Return the status.
+        '''
+        self.meta.write_text(json.dumps(self.metadata))
+        process = subprocess.Popen([str(recovery), '--metadata', str(self.meta)],
+                                   env=dict(self.env, VIRTCTL_STAYS_ATTACHED='1', **env), stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 30
+            while not (self.root / 'interrupt-ready').exists():
+                self.assertLess(time.monotonic(), deadline, 'the stand-in never started')
+                self.assertIsNone(process.poll(), 'the extractor ended before the interrupt')
+                time.sleep(0.05)
+            os.killpg(process.pid, signum)
+            return process.wait(timeout=60)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+    def test_Extractor_InterruptDuringTheArchiveOrItsCheckRemovesOnlyTheTemporaryArchive(self):
+        # An interrupt or TERM while the helper's tar writes the temporary archive, or while the read-only check reads
+        #   it: the extractor ends by that signal after its EXIT cleanup, which removes this run's temporary archive and
+        #   deletes the helper once; the earlier run's archive keeps its bytes and nothing new is published.
+        for (phase, env) in (('tar', {'SCENARIO': 'tar-hang'}), ('check', {'ARCHIVE_CHECK': 'hang'})):
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(phase=phase, signal=signum.name):
+                    case = ArchiveRecoveryTests('test_Extractor_ArchiveContainsOnlyRequestedFilesAndSummaryRemainsDeferred')
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    before = case.ExistingArchive()
+                    self.assertEqual(case.Interrupt(signum, env), -signum)
+                    self.assertEqual((case.out / 'guest-fs--crash-info--sda3.tgz').read_bytes(), before)
+                    self.assertEqual(sorted(path.name for path in case.out.glob('*guest-fs--crash-info--*')),
+                                     ['guest-fs--crash-info--sda3.tgz'])
+                    case.AssertOnlyArchiveChecks(1 if phase == 'check' else 0)
+                    case.AssertDeleted()
 
     def test_Extractor_FailedRenameRemovesTheTemporaryArchive(self):
         # The archive is accepted but cannot be renamed into place (the final path is a directory): the temporary file
