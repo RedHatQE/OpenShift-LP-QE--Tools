@@ -99,6 +99,31 @@ def test_ArtifactType_RejectsMalformedSyntheticArtifacts(fxtReliability, fxtArti
     assert fxtReliability.ArtifactType(fxtArtifacts.Write(name, data), kind) == expected
 
 
+# bsod-watcher.sh gives the check of a downloaded memory dump 60 s, so the export is read in one pass: opened once, as
+#   one gzip stream that the tar scan reads and that is then read to its end (no second open by path, which would
+#   decompress it again).
+@pytest.mark.parametrize('payload', [
+    pytest.param(None, id='standard-layout'),
+    pytest.param(ElfCoreBytes(programCount=0), id='kubevirt-layout'),
+])
+def test_ArtifactType_OpensAMemoryExportOnceAsOneGzipStream(fxtReliability, fxtArtifacts, monkeypatch, payload):
+    path = fxtArtifacts.Write('vm-memory.elf.tar.gz', MemoryTargzBytes(payload=payload))
+    (gzipOpen, tarOpen, calls) = (fxtReliability.gzip.open, fxtReliability.tarfile.open, [])
+
+    def GzipOpen(*args, **kwargs):
+        calls.append('gzip.open')
+        return gzipOpen(*args, **kwargs)
+
+    def TarOpen(*args, **kwargs):
+        calls.append(f'tarfile.open(mode={kwargs.get("mode")}, fileobj={kwargs.get("fileobj") is not None})')
+        return tarOpen(*args, **kwargs)
+
+    monkeypatch.setattr(fxtReliability.gzip, 'open', GzipOpen)
+    monkeypatch.setattr(fxtReliability.tarfile, 'open', TarOpen)
+    assert fxtReliability.ArtifactType(path, 'memory') == (True, 'tar.gz[elf]')
+    assert calls == ['gzip.open', 'tarfile.open(mode=r:, fileobj=True)']
+
+
 # A complete extraction archive with one member replaced (or, with None, left out).
 def ArchiveWith(name: str, data: bytes | None) -> bytes:
     files = ExtractionFiles()

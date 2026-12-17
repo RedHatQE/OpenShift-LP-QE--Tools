@@ -539,6 +539,18 @@ AssertNoPvcChange() {
   AssertStoppedInStorage
   [[ "$output" == *'preflight-rhov: ERROR: [storage] cannot determine VM memory from the running VMI (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'* ]]
   [ "$(grep -c '^get pvc fixture-memory' "$OC_LOG" || true)" -eq 0 ]; AssertNoPvcChange
+  # A malformed VMI memory request is refused the same way (no fallback to .spec.domain.memory.guest or the template):
+  # <request JSON>|<error after "preflight-rhov: ERROR: [storage] ">
+  typeset item=''
+  for item in '"lots"|cannot parse VM memory value: lots' '"16Gix"|cannot parse VM memory value: 16Gix' \
+      '{"value":"16Gi"}|cannot parse VM memory value: {' '""|cannot determine VM memory from the running VMI'; do
+    jq --argjson memory "${item%%|*}" '.spec.domain.resources.requests.memory = $memory | .spec.domain.memory.guest = "16Gi"' \
+      "$fixtures/vmi-running.json" > "$vmiJson"
+    ResetPreflightRun; preflightEnvArr=(VMI_JSON="$vmiJson"); RunPreflight
+    AssertStoppedInStorage || { echo "case $item: not stopped in the storage phase (status $status)" >&2; false; }
+    [[ "$output" == *"preflight-rhov: ERROR: [storage] ${item#*|}"* ]] || { echo "case $item: unexpected output" >&2; false; }
+    [ "$(grep -c '^get pvc fixture-memory' "$OC_LOG" || true)" -eq 0 ]; AssertNoPvcChange
+  done
 }
 
 # AssertProbedAndRecorded IMAGE: preflight passed, its probe Pod ran exactly IMAGE and the metadata records IMAGE as the

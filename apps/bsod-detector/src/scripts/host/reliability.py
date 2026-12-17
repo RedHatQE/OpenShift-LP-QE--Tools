@@ -236,39 +236,45 @@ def ValidateElf(path: Path, data: bytes, innerSize: int = 0) -> bool:
 
 
 def ValidateMemoryTargz(path: Path) -> tuple[bool, str]:
-    '''Validate virtctl memory-dump tar.gz: exactly one *.memory.dump ET_CORE member.'''
+    '''
+    Validate virtctl memory-dump tar.gz: exactly one *.memory.dump ET_CORE member.
+
+    One forward pass over the gzip stream: the tar members in order, the first 64 bytes of each dump member on the way,
+    then the rest of the stream in 1 MiB reads. Only its end checks the gzip trailer (CRC-32 and length), which the tar
+    scan alone never reaches, so an export without it is not accepted in either ELF layout.
+    '''
+    chunkSize = 1 << 20
     try:
-        with tarfile.open(str(path), 'r:gz') as tar:
-            members = tar.getmembers()
-        dumpMembers = [m for m in members if m.isfile() and m.name.endswith('.memory.dump')]
-        if len(dumpMembers) != 1:
-            return False, f'tar.gz[expected-1-dump-member,got-{len(dumpMembers)}]'
-        member = dumpMembers[0]
-        if member.size < 64:
-            return False, 'tar.gz[elf-too-small]'
-        with tarfile.open(str(path), 'r:gz') as tar:
-            handle = tar.extractfile(member)
-            if handle is None:
-                return False, 'tar.gz[member-unreadable]'
-            elfBytes = handle.read(64)
-        # KubeVirt memory dumps use non-standard ELF headers (e_ehsize=0, e_phentsize=0).
-        # Validate by checking ELF magic + ET_CORE type only.
-        if len(elfBytes) < 16 or elfBytes[:4] != b'\x7fELF':
-            return False, 'tar.gz[not-elf]'
-        endian = '<' if elfBytes[5] == 1 else '>'
-        eType = struct.unpack_from(endian + 'H', elfBytes, 0x10)[0]
-        if eType != 4:  # ET_CORE = 4
-            return False, 'tar.gz[not-elf]'
-        layout = ElfCoreLayout(elfBytes)
-        # layout None: ELF magic + ET_CORE confirmed; layout non-standard (no program header check).
-        if layout is not None:
-            _class, _order, _hdr, phOffset, phEntrySize, phCount = layout
-            if phOffset + phEntrySize * phCount > member.size:
-                return False, 'tar.gz[elf-phdr-outside-member]'
-        # Only the end of the gzip stream checks its trailer (CRC-32 and length): the tar scan and the member read above
-        # still succeed when it is missing. Read the stream to its end in bounded chunks before either layout is accepted.
+        dumps = []  # (member, its first 64 bytes or None when unreadable)
         with gzip.open(path, 'rb') as gz:
-            while gz.read(1 << 20):
+            with tarfile.open(fileobj=gz, mode='r:') as tar:
+                for member in tar:
+                    if member.isfile() and member.name.endswith('.memory.dump'):
+                        handle = tar.extractfile(member)
+                        dumps.append((member, None if handle is None else handle.read(64)))
+            if len(dumps) != 1:
+                return False, f'tar.gz[expected-1-dump-member,got-{len(dumps)}]'
+            (member, elfBytes) = dumps[0]
+            if member.size < 64:
+                return False, 'tar.gz[elf-too-small]'
+            if elfBytes is None:
+                return False, 'tar.gz[member-unreadable]'
+            # KubeVirt memory dumps use non-standard ELF headers (e_ehsize=0, e_phentsize=0).
+            # Validate by checking ELF magic + ET_CORE type only.
+            if len(elfBytes) < 16 or elfBytes[:4] != b'\x7fELF':
+                return False, 'tar.gz[not-elf]'
+            endian = '<' if elfBytes[5] == 1 else '>'
+            eType = struct.unpack_from(endian + 'H', elfBytes, 0x10)[0]
+            if eType != 4:  # ET_CORE = 4
+                return False, 'tar.gz[not-elf]'
+            layout = ElfCoreLayout(elfBytes)
+            # layout None: ELF magic + ET_CORE confirmed; layout non-standard (no program header check).
+            if layout is not None:
+                _class, _order, _hdr, phOffset, phEntrySize, phCount = layout
+                if phOffset + phEntrySize * phCount > member.size:
+                    return False, 'tar.gz[elf-phdr-outside-member]'
+            # The rest of the stream after the tar end: reading it to its end checks the trailer.
+            while gz.read(chunkSize):
                 pass
         return True, 'tar.gz[elf]'
     except (tarfile.TarError, EOFError, OSError, struct.error):
