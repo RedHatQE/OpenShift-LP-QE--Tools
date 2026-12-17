@@ -785,6 +785,14 @@ AssertRecoveryFailed() {
     AssertNoMockCalls
     [ ! -e "${BATS_TMPDIR}/evidence" ]
   done
+  # Nine digits pass ValidateConfig: the watcher goes on to its preflight, here the stand-in that must not run.
+  rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected"
+  mkdir "${BATS_TMPDIR}/evidence"
+  run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" BSOD_DET__TIMEOUT__ARMED=999999999 \
+    bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${BATS_TMPDIR}/evidence"
+  printf '%s\n' "${output}"
+  if grep -qF 'must be positive integers' <<<"${output}"; then false; fi
+  grep -q '^preflight-rhov\.sh ' "${MOCK_DIR}/calls"
 }
 
 @test 'watcher startup: without bridge--host-guest.py next to it, the watcher stops with a clear error before preflight' {

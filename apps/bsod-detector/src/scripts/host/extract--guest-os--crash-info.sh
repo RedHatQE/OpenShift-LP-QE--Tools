@@ -202,17 +202,17 @@ function Cleanup () {
 
 typeset hlprPod="libguestfs-tools-${guestPVC}"
 typeset helperPodCtr='libguestfs'
-typeset podRef='' vmJson='' ntfsList=''
+typeset podRef='' ntfsList=''
 typeset -i guestfsPid=0 guestfsStdIn=0
 typeset archiveTmp=''
 trap 'Cleanup $? ${guestfsPid} ${guestfsStdIn} "${hlprPod}" "${archiveTmp}"' EXIT
 
-# The status is parsed only after the read succeeded: a failed read stops the extractor with its status, before the
-# helper starts, even when it printed a Stopped VM first.
-vmJson="$(oc -n "${ns}" get vm/"${vm}" -o json)"
+# One pipeline under pipefail: a failed read fails it, before the helper starts, even when it printed a Stopped VM first
+# (the status is the read's, or jq's when the check fails too). The VM JSON goes only to jq, never to the xtrace.
+oc -n "${ns}" get vm/"${vm}" -o json |
 jq -es '
     ((length == 1) and (.[0].status.printableStatus == "Stopped"))
-' 0<<<"${vmJson}" 1> /dev/null
+' 1> /dev/null
 
 # The `virtctl guestfs` names the helper Pod as `libguestfs-tools-<pvc>`.
 # Do NOT adopt or delete a same-name Pod that existed before this run.

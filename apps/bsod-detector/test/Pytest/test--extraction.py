@@ -47,8 +47,8 @@ def test_Extractor_RequiresAStoppedVmBeforeStartingTheGuestfsHelper(fxtExtractor
     stoppedCheck = script.index('jq -es \'\n    ((length == 1) and (.[0].status.printableStatus == "Stopped"))\n\'')
     # Fail closed: errexit is on before the check, so a VM that is not Stopped ends the run there.
     assert script.index('set -euxo pipefail; shopt -s inherit_errexit\n') < stoppedCheck
-    # The VM is read in a checked assignment, so a failed read also ends the run before the check.
-    vmRead = script.index('vmJson="$(oc -n "${ns}" get vm/"${vm}" -o json)"\n')
+    # The VM is read in the same pipeline as the check (pipefail), so a failed read also ends the run there.
+    vmRead = script.index('oc -n "${ns}" get vm/"${vm}" -o json |\njq -es \'\n')
     helper = script.index('exec virtctl -n "${ns}" guestfs')
     partitionScan = script.index('ntfsList="$(FindNTFS "${hlprPod}" "${helperPodCtr}")"\n')
     assert vmRead < stoppedCheck < helper < partitionScan

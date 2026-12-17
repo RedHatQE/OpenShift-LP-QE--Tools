@@ -257,7 +257,8 @@ Before you start:
   already Running (`runStrategy: Manual`, a responding QEMU guest agent) and prepared with `configure--OS.ps1`. Neither
   the fixture nor the runner starts it.
 - **Storage**: an existing evidence directory, given as an absolute path that is not a symlink, which you can write to.
-  Preflight refuses an `overlay`, `tmpfs`, `ramfs` or `rootfs` filesystem and less than 20 GiB free (default). The
+  Preflight refuses an `overlay`, `tmpfs`, `ramfs` or `rootfs` filesystem, the root filesystem (a containing mount at
+  `/`, unless the test identity marker is present) and less than 20 GiB free (default). The
   system-disk PVC and the snapshot class must be as the runner README lists.
 - **Side effects** (the runner README's [Effects](../../src/scripts/bsod-pipeline/README.md#effects)):
   - Preflight creates the memory-dump and evidence PVCs when they are missing and keeps them. It runs and deletes a

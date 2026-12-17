@@ -1,6 +1,7 @@
 '''Artifact classification, structural validation and metadata in reliability.py, on synthetic files only.'''
 import hashlib
 import io
+import random
 import re
 import struct
 import tarfile
@@ -169,6 +170,81 @@ def test_PngRows_GivesTheScanlinesInStreamOrder(fxtReliability, size, interlace,
     assert fxtReliability.PngRows(*size, 8, 2, interlace) == expected
 
 
+# Deterministic pseudo-random pixel bytes (most of them above 4, the largest filter type), so a check that looked at
+#   anything but each row's first byte, or stepped over rows wrongly, would reject valid images.
+def Pixels(count: int, seed: int = 1) -> bytes:
+    return random.Random(seed).randbytes(count)
+
+
+def Scanlines(rows: list[int], badRow: int | None = None) -> bytes:
+    '''Image data of rows of the given pixel byte counts (in stream order), filter type 0, or 5 for row `badRow`.'''
+    return b''.join(bytes([5 if index == badRow else 0]) + Pixels(size, index) for (index, size) in enumerate(rows))
+
+
+# A 4 x 4 RGB Adam7 image: passes 1, 4, 5, 6 and 7 hold 1, 1, 1, 2 and 2 rows of 1, 1, 2, 2 and 4 pixels.
+ADAM7_4X4_ROWS = [3, 3, 6, 6, 6, 12, 12]
+# A non-interlaced RGB image whose inflated data (720 rows of 1 + 1500 bytes) is above the 1 MiB inflate step, with
+#   incompressible pixels, so both the input slices and the output steps of the check repeat.
+LARGE_ROWS = [3 * 500] * 720
+
+
+@pytest.mark.parametrize(('png', 'expected'), [
+    pytest.param(PngBytes(width=7, height=5, imageData=zlib.compress(Scanlines([21] * 5))), True, id='plain-random'),
+    pytest.param(PngBytes(width=7, height=5, imageData=zlib.compress(Scanlines([21] * 5, badRow=4))), False,
+                 id='plain-bad-last-row'),
+    pytest.param(PngBytes(width=4, height=4, header=(8, 2, 0, 0, 1), imageData=zlib.compress(Scanlines(ADAM7_4X4_ROWS))),
+                 True, id='adam7-random'),
+    pytest.param(PngBytes(width=4, height=4, header=(8, 2, 0, 0, 1),
+                          imageData=zlib.compress(Scanlines(ADAM7_4X4_ROWS, badRow=4))), False,
+                 id='adam7-bad-row-inside-pass-6'),
+    pytest.param(PngBytes(width=4, height=4, header=(8, 2, 0, 0, 1),
+                          imageData=zlib.compress(Scanlines(ADAM7_4X4_ROWS, badRow=6))), False,
+                 id='adam7-bad-last-row'),
+    pytest.param(PngBytes(width=500, height=720, imageData=zlib.compress(Scanlines(LARGE_ROWS)), idatParts=3), True,
+                 id='above-one-inflate-step'),
+    pytest.param(PngBytes(width=500, height=720, imageData=zlib.compress(Scanlines(LARGE_ROWS, badRow=700))), False,
+                 id='above-one-inflate-step-bad-late-row'),
+    # A PLTE is part of the chunks before the image data: one between IDAT chunks, or a palette image's only PLTE after
+    #   them, is refused.
+    pytest.param(PngBytes(width=8, height=8, idatParts=2, betweenIdat=PngChunk(b'PLTE', bytes(6))), False,
+                 id='plte-between-idat'),
+    pytest.param(PngBytes(width=9, height=2, header=(1, 3, 0, 0, 0), imageData=zlib.compress(PngScanlines(2, 2, 1)),
+                          idatParts=1, betweenIdat=PngChunk(b'PLTE', bytes(6))), False, id='palette-plte-after-idat'),
+])
+def test_ValidatePng_ChecksEveryRowAndTheChunkOrder(fxtReliability, fxtArtifacts, png, expected):
+    path = fxtArtifacts.Write('bsod-screenshot.png', png)
+    assert fxtReliability.ArtifactType(path, 'screenshot') == (expected, 'png')
+
+
+def test_ValidatePng_RejectsAnImageAboveTheDecodedSizeBoundWithoutInflating(fxtReliability, fxtArtifacts, monkeypatch):
+    # 32768 x 32768 RGBA is within the dimension bound but decodes to 4 GiB, above PNG_MAX_IMAGE_BYTES: refused before
+    #   any image data is inflated.
+    calls = []
+    monkeypatch.setattr(fxtReliability, 'PngImageDataValid', lambda *args: calls.append(args) or True)
+    path = fxtArtifacts.Write('bsod-screenshot.png', PngBytes(width=32768, height=32768, header=(8, 6, 0, 0, 0),
+                                                              imageData=zlib.compress(b'\x00')))
+    assert fxtReliability.ArtifactType(path, 'screenshot') == (False, 'png')
+    assert calls == []
+    # The same stand-in is reached for an image within the bound.
+    assert fxtReliability.ArtifactType(fxtArtifacts.Write('small.png', PngBytes()), 'screenshot') == (True, 'png')
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(('chunks', 'expected'), [
+    pytest.param([b'ab\x01'], 2, id='non-zero-end'),
+    pytest.param([b'ab\x01', bytes(5)], 2, id='all-zero-chunk-moves-nothing'),
+    pytest.param([bytes(3), b'\x00\x07\x00\x00'], 4, id='trailing-zeros-scanned'),
+    pytest.param([bytes(8)], -1, id='only-zeros'),
+    pytest.param([], -1, id='empty'),
+])
+def test_TarTailStream_CountsBytesAndTheLastNonZeroOne(fxtReliability, chunks, expected):
+    stream = fxtReliability.TarTailStream(io.BytesIO(b''.join(chunks)))
+    for chunk in chunks:
+        assert stream.read(len(chunk)) == chunk
+    assert stream.read(1) == b''
+    assert (stream.size, stream.lastNonZero) == (sum(map(len, chunks)), expected)
+
+
 # bsod-watcher.sh gives the check of a downloaded memory dump 60 s, so the export is read in one pass: opened once, as
 #   one gzip stream that the tar scan reads and that is then read to its end (no second open by path, which would
 #   decompress it again).
@@ -237,6 +313,12 @@ ARCHIVE_NAME = 'guest-fs--crash-info--sda3.tgz'
     # The tar ending, inside a complete gzip stream: the members alone, one of the two end blocks, or a non-zero block
     #   after the members, are rejected; recompressing the whole tar is the control.
     pytest.param(RecompressedTar(ExtractionArchiveBytes()), (True, 'archive'), id='recompressed-control'),
+    # Exactly the two end blocks, without record padding, pass; one byte less, or a non-zero byte after them, fail.
+    pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=1024), (True, 'archive'), id='tar-exactly-two-end-blocks'),
+    pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=1023), (False, 'archive[corrupt]'),
+                 id='tar-end-blocks-one-byte-short'),
+    pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=1024, after=b'\x01'), (False, 'archive[corrupt]'),
+                 id='tar-junk-after-end-blocks'),
     pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=0), (False, 'archive[corrupt]'),
                  id='tar-end-blocks-missing'),
     pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=512), (False, 'archive[corrupt]'),

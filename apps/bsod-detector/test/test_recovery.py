@@ -834,7 +834,7 @@ class RecoveryTests(unittest.TestCase):
         (external / 'events.json').write_text('external-stale')
         (self.out / 'nested alias').symlink_to(external, target_is_directory=True)
         result = self.RunRecovery('api-error')
-        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn('mock API unavailable', result.stderr)
         self.assertNotIn('Pre-existing extraction artifact rejected:', result.stderr)
         self.assertEqual([call[0] for call in self.Calls()], ['get'])
@@ -907,6 +907,8 @@ class RecoveryTests(unittest.TestCase):
         result = self.RunRecovery('vm-api-partial')
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assertIn('mock VM API unavailable', result.stderr)
+        # The VM JSON goes only to jq: the trace never shows it.
+        self.assertNotIn('printableStatus', result.stderr.replace('.[0].status.printableStatus', ''))
         self.assertEqual(self.Calls(), [['get', 'vm', 'fixture-vm', '-n', 'fixture-ns', '-o', 'json']])
         self.assertFalse(self.VirtctlArgv())
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.out.iterdir()})
@@ -936,8 +938,8 @@ class RecoveryTests(unittest.TestCase):
                 self.assertFalse(case.VirtctlArgv())
                 self.assertEqual(before, {path.name: path.read_bytes() for path in case.out.iterdir()})
                 if scenario == 'api-error':
-                    # The read's own status, no longer jq's verdict on its empty output.
-                    self.assertEqual(result.returncode, 17, result.stderr)
+                    # The read printed nothing and failed, so the check fails too: the pipeline gives jq's status.
+                    self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn('mock API unavailable', result.stderr)
 
     def test_Extractor_UnsafeFailuresStopScript(self):
@@ -966,7 +968,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_Cleanup_EmptyHelperExitTrapMakesNoCleanupCalls(self):
         result = self.RunRecovery('api-error')
-        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual([call[0] for call in self.Calls()], ['get'])
         self.assertIn('Cleanup', result.stderr)
         self.assertNotIn('parameter null or not set', result.stderr)
@@ -1883,8 +1885,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
                                    str(case.meta), str(case.root / 'pipeline.log')]
                     result = subprocess.run(command, cwd=case.root, env=env,
                                             text=True, capture_output=True, timeout=10)
-                    # A failed VM read gives its own status (the mock's 17), a VM that is not Stopped jq's 1.
-                    self.assertEqual(result.returncode, 17 if scenario == 'api-error' else 1, result.stderr)
+                    # The read and the check run as one pipeline; both early failures end with jq's status, 1.
+                    self.assertEqual(result.returncode, 1, result.stderr)
                     diagnostics = result.stderr
                     if consumer == 'watcher':
                         diagnostics += (case.root / 'pipeline.log').read_text()

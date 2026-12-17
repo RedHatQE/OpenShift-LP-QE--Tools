@@ -52,6 +52,8 @@ EOF
 }
 
 teardown() {
+  # A collector the TERM test started in its own process group, if an assertion stopped the test before it ended.
+  [ -z "${collector:-}" ] || kill -KILL -- "-${collector}" 2> /dev/null || true
   teardown_temp
 }
 
@@ -235,13 +237,15 @@ EOF
   # TERM to the collector's process group while the inert virsh stand-in waits: the stand-in publishes a marker, polled
   #   with a bound, so the private directory is known to exist before TERM; it is gone after it.
   printf '#!/usr/bin/env bash\n: > %q\nexec sleep 30\n' "$BATS_TMPDIR/virsh-ready" > "$BATS_TMPDIR/mockbin/virsh"
-  setsid bash "$SCRIPT" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm > /dev/null 2>&1 &
-  typeset collector=$! termStatus=0 tries=0
+  setsid bash "$SCRIPT" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm > /dev/null 2>&1 3>&- &
+  collector=$!
+  typeset termStatus=0 tries=0
   while [ ! -e "$BATS_TMPDIR/virsh-ready" ] && ((tries++ < 300)); do sleep 0.1; done
   [ -e "$BATS_TMPDIR/virsh-ready" ]
   [ -n "$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]
   kill -TERM -- "-$collector"
   wait "$collector" || termStatus=$?
+  collector=''
   [ "$termStatus" -eq 143 ]
   [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
 }

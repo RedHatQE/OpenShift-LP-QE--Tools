@@ -168,8 +168,8 @@ def PngRows(width: int, height: int, bitDepth: int, colorType: int, interlace: i
 def PngImageDataValid(compressed: bytes, runs: list[tuple[int, int]]) -> bool:
     '''
     True when the combined IDAT data is one complete zlib stream, with nothing after it, that inflates to exactly the
-    scanlines of `runs`, each starting with a filter type of 0 to 4. Inflated in bounded steps; the caller bounds the
-    total size.
+    scanlines of `runs`, each starting with a filter type of 0 to 4. Inflated in bounded steps of input and output, so
+    neither the work nor the memory grows with the square of the data; the caller bounds the total size.
     '''
     expected = sum(rowBytes * count for (rowBytes, count) in runs)
     rowLengths = (rowBytes for (rowBytes, count) in runs for _ in range(count))
@@ -178,10 +178,16 @@ def PngImageDataValid(compressed: bytes, runs: list[tuple[int, int]]) -> bool:
     rowBytes = next(rowLengths)
     produced = 0
     decoder = zlib.decompressobj()
-    pending = compressed
     step = 1 << 20
+    source = memoryview(compressed)
+    taken = 0
+    pending: bytes | memoryview = b''
     try:
         while True:
+            # At most `step` new input bytes per call, so the unconsumed rest zlib keeps (and copies) stays small.
+            if not pending and taken < len(source):
+                pending = source[taken:taken + step]
+                taken += len(pending)
             output = decoder.decompress(pending, step)
             pending = decoder.unconsumed_tail
             if produced + len(output) > expected:
@@ -192,19 +198,21 @@ def PngImageDataValid(compressed: bytes, runs: list[tuple[int, int]]) -> bool:
                 nextRow += rowBytes
                 rowBytes = next(rowLengths, expected)
             produced += len(output)
-            if not pending and len(output) < step:
+            if decoder.eof or (not pending and taken >= len(source) and len(output) < step):
                 break
         tail = decoder.flush()
     except zlib.error:
         return False
-    return not tail and decoder.eof and not decoder.unused_data and produced == expected
+    # Anything after the end of the stream, in the slice that held it or in a later one, is data after the image data.
+    return (not tail and decoder.eof and not decoder.unused_data and not pending and taken >= len(source)
+            and produced == expected)
 
 
 def ValidatePng(path: Path) -> bool:
     '''
-    Verify the PNG signature, chunk CRCs, a well-formed IHDR first, a PLTE for a palette image, consecutive IDAT chunks
-    whose image data decodes to the scanlines IHDR describes (within PNG_MAX_DIMENSION and PNG_MAX_IMAGE_BYTES), and
-    IEND last.
+    Verify the PNG signature, chunk CRCs, a well-formed IHDR first, a PLTE before the image data of a palette image,
+    consecutive IDAT chunks whose image data decodes to the scanlines IHDR describes (within PNG_MAX_DIMENSION and
+    PNG_MAX_IMAGE_BYTES), and IEND last.
     '''
     data = path.read_bytes()
     if len(data) < 45 or not data.startswith(b'\x89PNG\r\n\x1a\n'):
@@ -235,16 +243,17 @@ def ValidatePng(path: Path) -> bool:
                 return False
             if interlace not in (0, 1):
                 return False
-        elif chunkType == b'PLTE':
-            seenPlte = True
         elif chunkType == b'IDAT':
-            if idatEnded:
+            # The IDAT chunks are consecutive, and a palette image's PLTE comes before them.
+            if idatEnded or (header[3] == 3 and not seenPlte):
                 return False
             idatChunks.append(payload)
-        elif idatChunks:
-            idatEnded = True
+        else:
+            # Any other chunk, a PLTE too, ends the image data.
+            idatEnded = idatEnded or bool(idatChunks)
+            seenPlte = seenPlte or chunkType == b'PLTE'
         if chunkType == b'IEND':
-            if length != 0 or end != len(data) or not idatChunks or (header[3] == 3 and not seenPlte):
+            if length != 0 or end != len(data) or not idatChunks:
                 return False
             runs = PngRows(*header[0:4], header[6])
             if sum(rowBytes * count for (rowBytes, count) in runs) > PNG_MAX_IMAGE_BYTES:
@@ -413,9 +422,10 @@ class TarTailStream:
 
     def read(self, size: int = -1) -> bytes:
         data = self.stream.read(size)
-        kept = len(data.rstrip(b'\0'))
-        if kept:
-            self.lastNonZero = self.size + kept - 1
+        # Cheap in the common cases: data ending in a non-zero byte, and all-zero data (tar padding, zero regions of a
+        #   page-file copy), which moves nothing; only the trailing zeros of other data are scanned.
+        if data and (data[-1] or data != bytes(len(data))):
+            self.lastNonZero = self.size + len(data.rstrip(b'\0')) - 1
         self.size += len(data)
         return data
 

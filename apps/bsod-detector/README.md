@@ -88,7 +88,7 @@ checks; preflight first uploads the validator and its data file).
 
 ## Evidence Directory Contents
 
-By default, a run writes under `${HOME}/bsod-evidence/` (created when missing); `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem and free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the watcher files below:
+By default, a run writes under `${HOME}/bsod-evidence/` (created when missing); `BSOD_DET__EVIDENCE__DIR` can select another existing evidence directory, which preflight checks for a persistent filesystem that is not the root filesystem, and for free space. `src/scripts/bsod-pipeline/bsod-runner.sh` runs `bsod-watcher.sh`, which writes the watcher files below:
 
 | File | Typical Size | Phase | Produced by | Description |
 |---|---|---|---|---|
@@ -958,7 +958,7 @@ apps/bsod-detector/
 | `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | No | `20` | Free space preflight requires on the filesystem that contains the evidence directory (0 disables) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |
-| `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout (this and the other runner and watcher timeouts are whole seconds of at most 9 digits) |
+| `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout. It, `BSOD_DET__ARMED__TIMEOUT` and `BSOD_DET__PREFLIGHT__TIMEOUT` (runner), and the watcher's counts and its armed, memory and recovery budgets, are whole numbers of at most 9 digits; the watcher's preflight and capture budgets go only to `timeout(1)`, which also accepts suffixed durations |
 | `BSOD_DET__TIMEOUT__RECOVERY` | No | `3600` | Seconds the watcher allows the offline extraction; a timeout is recorded as a `recovery` stage error and fails the run |
 | `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
 | `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned image in `src/data/guestfs-image.json` | The run's digest-pinned guestfs image: preflight probes it and the offline extraction runs it |

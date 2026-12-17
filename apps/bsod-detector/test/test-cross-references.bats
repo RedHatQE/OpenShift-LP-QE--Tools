@@ -18,7 +18,7 @@ print(len(bad))
 #   print the directory, giving testDir two lines (and invalid unittest paths). Run on the lines up to that assignment,
 #   in a copy of the test layout, from the copy's root as the README's relative call does.
 @test "run-tests.sh resolves its directory as one path when CDPATH is exported" {
-  tree="$BATS_TMPDIR/cdpath tree"
+  tree="$BATS_TEST_TMPDIR/cdpath tree"
   mkdir -p "$tree/test"
   { sed -n '1,/^testDir=/p' "$TESTS_DIR/run-tests.sh"; printf 'printf "%%s\\n" "${testDir}"\n'; } > "$tree/test/run-tests.sh"
   [ "$(grep -c '^testDir=' "$tree/test/run-tests.sh")" -eq 1 ]

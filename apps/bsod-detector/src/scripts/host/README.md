@@ -314,7 +314,7 @@ upstream's 500s Pending limit).
 
 **Responsibilities**:
 - Validate output path and preflight metadata integrity
-- Require the metadata target VM's printable status to be **Stopped**: the `oc get vm` output is parsed only after the read succeeded, so a failed read stops the extractor with its status before the helper starts, even when it printed a Stopped VM first. Empty/malformed responses and non-Stopped statuses block extraction too; no VMI absence or namespace-wide PVC scan is performed. This point-in-time status check is not an exclusive PVC lock.
+- Require the metadata target VM's printable status to be **Stopped**: `oc get vm` and the jq check run as one pipeline under `pipefail`, so a failed read stops the extractor before the helper starts, even when it printed a Stopped VM first (with the read's status, or jq's when the check fails too); the VM JSON goes only to jq, not to the trace. Empty/malformed responses and non-Stopped statuses block extraction too; no VMI absence or namespace-wide PVC scan is performed. This point-in-time status check is not an exclusive PVC lock.
 - Reject a pre-existing `libguestfs-tools-<pvc>` Pod with one `oc get` before starting virtctl; it is never adopted or
   deleted.
 - Run `virtctl -n <ns> guestfs --vm <vm> --image <image> <pvc>` as a Bash coprocess. Its PID is saved at once, its
@@ -345,7 +345,7 @@ creating the file and the extractor recording its name, and in rare runs under t
 TERM to the extractor and again to its process group: in about 2% of inert test runs on that path, Bash ended by TERM
 without running its EXIT trap. A file left this way is hidden, matches neither `guest-fs--crash-info--*.tgz` nor the
 summary's classification, and never replaces an archive.
-- Archive-only output has no loose EVTX or implicit unpacking. The extractor's final summary call is commented out, so a run in which no partition gives an accepted archive returns zero without one; an archive it writes passed the read-only archive check. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result; it requires the archive, which the watcher and the summary check read-only (a complete gzip tar with `MEMORY.DMP` and both EVTX logs). The extractor no longer generates JSON or checksums.
+- Archive-only output has no loose EVTX or implicit unpacking. The extractor's final summary call is commented out, so a run whose discovery lists NTFS partitions but in which none gives an accepted archive (failed probes or copies, rejected archives) returns zero without one; an archive it writes passed the read-only archive check. The separate watcher `natural-rhov` summary does not require loose EVTX files, a checksum manifest or a stage result; it requires the archive, which the watcher and the summary check read-only (a complete gzip tar with `MEMORY.DMP` and both EVTX logs). The extractor no longer generates JSON or checksums.
 - Do not invoke the commented final `reliability.py write-summary` call or write a fresh `extraction-summary.json`
 
 **Output structure**:
@@ -520,8 +520,8 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 1. Select the guestfs image (`--guestfs-image`, else `BSOD_DET__GUEST_FS__CTR_IMG`, else the pinned default; legacy variables
    checked), read the five required metadata fields, check the selection against a `bash+guestfish-v2` recorded image, name
    the image, and create the shared output directory.
-2. Read the target VM in a checked assignment (a failed read stops the extractor with its status) and require its
-   printableStatus Stopped.
+2. Read the target VM and require its printableStatus Stopped in one `pipefail` pipeline (a failed read stops the
+   extractor).
 3. Reject a pre-existing helper, start the `virtctl guestfs` coprocess, then wait for its Pod to exist and be Ready.
 4. Discover the NTFS partitions in a checked assignment (a failed discovery, or none listed, stops the extractor with
    that status). Probe each NTFS partition and copy the requested files independently into that partition's own helper directory. Archive only a complete set, into a private temporary file, and rename it over `guest-fs--crash-info--<partition>.tgz` only if the read-only archive check accepts it; otherwise try the next partition.
@@ -547,7 +547,7 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 | `InitialProgressState()` | Create empty progress state machine for a disk device |
 | `AdvanceProgress()` | State machine: track write progress, detect quiescence, complete on idle |
 | `ProgressStep()` | Load state, parse domstats from stdin, advance, save state, emit result |
-| `ValidatePng()`, `PngRows()`, `PngImageDataValid()` | Verify the PNG signature, chunk CRCs, a well-formed IHDR first, a PLTE for a palette image, consecutive IDAT chunks and IEND last, and that the combined IDAT data is one complete zlib stream, with nothing after it, inflating (in bounded steps) to exactly the scanlines IHDR describes, Adam7 passes included, each with a filter type of 0 to 4; an image above 32768 pixels per side or 256 MiB of decoded data is rejected unread |
+| `ValidatePng()`, `PngRows()`, `PngImageDataValid()` | Verify the PNG signature, chunk CRCs, a well-formed IHDR first, a PLTE before the image data of a palette image, consecutive IDAT chunks and IEND last, and that the combined IDAT data is one complete zlib stream, with nothing after it, inflating (in bounded steps of input and output) to exactly the scanlines IHDR describes, Adam7 passes included, each with a filter type of 0 to 4; an image above 32768 pixels per side or 256 MiB of decoded data is rejected without inflating its data |
 | `ElfCoreLayout()`, `ValidateElf()` | Validate an ELF `ET_CORE` header and program header table extents (KubeVirt writes `e_ehsize` 0) |
 | `ValidateMemoryTargz()` | Validate the KubeVirt `vm-memory.elf.tar.gz` (one ELF member); any unexpected error is reported as corrupt |
 | `ValidateDump()` | Validate a PAGEDU64 (Windows kernel dump) header |
