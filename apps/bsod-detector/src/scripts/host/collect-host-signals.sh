@@ -69,6 +69,12 @@ else
     warnings+=('journalctl not available; try --dmesg')
 fi
 
+# The policy is exactly one JSON document: with several, `jq -e` would judge only the last one, and the scans below
+#   would read them all.
+jq -es 'length == 1' "${signalsFile}" >/dev/null || {
+    echo "${scrName%.sh}: host-signals.json: not exactly one JSON document" >&2
+    exit 1
+}
 jq -e '.kernelLogSignals | type == "array"' "${signalsFile}" >/dev/null || {
     echo "${scrName%.sh}: host-signals.json: invalid .kernelLogSignals (not an array)" >&2
     exit 1
@@ -111,9 +117,19 @@ typeset matchLines="${workDir}/matches.txt" threadHits="${workDir}/kvm-threads.t
 typeset addrHits="${workDir}/trap-addresses.txt"
 typeset assessFile="${workDir}/assessment.txt" warnFile="${workDir}/warnings.txt"
 typeset kernelLogFile="${workDir}/kernel.log"
+typeset signalRules="${workDir}/kernel-signal-rules.jsonl" featureRules="${workDir}/hyperv-feature-rules.jsonl"
 typeset -i hasKernelLog=0
 : > "${signalRecords}"
 : > "${featureRecords}"
+# Both rule lists, one compact rule per line, each read in one checked jq call before any scan.
+jq -c '.kernelLogSignals[]' "${signalsFile}" 1> "${signalRules}" || {
+    echo "${scrName%.sh}: host-signals.json: cannot read .kernelLogSignals" >&2
+    exit 1
+}
+jq -c '.hypervEnlightenments[]' "${signalsFile}" 1> "${featureRules}" || {
+    echo "${scrName%.sh}: host-signals.json: cannot read .hypervEnlightenments" >&2
+    exit 1
+}
 # The kernel log as grep always got it (its text and the newline a here-string adds), written once; only its length
 #   decides whether to grep, so the trace does not repeat the log for every signal.
 if ((${#kernelLog})); then
@@ -206,7 +222,7 @@ while IFS= read -r sig; do
             {id: $id, count: length, relatedBugCheck: (if $related == "" then null else $related end), matches: .}
         ' 1>> "${signalRecords}" \
     || { echo "${scrName%.sh}: failed to write signal record for ${id}" >&2; exit 1; }
-done 0< <(jq -c '.kernelLogSignals[]' "${signalsFile}")
+done 0< "${signalRules}"
 splitLock="$(jq -s 'any(.[]; .id == "split-lock-trap" and .count > 0)' "${signalRecords}")"
 
 typeset mitigationApplied=false hypervInspected=false
@@ -252,7 +268,7 @@ if [ -n "${domainXml}" ]; then
             '{name: $n, state: $s, risk: $r, present: $p}' \
             1>> "${featureRecords}" \
         || { echo "${scrName%.sh}: failed to write feature record for ${name}" >&2; exit 1; }
-    done 0< <(jq -c '.hypervEnlightenments[]' "${signalsFile}")
+    done 0< "${featureRules}"
 
     tlbState="$(jq -rs '.[] | select(.name=="tlbflush") | .state' "${featureRecords}")"
     ipiState="$(jq -rs '.[] | select(.name=="ipi") | .state' "${featureRecords}")"

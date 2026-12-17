@@ -747,6 +747,23 @@ AssertRecoveryFailed() {
   done
 }
 
+@test 'watcher startup: a timeout or count of more than 9 digits stops the watcher before preflight' {
+  # 2^64 passes a digits-only check but wraps to 0 in Bash arithmetic, which would end the watch at once; checked as text.
+  typeset dir="${BATS_TMPDIR}/bounds/src/scripts/host" value=''
+  MakeWatcherCopy "${dir}" bridge
+  for value in 18446744073709551616 1000000000; do
+    rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected"
+    unset "${!BSOD_DET__@}"
+    run env PATH="${MOCK_BIN}/arm:${MOCK_BIN}:${PATH}" TMPDIR="${BATS_TMPDIR}" BSOD_DET__TIMEOUT__ARMED="${value}" \
+      bash "${dir}/bsod-watcher.sh" --ns synthetic-ns --vm synthetic-vm --out "${BATS_TMPDIR}/evidence"
+    printf '%s\n' "${output}"
+    [ "${status}" -eq 1 ]
+    grep -qxF 'bsod-watcher: ERROR: all timeout/count values must be positive integers of at most 9 digits' <<<"${output}"
+    AssertNoMockCalls
+    [ ! -e "${BATS_TMPDIR}/evidence" ]
+  done
+}
+
 @test 'watcher startup: without bridge--host-guest.py next to it, the watcher stops with a clear error before preflight' {
   typeset dir="${BATS_TMPDIR}/no-bridge/src/scripts/host"
   typeset missingError="bsod-watcher: ERROR: required helper missing: ${dir}/bridge--host-guest.py"

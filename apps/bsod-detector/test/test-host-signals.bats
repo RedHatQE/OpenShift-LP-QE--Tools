@@ -302,6 +302,29 @@ EOF
   [ "$(jq -c '[.kernelSignals, .splitLockDetected, .hyperv.features]' <<< "$output")" = '[[],false,[]]' ]
 }
 
+# A policy of several JSON documents is refused before any scan, also when the last one is valid (the earlier ones hold
+#   null rule lists, which `jq -e` on the last result would not see): no output, nothing left in TMPDIR.
+@test "host-signals refuses a policy file of more than one JSON document" {
+  export TMPDIR="$BATS_TMPDIR/tmp"
+  mkdir "$TMPDIR"
+  valid="$(jq -c . "$REPO_ROOT/src/data/host-signals.json")"
+  for policy in "{\"kernelLogSignals\":null,\"hypervEnlightenments\":null} ${valid}" "${valid} ${valid}"; do
+    printf '%s\n' "$policy" > "$BATS_TMPDIR/multi.json"
+    run_signals_file "$BATS_TMPDIR/multi.json" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm \
+      --domain-xml "$DOMAIN_XML_UNMITIGATED"
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *'collect-host-signals: host-signals.json: not exactly one JSON document'* ]]
+    [ -z "$output" ]
+    [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
+  done
+  # The same valid policy as one document is accepted.
+  printf '%s\n' "$valid" > "$BATS_TMPDIR/multi.json"
+  run_signals_file "$BATS_TMPDIR/multi.json" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm \
+    --domain-xml "$DOMAIN_XML_UNMITIGATED"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .ok <<< "$output")" = true ]
+}
+
 # dmesg and journalctl are inert stand-ins that print a synthetic log (STUB_OUT) or nothing; no host log is read.
 # shellcheck disable=SC2016 # The stand-in's body is written literally; it expands STUB_OUT when it runs.
 @test "host-signals reads dmesg and journalctl output and warns when they print nothing" {

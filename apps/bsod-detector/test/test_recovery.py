@@ -822,7 +822,7 @@ class RecoveryTests(unittest.TestCase):
         (external / 'events.json').write_text('external-stale')
         (self.out / 'nested alias').symlink_to(external, target_is_directory=True)
         result = self.RunRecovery('api-error')
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, 17, result.stderr)
         self.assertIn('mock API unavailable', result.stderr)
         self.assertNotIn('Pre-existing extraction artifact rejected:', result.stderr)
         self.assertEqual([call[0] for call in self.Calls()], ['get'])
@@ -887,15 +887,17 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(rawReads[1:], [podRead])
         self.AssertDeleted()
 
-    def test_Extractor_VmStatusPartialOutputDoesNotPropagateProducerFailure(self):
+    def test_Extractor_FailedVmReadStopsBeforeTheHelperEvenAfterAStoppedVm(self):
+        # The read printed a Stopped VM and then failed (status 17): the extractor stops with that status before the
+        #   helper starts, with no archive, no delete and the earlier outputs unchanged. A successful Stopped read is the
+        #   positive control (test_Extractor_StoppedTargetAllowsExtractionWithoutVmiQuery).
+        before = {path.name: path.read_bytes() for path in self.out.iterdir()}
         result = self.RunRecovery('vm-api-partial')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 17, result.stderr)
         self.assertIn('mock VM API unavailable', result.stderr)
-        self.assertEqual([call[1] for call in self.Calls()
-                          if call[:2] == ['get', 'vm']], ['vm'])
-        self.assertTrue(self.VirtctlArgv())
-        self.assertTrue(list(self.out.glob('guest-fs--crash-info--*.tgz')))
-        self.AssertDeleted()
+        self.assertEqual(self.Calls(), [['get', 'vm', 'fixture-vm', '-n', 'fixture-ns', '-o', 'json']])
+        self.assertFalse(self.VirtctlArgv())
+        self.assertEqual(before, {path.name: path.read_bytes() for path in self.out.iterdir()})
         producer = subprocess.run([str(self.bin / 'oc'), '-n', 'fixture-ns', 'get', 'vm/fixture-vm', '-o', 'json'],
                                   env=dict(self.env, SCENARIO='vm-api-partial'), text=True,
                                   capture_output=True, timeout=10)
@@ -922,7 +924,8 @@ class RecoveryTests(unittest.TestCase):
                 self.assertFalse(case.VirtctlArgv())
                 self.assertEqual(before, {path.name: path.read_bytes() for path in case.out.iterdir()})
                 if scenario == 'api-error':
-                    self.assertEqual(result.returncode, 1, result.stderr)
+                    # The read's own status, no longer jq's verdict on its empty output.
+                    self.assertEqual(result.returncode, 17, result.stderr)
                     self.assertIn('mock API unavailable', result.stderr)
 
     def test_Extractor_UnsafeFailuresStopScript(self):
@@ -951,7 +954,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_Cleanup_EmptyHelperExitTrapMakesNoCleanupCalls(self):
         result = self.RunRecovery('api-error')
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, 17, result.stderr)
         self.assertEqual([call[0] for call in self.Calls()], ['get'])
         self.assertIn('Cleanup', result.stderr)
         self.assertNotIn('parameter null or not set', result.stderr)
@@ -1080,8 +1083,8 @@ class RecoveryTests(unittest.TestCase):
 
     def test_CleanupAndFindNTFS_HaveDirectMainAndExitCallers(self):
         source = recovery.read_text()
-        self.assertIn('done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")',
-                      source)
+        self.assertEqual(source.count('ntfsList="$(FindNTFS "${hlprPod}" "${helperPodCtr}")"\n'), 1)
+        self.assertEqual(source.count('done 0<<<"${ntfsList}"\n'), 1)
         self.assertIn('"${hlprPod}" "${archiveTmp}"\' EXIT', source)
         self.assertNotIn('ntfsOutput', source)
         self.assertNotRegex(source, r'\bcontainer=|\$\{container\}|\bdevice=|\$\{device\}')
@@ -1234,62 +1237,61 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((self.out / 'parse-dump-header.json').read_text(), '{"ok":false}')
 
     def test_Extractor_GuestSideFailuresEndWithoutACompleteArchiveAndCleanUp(self):
-        # The extractor reads the partition discovery through process substitution and skips a failed probe or copy
-        #   (`|| continue`), so a failed or empty guestfish step does not fail it: it exits 0 after deleting the helper,
-        #   with no archive or an incomplete one, and bsod-watcher.sh rejects a run without one complete new archive.
-        #   ArchiveRecoveryTests covers the statuses of failed Kubernetes steps (wait, delete) and the discovery-error and
-        #   copy-error cases. The extractor archives through `tar` and makes no `oc cp` call, so the mock's `oc cp`
-        #   scenarios (empty-copy) no longer apply.
-        # scenario: (archive members, None for no archive; text on STDERR, if any)
+        # A partition discovery that fails, even after listing a partition, or that lists no NTFS partition stops the
+        #   extractor with its status (FindNTFS runs in a checked assignment) before any probe. A failed probe or copy
+        #   only skips its partition (`|| continue`), so the extractor then exits 0 with no archive, and
+        #   bsod-watcher.sh rejects a run without one complete new archive. Either way the helper is deleted once.
+        #   ArchiveRecoveryTests covers the statuses of failed Kubernetes steps (wait, delete) and the copy-error case.
+        #   The extractor archives through `tar` and makes no `oc cp` call, so the mock's `oc cp` scenarios (empty-copy)
+        #   no longer apply.
+        # scenario: (exit status, text on STDERR, if any)
         cases = {
             # guestfish is unavailable at the discovery.
-            'no-guestfish': (None, 'mock guestfish unavailable'),
+            'no-guestfish': (20, 'mock guestfish unavailable'),
+            # The discovery fails after listing /dev/sda3, which is not probed.
+            'discovery-partial-error': (26, 'mock discovery failure'),
+            # The discovery succeeds but lists no NTFS partition.
+            'no-ntfs': (1, None),
+            'empty-filesystems': (1, None),
             # Every listed partition fails its probe.
-            'exec-error': (None, 'mock guestfish exec failure'),
-            'no-ntfs': (None, None),
-            'empty-filesystems': (None, None),
-            # The partition listed before the discovery failed is still searched; its set is complete.
-            'discovery-partial-error': (ARCHIVE_MEMBERS, 'mock discovery failure'),
+            'exec-error': (0, 'mock guestfish exec failure'),
         }
-        for (scenario, (members, message)) in cases.items():
+        for (scenario, (status, message)) in cases.items():
             with self.subTest(scenario=scenario):
                 case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.returncode, status, result.stderr)
                 case.AssertDeleted()
-                archives = sorted(case.out.glob('guest-fs--crash-info--*.tgz'))
-                if members is None:
-                    self.assertEqual(archives, [])
-                    self.assertFalse([call for call in case.Calls() if call[0] == 'exec' and 'bash' in call])
-                else:
-                    self.assertEqual([path.name for path in archives], ['guest-fs--crash-info--sda3.tgz'])
-                    with tarfile.open(archives[0]) as payload:
-                        self.assertEqual(sorted(entry.name.removeprefix('./') for entry in payload if entry.isfile()), members)
+                probes = [call for call in case.Calls() if call[0] == 'exec' and 'mount-ro' in call]
+                self.assertEqual(bool(probes), scenario == 'exec-error')
+                self.assertEqual(list(case.out.glob('*guest-fs--crash-info--*')), [])
+                self.assertFalse([call for call in case.Calls() if call[0] == 'exec' and 'bash' in call])
                 self.assertFalse(list(case.out.rglob('*.evtx')))
                 for name in ('extraction-summary.json', 'stage-errors.jsonl'):
                     self.assertFalse((case.out / name).exists(), name)
                 if message:
                     self.assertIn(message, result.stderr)
 
-    def test_FindNTFS_ListsNtfsPartitionsAndFailsOnlyWhenItListsNone(self):
+    def test_FindNTFS_FailsOnAFailedDiscoveryOrWhenItListsNoNtfsPartition(self):
         source = recovery.read_text()
         helper = re.search(r'^function FindNTFS \(\) \{\n.*?^\}', source, re.MULTILINE | re.DOTALL).group()
-        self.assertIn('done 0< <(\n        oc -n "${ns}" exec', helper)
-        self.assertNotIn('output=', helper)
-        self.assertNotIn('<<<', helper)
-        # The extractor reads FindNTFS through process substitution, so its status never stops the extractor (see
+        # The guestfish listing goes to a variable first, so its status is checked before anything is parsed, and the
+        #   extractor takes FindNTFS's output the same way (see
         #   test_Extractor_GuestSideFailuresEndWithoutACompleteArchiveAndCleanUp).
-        self.assertIn('done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")', source)
-        # FindNTFS fails only when it lists no NTFS partition; the guestfish status is not checked, so a discovery that
-        #   fails after listing one still lists it. It runs here as in the extractor: not in a conditional context, so
-        #   errexit applies, with the helper Pod present.
+        self.assertIn('    fsList="$(\n        oc -n "${ns}" exec', helper)
+        self.assertIn('    done 0<<<"${fsList}"\n', helper)
+        self.assertNotIn('0< <(', helper)
+        self.assertIn('ntfsList="$(FindNTFS "${hlprPod}" "${helperPodCtr}")"', source)
+        # FindNTFS fails with the discovery's status, also after a partial listing, and with 1 when it lists no NTFS
+        #   partition. It runs here as in the extractor: not in a conditional context, so errexit applies, with the
+        #   helper Pod present.
         (self.root / 'helper-pod').touch()
         cases = {
             '': (0, '/dev/sda2\n/dev/sda3\n/dev/sda4\n'),
-            'discovery-error': (1, ''),
-            'discovery-partial-error': (0, '/dev/sda3\n'),
+            'discovery-error': (26, ''),
+            'discovery-partial-error': (26, ''),
             'no-ntfs': (1, ''),
             'empty-filesystems': (1, ''),
         }
@@ -1797,10 +1799,16 @@ class ArchiveRecoveryTests(unittest.TestCase):
                     self.assertFalse(any(call[0] == 'exec' for call in case.Calls()))
                     self.assertFalse(list(case.out.glob('guest-fs--crash-info--*.tgz')))
 
-    def test_Extractor_FailedDiscoveryStillCleansWithoutCopyOrArchive(self):
+    def test_Extractor_FailedDiscoveryFailsAndStillCleansWithoutCopyOrArchive(self):
+        # A failed discovery is the extractor's status (the mock's 26); the helper is still deleted once, and nothing
+        #   is probed, copied, archived or checked.
         result = self.RunRecovery('discovery-error')
-        self.AssertSummaryBypassed(result, archiveChecks=0)
-        self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
+        self.assertEqual(result.returncode, 26, result.stderr)
+        self.assertIn('mock discovery failure', result.stderr)
+        self.AssertOnlyArchiveChecks(0)
+        self.AssertDeleted()
+        self.assertFalse((self.out / 'extraction-summary.json').exists())
+        self.assertFalse(list(self.out.glob('*guest-fs--crash-info--*')))
         self.assertFalse(any(call[0] == 'exec' and 'bash' in call for call in self.Calls()))
 
     def test_Recover_ReturnsArchiveWithoutSummaryValidation(self):
@@ -1831,7 +1839,8 @@ class ArchiveRecoveryTests(unittest.TestCase):
                                    str(case.meta), str(case.root / 'pipeline.log')]
                     result = subprocess.run(command, cwd=case.root, env=env,
                                             text=True, capture_output=True, timeout=10)
-                    self.assertEqual(result.returncode, 1, result.stderr)
+                    # A failed VM read gives its own status (the mock's 17), a VM that is not Stopped jq's 1.
+                    self.assertEqual(result.returncode, 17 if scenario == 'api-error' else 1, result.stderr)
                     diagnostics = result.stderr
                     if consumer == 'watcher':
                         diagnostics += (case.root / 'pipeline.log').read_text()

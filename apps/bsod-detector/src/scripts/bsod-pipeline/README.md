@@ -42,7 +42,8 @@ run.
   The watcher and extraction also request memory dumps, take VNC screenshots, stop the VM and run a `virtctl guestfs`
   helper Pod; preflight does not check those other permissions.
 - **Evidence directory**: `BSOD_DET__EVIDENCE__DIR` must be an existing directory, not a symlink; it does not have to
-  be a mount point. When it is unset or empty, the runner uses `${HOME}/bsod-evidence` (`HOME` must be absolute),
+  be a mount point. A relative path is taken from the current directory (one starting with `-` is passed on as
+  `./-...`). When it is unset or empty, the runner uses `${HOME}/bsod-evidence` (`HOME` must be absolute),
   which it creates (mode 0700) when nothing is there yet. A symlink or file at the default is refused, and an explicit
   directory is never created. Preflight checks the filesystem that contains it
   (`findmnt -T`): not `overlay`, `tmpfs`, `ramfs` or `rootfs`, a network filesystem for evidence kind `network`, and at
@@ -135,7 +136,7 @@ The helpers write `recovery-metadata.json` (preflight), `watcher-ready`, `watche
 | `is deprecated and no longer selects an image` | `BSOD_DET__RECOVERY__IMAGE` or `BSOD_DET__GUESTFS__NTFS_IMAGE` is set without `BSOD_DET__GUEST_FS__CTR_IMG`, or (`differs from BSOD_DET__GUEST_FS__CTR_IMG`) next to another image. Unset it, and set `BSOD_DET__GUEST_FS__CTR_IMG` to the digest-pinned guestfs image to probe and extract with if the pinned default does not suit. Nothing was created or called. |
 | `WARN: ... is deprecated` | A deprecated setting was accepted: a legacy image setting naming the same image as `BSOD_DET__GUEST_FS__CTR_IMG`, or a valid `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT`, which has no effect. Unset it. |
 | `must identify the disposable RHOV test VM` | `BSOD_DET__NAMESPACE` or `BSOD_DET__VM__NAME` is unset or not a DNS label. |
-| `must be positive integers` or `must be a positive integer` | Timeouts are whole seconds greater than zero. |
+| `must be positive integers` or `must be a positive integer` | Timeouts are whole seconds greater than zero, of at most 9 digits (checked as text, so a value cannot overflow the deadline arithmetic). |
 | `BSOD_DET__TIMEOUT__ARMED (...) differs from the watcher deadline` | Unset `BSOD_DET__TIMEOUT__ARMED`, or give it the same value; the runner's deadline is `BSOD_DET__ARMED__TIMEOUT`. |
 | `must be digest-pinned` | Use `IMAGE[:TAG]@sha256:<64 hex digits>` in `BSOD_DET__GUEST_FS__CTR_IMG`, or unset it for the pinned default. Nothing was created. |
 | `must be Kubernetes DNS labels` or `must be pvc, network or csi` | Fix the snapshot class, memory-dump PVC, evidence volume kind or storage ID override. |

@@ -56,6 +56,9 @@ typeset readyTimeout="${BSOD_DET__READY__TIMEOUT:-300}"
 typeset preflightTimeout="${BSOD_DET__PREFLIGHT__TIMEOUT:-1800}"
 # Same patterns preflight-rhov.sh enforces (ValidName, evidence storage ID, positive integer values, digest-pinned image).
 typeset dnsLabelRe='^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' evidenceIdRe='^[A-Za-z0-9][A-Za-z0-9._:/-]+$' posIntRe='^[1-9][0-9]*$'
+# Timeouts in seconds, checked as text before shell arithmetic: at most 9 digits (under 32 years), so a deadline never
+#   overflows or wraps to zero.
+typeset timeoutRe='^[1-9][0-9]{0,8}$'
 typeset guestFsImageRe='^[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-fA-F]{64}$'
 # Why each legacy image setting cannot select the run's guestfs image (see the image settings below).
 typeset -A legacyImageHintArr=(
@@ -154,12 +157,15 @@ while [[ "${evidenceRoot}" == ?*/ ]] || [[ "${evidenceRoot}" == ?*/. ]]; do
         evidenceRoot="${evidenceRoot%/.}"
     fi
 done
+# A relative path starting with `-` would be read as an option by mkdir and by the helpers: anchor it to the current
+#   directory.
+[[ "${evidenceRoot}" != -* ]] || evidenceRoot="./${evidenceRoot}"
 
 # Everything below up to `mkdir` fails closed before any file, cluster or guest change.
 [[ "${vm}" =~ ${dnsLabelRe} && "${ns}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__VM__NAME and BSOD_DET__NAMESPACE must identify the disposable RHOV test VM as Kubernetes DNS labels (got: '${ns}/${vm}')"
-[[ "${readyTimeout}" =~ ${posIntRe} && "${preflightTimeout}" =~ ${posIntRe} ]] ||
-    Die 'BSOD_DET__READY__TIMEOUT and BSOD_DET__PREFLIGHT__TIMEOUT must be positive integers'
+[[ "${readyTimeout}" =~ ${timeoutRe} && "${preflightTimeout}" =~ ${timeoutRe} ]] ||
+    Die 'BSOD_DET__READY__TIMEOUT and BSOD_DET__PREFLIGHT__TIMEOUT must be positive integers of at most 9 digits (seconds)'
 [[ "${snapClass}" =~ ${dnsLabelRe} && "${memoryPvc}" =~ ${dnsLabelRe} ]] ||
     Die "BSOD_DET__SNAPSHOT__CLASS and BSOD_DET__MEMORY__DUMP_PVC must be Kubernetes DNS labels (got: '${snapClass}', '${memoryPvc}')"
 [[ "${evidenceKind}" =~ ^(pvc|network|csi)$ && "${evidenceId}" =~ ${evidenceIdRe} ]] ||
@@ -175,7 +181,7 @@ fi
 # prompted.
 # Validated here because the watcher rejects a bad deadline only after preflight and the domain patch.
 armedTimeout="${armedTimeout:-3600}"
-[[ "${armedTimeout}" =~ ${posIntRe} ]] || Die 'BSOD_DET__ARMED__TIMEOUT must be a positive integer'
+[[ "${armedTimeout}" =~ ${timeoutRe} ]] || Die 'BSOD_DET__ARMED__TIMEOUT must be a positive integer of at most 9 digits (seconds)'
 # The watcher gets this deadline as BSOD_DET__TIMEOUT__ARMED (see below), so a caller's different value of that name is refused
 # instead of being replaced silently.
 [ -z "${BSOD_DET__TIMEOUT__ARMED:-}" ] || [ "${BSOD_DET__TIMEOUT__ARMED}" = "${armedTimeout}" ] ||

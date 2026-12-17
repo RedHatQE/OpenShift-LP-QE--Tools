@@ -426,8 +426,9 @@ class GuestfsLifecycleTests(unittest.TestCase):
         self.AssertNoExec()
 
     def test_unattached_success_is_reaped_before_delete(self):
+        # A clean exit without an archive (every listed partition fails its probe) before virtctl attached.
         self.env['VIRTCTL_ATTACH_DELAY'] = '1.5'
-        result = self.RunRecovery('empty-filesystems')
+        result = self.RunRecovery('exec-error')
         self.assertEqual(result.returncode, 0, result.stderr)
         labels = self.Labels()
         self.assertLess(labels.index('virtctl eof'), labels.index('oc delete'))

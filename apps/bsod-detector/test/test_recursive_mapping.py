@@ -230,7 +230,7 @@ class RecursiveMappingTests(unittest.TestCase):
         self.assertEqual(len(self.Contents()), 3)
 
     def test_Extractor_NativeFailuresAndCleanupReturnContractStatuses(self):
-        for scenario, status in (('api-error', 1), ('wait-error', 19),
+        for scenario, status in (('api-error', 17), ('wait-error', 19),
                                  ('virtctl-error', 41),
                                  ('cleanup-error', 25), ('cleanup-wait-error', 28),
                                  ('cleanup-wait-timeout', 28), ('tar-error', 35)):

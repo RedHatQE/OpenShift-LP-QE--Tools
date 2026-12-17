@@ -375,6 +375,44 @@ AssertNoSideEffects() {
   RunRunner "$stubRunner" --mode watch
   [ "$status" -eq 1 ]; [[ "$output" == *'BSOD_DET__ARMED__TIMEOUT must be a positive integer'* ]]
   AssertNoSideEffects
+
+  # Checked as text before any arithmetic: 2^64 passes a digits-only check but wraps to 0 in Bash, so more than 9 digits
+  #   are refused for each timeout, before preflight; 9 digits are accepted.
+  typeset item=''
+  for item in BSOD_DET__READY__TIMEOUT=18446744073709551616 BSOD_DET__PREFLIGHT__TIMEOUT=1000000000; do
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 "$item")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'BSOD_DET__READY__TIMEOUT and BSOD_DET__PREFLIGHT__TIMEOUT must be positive integers of at most 9 digits (seconds)'* ]]
+    AssertNoSideEffects
+  done
+  for item in 18446744073709551616 1000000000; do
+    runEnvArr=(BSOD_DET__ARMED__TIMEOUT="$item")
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'BSOD_DET__ARMED__TIMEOUT must be a positive integer of at most 9 digits (seconds)'* ]]
+    AssertNoSideEffects
+  done
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=999999999 BSOD_DET__READY__TIMEOUT=999999999 BSOD_DET__PREFLIGHT__TIMEOUT=999999999)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]; grep -qxF 'watcher-env armedTimeout=999999999' "$callLog"
+}
+
+# A relative evidence directory whose name starts with `-` is used as a path: the runner anchors it to the current
+#   directory, so mkdir and the helpers never read it as an option.
+@test 'a relative evidence directory starting with - is passed to mkdir and the helpers as a path' {
+  MakeStubTree
+  mkdir "$BATS_TMPDIR/-evidence"
+  cd "$BATS_TMPDIR"
+  runEnvArr=(BSOD_DET__ARMED__TIMEOUT=60 BSOD_DET__EVIDENCE__DIR=-evidence)
+  RunRunner "$stubRunner" --mode watch
+  [ "$status" -eq 0 ]
+  typeset -a runDirArr=("$BATS_TMPDIR"/-evidence/*/)
+  [ "${#runDirArr[@]}" -eq 1 ]
+  typeset runId="${runDirArr[0]%/}"; runId="${runId##*/}"
+  grep -qF "preflight --ns fixture-ns --vm fixture-vm --out ./-evidence/${runId} " "$callLog"
+  grep -qF " --evidence-mount ./-evidence " "$callLog"
+  grep -qF "watcher --ns fixture-ns --vm fixture-vm --out ./-evidence/${runId} " "$callLog"
 }
 
 @test 'names and evidence settings are validated before the run directory or any call' {

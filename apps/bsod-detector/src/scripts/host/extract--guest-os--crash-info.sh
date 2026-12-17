@@ -137,14 +137,12 @@ function FindNTFS () {
     typeset podName="${1:?}"; (($#)) && shift
     typeset ctrName="${1:?}"; (($#)) && shift
 
-    typeset blkDev='' fsType=''
+    typeset blkDev='' fsType='' fsList=''
     typeset -a partArr=()
 
-    while IFS=': ' read -r blkDev fsType; do
-        if { [ -n "${blkDev}" ] && [ "${fsType}" = ntfs ]; } then
-            partArr+=("${blkDev}")
-        fi
-    done 0< <(
+    # The listing is parsed only after guestfish succeeded: a failed discovery fails here with its status, even when it
+    # listed some filesystems first.
+    fsList="$(
         oc -n "${ns}" exec \
             "${podName}" \
             -c "${ctrName}" \
@@ -153,7 +151,12 @@ function FindNTFS () {
             --ro \
             -a /dev/vda \
             run : list-filesystems
-    )
+    )"
+    while IFS=': ' read -r blkDev fsType; do
+        if { [ -n "${blkDev}" ] && [ "${fsType}" = ntfs ]; } then
+            partArr+=("${blkDev}")
+        fi
+    done 0<<<"${fsList}"
     ((${#partArr[@]}))
     printf '%s\n' "${partArr[@]}"
 
@@ -199,16 +202,17 @@ function Cleanup () {
 
 typeset hlprPod="libguestfs-tools-${guestPVC}"
 typeset helperPodCtr='libguestfs'
-typeset podRef=''
+typeset podRef='' vmJson='' ntfsList=''
 typeset -i guestfsPid=0 guestfsStdIn=0
 typeset archiveTmp=''
 trap 'Cleanup $? ${guestfsPid} ${guestfsStdIn} "${hlprPod}" "${archiveTmp}"' EXIT
 
+# The status is parsed only after the read succeeded: a failed read stops the extractor with its status, before the
+# helper starts, even when it printed a Stopped VM first.
+vmJson="$(oc -n "${ns}" get vm/"${vm}" -o json)"
 jq -es '
     ((length == 1) and (.[0].status.printableStatus == "Stopped"))
-' 0< <(
-    oc -n "${ns}" get vm/"${vm}" -o json
-) 1> /dev/null
+' 0<<<"${vmJson}" 1> /dev/null
 
 # The `virtctl guestfs` names the helper Pod as `libguestfs-tools-<pvc>`.
 # Do NOT adopt or delete a same-name Pod that existed before this run.
@@ -254,6 +258,9 @@ typeset -A fileArr=(
 )
 typeset ntfsPart='' checkResult=''
 typeset -i copiedCount=0 archiveStatus=0 checkStatus=0 renameStatus=0
+# A failed discovery, or one that lists no NTFS partition, stops the extractor here with that status; the EXIT cleanup
+# deletes the helper. The guest disk is only read, so the extraction can be run again.
+ntfsList="$(FindNTFS "${hlprPod}" "${helperPodCtr}")"
 while IFS= read -r ntfsPart; do
     # ntfsPart: /dev/sda<N>
     # Each partition stages into its own helper directory, so the files of different partitions never mix.
@@ -363,7 +370,7 @@ while IFS= read -r ntfsPart; do
         exit "${checkStatus}"
     }
     : "The archive of ${ntfsPart} failed the read-only check, not kept; trying the next partition."
-done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")
+done 0<<<"${ntfsList}"
 kill -0 ${guestfsPid} # Ensure the `virtctl guestfs` process is alive.
 
 # Python Code to parse MEMORY.DMP

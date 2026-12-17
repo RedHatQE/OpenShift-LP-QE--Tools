@@ -169,8 +169,9 @@ function AwaitPhase () {
 # An existing Pending PVC with a WaitForFirstConsumer storage class also gets a consumer (e.g. a previous run created
 # the PVC but the consumer Pod was denied before the PVC could bind); already Bound PVCs are left unchanged.
 # With a fifth argument above 0 (a byte count; the memory-dump PVC only), the Bound PVC's .status.capacity.storage, created
-# or existing, must also be at least that size; a missing, unreadable or smaller capacity fails. Nothing is resized,
-# replaced or deleted.
+# or existing, must also be at least that size; a missing, unreadable or smaller capacity fails. Its .spec.accessModes must
+# not include ReadOnlyMany, which KubeVirt refuses for a memory dump (as it does Block mode); a value that is not a list
+# of names fails too. Nothing is resized, replaced or deleted.
 function EnsurePVC () {
     typeset label="${1:?}"; (($#)) && shift
     typeset pvc="${1:?}"; (($#)) && shift
@@ -223,6 +224,9 @@ function EnsurePVC () {
     fi
     jq -e '.status.phase == "Bound" and (.spec.volumeMode // "Filesystem") == "Filesystem"' <<<"${pvcJson}" 1> /dev/null || Die "${label} PVC must be Bound and Filesystem mode"
     if ((minBytes > 0)); then
+        jq -e '(.spec.accessModes // []) | type == "array" and all(.[]; type == "string") and
+            (any(.[]; . == "ReadOnlyMany") | not)' <<<"${pvcJson}" 1> /dev/null ||
+            Die "${label} PVC ${pvc} access modes $(jq -c '.spec.accessModes' <<<"${pvcJson}") include ReadOnlyMany or are not a list of names; KubeVirt refuses a memory dump to a ReadOnlyMany claim, and preflight does not change it: use a ReadWriteOnce or ReadWriteMany PVC"
         capacity="$(jq -er '.status.capacity.storage | strings' <<<"${pvcJson}")" ||
             Die "${label} PVC ${pvc} reports no .status.capacity.storage string, so it cannot be checked against the required ${minBytes} bytes"
         capacityBytes="$(QuantityBytes "${capacity}")" ||

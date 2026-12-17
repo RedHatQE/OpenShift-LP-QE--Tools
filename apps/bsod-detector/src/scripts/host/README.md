@@ -142,7 +142,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs`, is a network filesystem for kind `network`, and has at least the free-space floor available | None |
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
 | `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
-| `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; the memory-dump PVC's reported capacity (`.status.capacity.storage`, existing or newly created) is at least 1.5 × the running VMI's memory (`.spec.domain.resources.requests.memory`, else `.spec.domain.memory.guest`; a VMI with neither fails; the VM template is not read for it), read as an exact Kubernetes quantity; a missing, unreadable or smaller capacity fails (nothing is resized, replaced or deleted); snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump 1.5 × the running VMI's memory, rounded up) and waits up to 120 s for it to bind |
+| `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; the memory-dump PVC's access modes do not include `ReadOnlyMany` (KubeVirt refuses a memory dump to such a claim; access modes that are not a list of names fail too); its reported capacity (`.status.capacity.storage`, existing or newly created) is at least 1.5 × the running VMI's memory (`.spec.domain.resources.requests.memory`, else `.spec.domain.memory.guest`; a VMI with neither fails; the VM template is not read for it), read as an exact Kubernetes quantity; a missing, unreadable or smaller capacity fails (nothing is resized, replaced or deleted); snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump 1.5 × the running VMI's memory, rounded up) and waits up to 120 s for it to bind |
 | `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then `get`, `create` and `delete` on `virtualmachineexports.export.kubevirt.io` (see VirtualMachineExport permissions), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
 | `recovery-image` | A probe Pod checks the guestfs image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
 | `guest` | Every call through `bridge--host-guest.py`: QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
@@ -314,7 +314,7 @@ upstream's 500s Pending limit).
 
 **Responsibilities**:
 - Validate output path and preflight metadata integrity
-- Require the metadata target VM's printable status to be **Stopped**, using a direct process substitution; no VMI absence or namespace-wide PVC scan is performed. Empty/malformed responses and non-Stopped statuses block extraction, but valid Stopped JSON followed by an API failure can pass because the producer exit status is not propagated. This point-in-time status check is not an exclusive PVC lock.
+- Require the metadata target VM's printable status to be **Stopped**: the `oc get vm` output is parsed only after the read succeeded, so a failed read stops the extractor with its status before the helper starts, even when it printed a Stopped VM first. Empty/malformed responses and non-Stopped statuses block extraction too; no VMI absence or namespace-wide PVC scan is performed. This point-in-time status check is not an exclusive PVC lock.
 - Reject a pre-existing `libguestfs-tools-<pvc>` Pod with one `oc get` before starting virtctl; it is never adopted or
   deleted.
 - Run `virtctl -n <ns> guestfs --vm <vm> --image <image> <pvc>` as a Bash coprocess. Its PID is saved at once, its
@@ -330,9 +330,11 @@ upstream's 500s Pending limit).
   cannot be told apart from this run's helper. A same-name Pod that does not use the PVC makes virtctl's own create
   fail, and upstream's deferred delete then removes it; the extractor cannot prevent that.
 - Discover filesystems once through `FindNTFS "${hlprPod}" "${helperPodCtr}"`, whose required arguments select the
-  pod/container independently of the caller's variables. Its process-substitution status remains unchecked:
-  failed/empty discovery returns zero without an archive (the deferred summary gate does not run); partial valid
-  producer output can still trigger extraction despite the producer failure.
+  pod/container independently of the caller's variables. The guestfish listing is parsed only after it succeeded, and
+  the extractor takes FindNTFS's output in a checked assignment: a failed discovery (also one that listed some
+  filesystems first) stops the extractor with its status, and one that lists no NTFS partition with status 1, before
+  any partition is probed; the EXIT cleanup deletes the helper. The guest disk is only read, so the extraction can be
+  run again.
 - Probe each NTFS partition with readonly `guestfish -ra /dev/vda ... mount-ro ... ls /Windows`; failed probes continue to the next partition. `set-program virt-sh` sets an informative name, not a different executable.
 - Iterate `fileArr` original keys, default empty mappings to the source path, normalize file/directory trailing slashes and anchor each final destination under the helper temporary directory. Recursively `copy-out` to the destination parent inside a subshell retaining `exec -a virt-sh`; then rename the source basename with native `mv -T` when necessary. A failed copy stops that helper Bash before rename and the outer loop continues independently. Each copy starts a separate guestfish session; the parent helper Bash survives the subshell exec to rename and reach its final `true`. Only a partition whose every requested file was copied is archived; otherwise the next partition is tried.
 - Each partition stages into its own helper directory, `/tmp/bsod--guest-files--<epoch>--<partition>/`, so the files of different partitions never mix. For a partition whose every requested file was copied, test that directory inside the helper, then stream helper `tar zc` into a private `mktemp` file in the output directory, `.guest-fs--crash-info--<partition>.tgz.XXXXXX` (same filesystem, mode 0600; it does not match `guest-fs--crash-info--*.tgz`), and run the read-only archive check on it, bounded to 900 s. The check runs in the extractor's process group (`timeout --foreground`), so an interrupt or the watcher's TERM also stops it. If the check accepts it, it is renamed over `guest-fs--crash-info--<partition>.tgz` and scanning stops. If the check rejects it (status 1 with its own `"ok": false` verdict), it is removed and the next partition is tried. A tar failure, a failed rename or any other check result (a crash, or status 124 after 900 s, which `bsod-watcher.sh` reports with its `BSOD_DET__TIMEOUT__RECOVERY` wording while the extractor's own line in `watcher.log` names the check) removes it and exits with that status. The check reads the whole archive once within the extraction's time limit; the watcher reads it again in its own check. A failed or rejected archive never replaces or truncates an existing one. An interrupt or TERM during tar or the check normally runs the EXIT cleanup, which removes the temporary file, and
@@ -370,6 +372,9 @@ guest-fs--crash-info--<partition>.tgz  (archive members: MEMORY.DMP, Windows/Sys
 **Called by**: `bsod-watcher.sh` → `CaptureHostSignals()` with `--vm <domain> --log-file launcher-compute.log --domain-xml domain-bsod.xml`
 
 **Responsibilities**:
+- Read `host-signals.json` only when it is exactly one JSON document with both rule lists as arrays (empty lists are
+  allowed); several documents, or a list jq cannot read, exit 1 without output. Each list is read once, in a checked
+  `jq` call, before any scan
 - Scan `launcher-compute.log` for Intel split-lock `#AC` trap patterns defined in `host-signals.json`
 - Only grep status 1 counts as no match for a signal; an invalid pattern or any other failed search exits 1 with the
   signal ID, without output
@@ -487,7 +492,7 @@ All variables follow Red Hat Chaos Team naming: `BSOD_DET__[<COMPONENT>__]<NAME>
 | `RunTimed()` | Run a tool that has no timeout flag; TERM after N seconds, KILL 5 seconds later |
 | `Cleanup()` | EXIT trap: delete the probe Pod if it was created and remove the temporary directory |
 | `AwaitPhase()` | Poll a resource's `.status.phase` for up to 120 s; report Done, Failed or TimedOut |
-| `EnsurePVC()` | Create a PVC only when it is reported missing, wait for it to bind, then require Bound and Filesystem mode |
+| `EnsurePVC()` | Create a PVC only when it is reported missing, wait for it to bind, then require Bound and Filesystem mode; for the memory-dump PVC, also access modes without `ReadOnlyMany` and the minimum capacity |
 | `CheckLegacyImage()` | Accept a non-empty legacy image setting, with a deprecation warning, only when it names the given guestfs image; fail otherwise (see Legacy image settings) |
 
 INT and TERM exit with status 130 and 143; the EXIT trap still runs.
@@ -515,9 +520,11 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 1. Select the guestfs image (`--guestfs-image`, else `BSOD_DET__GUEST_FS__CTR_IMG`, else the pinned default; legacy variables
    checked), read the five required metadata fields, check the selection against a `bash+guestfish-v2` recorded image, name
    the image, and create the shared output directory.
-2. Require target VM printableStatus Stopped; process-substitution producer status is not propagated.
+2. Read the target VM in a checked assignment (a failed read stops the extractor with its status) and require its
+   printableStatus Stopped.
 3. Reject a pre-existing helper, start the `virtctl guestfs` coprocess, then wait for its Pod to exist and be Ready.
-4. Probe each NTFS partition and copy the requested files independently into that partition's own helper directory. Archive only a complete set, into a private temporary file, and rename it over `guest-fs--crash-info--<partition>.tgz` only if the read-only archive check accepts it; otherwise try the next partition.
+4. Discover the NTFS partitions in a checked assignment (a failed discovery, or none listed, stops the extractor with
+   that status). Probe each NTFS partition and copy the requested files independently into that partition's own helper directory. Archive only a complete set, into a private temporary file, and rename it over `guest-fs--crash-info--<partition>.tgz` only if the read-only archive check accepts it; otherwise try the next partition.
 5. Leave only `# Python Code to parse MEMORY.DMP` as a placeholder; no parser, JSON or checksum generation is performed.
 6. Skip the commented final summary validator; run EXIT cleanup once. Native errors remain visible, but zero does not prove that an archive was written.
 

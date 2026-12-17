@@ -467,6 +467,34 @@ AssertNoPvcChange() {
   done
 }
 
+# KubeVirt refuses a memory dump to a claim with ReadOnlyMany among its access modes, so preflight stops on such an
+#   existing memory-dump PVC (or on access modes it cannot read) in the storage phase, before RBAC, the probe Pod and the
+#   guest, and changes no PVC. ReadWriteOnce and ReadWriteMany claims, alone or together, and the fixture without access
+#   modes (as KubeVirt checks only for ReadOnlyMany) pass.
+@test 'preflight refuses a memory-dump PVC whose access modes include ReadOnlyMany' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  typeset modes='' message=''
+  for modes in '["ReadWriteOnce"]' '["ReadWriteMany"]' '["ReadWriteOnce","ReadWriteMany"]' null; do
+    ResetPreflightRun
+    jq --argjson modes "$modes" 'if $modes == null then . else .spec.accessModes = $modes end' \
+      "$fixtures/pvc-memory-dump.json" > "$BATS_TMPDIR/memory-pvc.json"
+    preflightEnvArr=(MEMORY_PVC_JSON="$BATS_TMPDIR/memory-pvc.json"); RunPreflight
+    [ "$status" -eq 0 ] || { echo "access modes $modes: status $status" >&2; false; }
+    [ -s "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]; AssertNoPvcChange
+  done
+  for modes in '["ReadOnlyMany"]' '["ReadWriteOnce","ReadOnlyMany"]' '"ReadWriteOnce"' '[1]'; do
+    ResetPreflightRun
+    jq --argjson modes "$modes" '.spec.accessModes = $modes' "$fixtures/pvc-memory-dump.json" > "$BATS_TMPDIR/memory-pvc.json"
+    preflightEnvArr=(MEMORY_PVC_JSON="$BATS_TMPDIR/memory-pvc.json"); RunPreflight
+    AssertStoppedInStorage || { echo "access modes $modes: not stopped in the storage phase (status $status)" >&2; false; }
+    message="memory-dump PVC fixture-memory access modes $(jq -c . <<<"$modes") include ReadOnlyMany or are not a list"
+    [[ "$output" == *"preflight-rhov: ERROR: [storage] ${message} of names; KubeVirt refuses a memory dump to a ReadOnlyMany claim"* ]] ||
+      { echo "access modes $modes: unexpected output" >&2; false; }
+    AssertNoPvcChange
+  done
+}
+
 @test 'preflight creates a missing memory-dump PVC at 1.5 x VM memory and checks the capacity it reports' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
@@ -1129,9 +1157,9 @@ WriteElfMemoryFixture() {
   [ "$status" -eq 0 ]
   [ -s "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info--sda3.tgz" ]
   rm -rf "$EVIDENCE_ROOT/fixture-recovery-001" "$OC_LOG"; WriteRecoveryMetadata; MISSING_GUESTFISH=1; RunRecovery
-  # guestfish fails the partition discovery. The extractor does not check the discovery status (host README), so it
-  # exits 0, but it probes, copies and archives nothing, deletes its helper and writes no stage error or summary.
-  [ "$status" -eq 0 ]; AssertExtractorWroteNoSummary
+  # guestfish fails the partition discovery: the extractor fails with its status (the mock's 1), probes, copies and
+  # archives nothing, deletes its helper and writes no stage error or summary.
+  [ "$status" -eq 1 ]; AssertExtractorWroteNoSummary
   [ "$(grep -c 'guestfish --ro -a /dev/vda run : list-filesystems' "$OC_LOG")" -eq 1 ]
   [ "$(grep -cE 'set-program virt-sh|bash -o pipefail|test -d |tar zc ' "$OC_LOG" || true)" -eq 0 ]
   [ -z "$(find "$EVIDENCE_ROOT/fixture-recovery-001" -name 'guest-fs--crash-info--*' -print -quit)" ]

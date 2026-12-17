@@ -958,7 +958,7 @@ apps/bsod-detector/
 | `BSOD_DET__EVIDENCE__MIN_FREE_GIB` | No | `20` | Free space preflight requires on the filesystem that contains the evidence directory (0 disables) |
 | `BSOD_DET__SNAPSHOT__CLASS` | No | — | Storage snapshot class |
 | `BSOD_DET__MEMORY__DUMP_PVC` | No | — | Memory dump PVC name |
-| `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout |
+| `BSOD_DET__READY__TIMEOUT` | No | `300` | Watcher readiness timeout (this and the other runner and watcher timeouts are whole seconds of at most 9 digits) |
 | `BSOD_DET__TIMEOUT__RECOVERY` | No | `3600` | Seconds the watcher allows the offline extraction; a timeout is recorded as a `recovery` stage error and fails the run |
 | `BSOD_DET__PREFLIGHT__TIMEOUT` | No | `1800` | Timeout of the whole preflight run in `bsod-runner.sh`; a watcher that runs preflight itself defaults to `300` |
 | `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned image in `src/data/guestfs-image.json` | The run's digest-pinned guestfs image: preflight probes it and the offline extraction runs it |

@@ -190,10 +190,11 @@ function ValidateConfig () {
     [[ -n "${cfgArr[ns]}" && -n "${cfgArr[vm]}" && -n "${cfgArr[out]}" ]] || Die '--ns, --vm, and --out are required'
     [[ -n "${cfgArr[armedTimeout]}" ]] ||
         Die 'BSOD_DET__TIMEOUT__ARMED (or legacy BSOD_DET__ARMED__TIMEOUT) must be set by the caller, e.g. bsod-runner.sh'
-    # Counts and the budgets used in shell arithmetic must be plain positive integers; the preflight and capture budgets only
-    # reach timeout(1), which also accepts suffixed durations.
+    # Counts and the budgets used in shell arithmetic must be plain positive integers of at most 9 digits, checked as text,
+    # so that no deadline overflows or wraps to zero; the preflight and capture budgets only reach timeout(1), which also
+    # accepts suffixed durations.
     for key in interval miss quiesceWait idleSamples armedTimeout memoryTimeout recoveryTimeout; do
-        [[ "${cfgArr[${key}]}" =~ ^[1-9][0-9]*$ ]] || Die 'all timeout/count values must be positive integers'
+        [[ "${cfgArr[${key}]}" =~ ^[1-9][0-9]{0,8}$ ]] || Die 'all timeout/count values must be positive integers of at most 9 digits'
     done
     if [[ -n "${cfgArr[metadata]}" ]]; then
         [[ -r "${cfgArr[metadata]}" && -n "${cfgArr[runId]}" ]] || Die '--metadata requires a readable file and --run-id'

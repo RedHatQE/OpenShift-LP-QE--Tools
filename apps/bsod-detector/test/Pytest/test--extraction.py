@@ -47,9 +47,11 @@ def test_Extractor_RequiresAStoppedVmBeforeStartingTheGuestfsHelper(fxtExtractor
     stoppedCheck = script.index('jq -es \'\n    ((length == 1) and (.[0].status.printableStatus == "Stopped"))\n\'')
     # Fail closed: errexit is on before the check, so a VM that is not Stopped ends the run there.
     assert script.index('set -euxo pipefail; shopt -s inherit_errexit\n') < stoppedCheck
+    # The VM is read in a checked assignment, so a failed read also ends the run before the check.
+    vmRead = script.index('vmJson="$(oc -n "${ns}" get vm/"${vm}" -o json)"\n')
     helper = script.index('exec virtctl -n "${ns}" guestfs')
-    partitionScan = script.index('done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")')
-    assert stoppedCheck < helper < partitionScan
+    partitionScan = script.index('ntfsList="$(FindNTFS "${hlprPod}" "${helperPodCtr}")"\n')
+    assert vmRead < stoppedCheck < helper < partitionScan
 
 
 def test_Extractor_OpensTheGuestDiskReadOnlyInEveryGuestfishCall(fxtExtractorSource):
