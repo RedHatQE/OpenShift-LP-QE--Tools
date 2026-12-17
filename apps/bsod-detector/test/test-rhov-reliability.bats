@@ -917,8 +917,6 @@ AssertStoppedInRbac() {
 }
 
 MakeRecoveryMocks() {
-  REAL_OC="$(command -v oc)"
-  export REAL_OC
   MakePythonAndFindmntMocks
   export MOCK_ROOT="$BATS_TMPDIR/helper-mock"
   "$REAL_PYTHON" -B - "$REPO_ROOT/test/test_recovery.py" "$MOCK_ROOT" <<'EOF'
@@ -953,7 +951,7 @@ if [[ "${1:-}" == cp ]]; then
   exit 0
 fi
 case "$1" in
-  create) exec "$REAL_OC" "$@" ;;
+  create) echo "unexpected oc: $*" >&2; exit 94 ;;
   apply) cat >/dev/null ;;
   wait) exit 0 ;;
   get)
@@ -993,11 +991,13 @@ esac
 EOF
   chmod +x "$BATS_TMPDIR/mockbin/oc"
   # The extractor uses `virtctl guestfs` to create the helper Pod. Provide a mock that creates
-  # a marker file (simulating Pod creation) and waits on stdin, as the real virtctl does.
+  # a marker file (simulating Pod creation) and waits on stdin, as the real virtctl does. The shared mock `oc` (the
+  # mockOC of test_recovery.py, as $MOCK_ROOT/oc.py) refuses every exec in the helper while that marker is missing.
   cat > "$BATS_TMPDIR/mockbin/virtctl" <<'VEOF'
 #!/usr/bin/env bash
 # Mock virtctl: only handle `guestfs` subcommand used by the extractor.
 if [[ "$1" == -n && "$3" == guestfs ]]; then
+  : > "$MOCK_ROOT/helper-pod"
   # Read stdin until EOF (extractor closes it when done).
   cat >/dev/null
   exit 0
@@ -1027,6 +1027,27 @@ RunRecovery() {
     bash "$hostDir/extract--guest-os--crash-info.sh" --metadata "$BATS_TMPDIR/metadata.json"
 }
 
+# WriteWatcherSummary: write the evidence summary of the recovery output as bsod-watcher.sh does after the extractor
+#   (WriteSummary: mode natural-rhov, stage errors in the file it created empty), with the real reliability.py; sets
+#   $status, $output and $summary. The extractor itself writes no summary (its call is commented out, see the host README):
+#   this summary is what reports a missing or invalid artifact of the run.
+WriteWatcherSummary() {
+  local out="$EVIDENCE_ROOT/fixture-recovery-001"
+  grep -qxF "    [summaryMode]='natural-rhov'    # reliability.py write-summary mode of this passive watcher (fixed)" \
+    "$hostDir/bsod-watcher.sh"
+  grep -qF -- '--namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json' "$hostDir/bsod-watcher.sh"
+  : > "$out/stage-errors.jsonl"
+  summary="$out/evidence-summary.json"
+  run "$REAL_PYTHON" -B "$hostDir/reliability.py" write-summary --out "$out" --stage-errors "$out/stage-errors.jsonl" \
+    --mode natural-rhov --vm fixture-vm --namespace fixture-ns --run-id fixture-recovery-001 --filename evidence-summary.json
+}
+
+# AssertExtractorWroteNoSummary: the extractor run left no summary or stage-error file in the run directory.
+AssertExtractorWroteNoSummary() {
+  local out="$EVIDENCE_ROOT/fixture-recovery-001"
+  [ ! -e "$out/extraction-summary.json" ] && [ ! -e "$out/evidence-summary.json" ] && [ ! -e "$out/stage-errors.jsonl" ]
+}
+
 WriteElfMemoryFixture() {
   "$REAL_PYTHON" -c 'import struct,sys; d=bytearray(124); d[:16]=b"\x7fELF\x02\x01\x01"+bytes(9); struct.pack_into("<H",d,0x10,4); struct.pack_into("<Q",d,0x20,64); struct.pack_into("<H",d,0x34,64); struct.pack_into("<HH",d,0x36,56,1); struct.pack_into("<IIQ",d,64,1,0,120); struct.pack_into("<Q",d,96,4); d[120:]=b"CORE"; open(sys.argv[1],"wb").write(d)' "$1"
 }
@@ -1034,8 +1055,14 @@ WriteElfMemoryFixture() {
 @test 'recovery reports missing memory when standalone output lacks watcher capture' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; MakeRecoveryMocks; WriteRecoveryMetadata; RunRecovery
-  [ "$status" -ne 0 ]
-  summary="$EVIDENCE_ROOT/fixture-recovery-001/extraction-summary.json"
+  # A successful extraction does not establish that the run is complete: the extractor checks no memory artifact and
+  # writes no summary, only the partition archive.
+  [ "$status" -eq 0 ]; AssertExtractorWroteNoSummary
+  [ -s "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info--sda3.tgz" ]
+  [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf" ]; [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf.tar.gz" ]
+  # The watcher's summary of that output reports the memory capture missing and the run not ok.
+  WriteWatcherSummary
+  [ "$status" -eq 1 ]
   [ "$(jq -r .ok "$summary")" = false ]
   jq -e '.missingRequiredArtifactTypes | index("memory") != null' "$summary"
 }
@@ -1044,26 +1071,37 @@ WriteElfMemoryFixture() {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; MakeRecoveryMocks; WriteRecoveryMetadata
   WriteElfMemoryFixture "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf"
+  cp "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf" "$BATS_TMPDIR/vm-memory.elf.before"
   RunRecovery
-  [ "$status" -eq 0 ]
-  summary="$EVIDENCE_ROOT/fixture-recovery-001/extraction-summary.json"
-  [ "$(jq -r .ok "$summary")" = true ]
-  [ "$(jq -r '.missingRequiredArtifactTypes|length' "$summary")" -eq 0 ]
+  # The extractor leaves the existing memory capture as it is, adds no screenshot (a watcher capture) and writes no
+  # summary.
+  [ "$status" -eq 0 ]; AssertExtractorWroteNoSummary
+  cmp "$BATS_TMPDIR/vm-memory.elf.before" "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf"
   [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/bsod-screenshot.png" ]
+  # The watcher's summary validates the existing memory (a valid ELF core, not missing) and reports the absent
+  # screenshot as missing, so the run is not ok without the watcher's capture.
+  WriteWatcherSummary
+  [ "$status" -eq 1 ]; [ "$(jq -r .ok "$summary")" = false ]
+  [ "$(jq -c '[.artifacts[] | select(.path == "vm-memory.elf") | [.type, .format]]' "$summary")" = '[["memory","elf"]]' ]
+  jq -e '(.invalidArtifacts | map(.path) | index("vm-memory.elf")) == null' "$summary"
+  jq -e '(.missingRequiredArtifactTypes | index("memory")) == null and (.missingRequiredArtifactTypes | index("screenshot")) != null' \
+    "$summary"
   [ "$(grep -c '^-n fixture-ns exec .*guestfish --ro -a /dev/vda run : list-filesystems' "$OC_LOG")" -eq 1 ]
   # The extractor uses virtctl guestfs → libguestfs-tools-<pvc> Pods, not guest-fs--ntfs-- Pods.
   grep -q '^-n fixture-ns wait pod/libguestfs-tools-fixture-rootdisk --for=condition=Ready --timeout=180s$' "$OC_LOG"
-  ! grep -q -- --request-timeout "$OC_LOG"
+  [ "$(grep -c -- --request-timeout "$OC_LOG" || true)" -eq 0 ]
   # Cleanup uses a single blocking delete (--wait=true), not separate delete + wait --for=delete.
   [ "$(grep -c '^-n fixture-ns delete pod/libguestfs-tools-fixture-rootdisk --ignore-not-found --timeout=60s --wait=true$' "$OC_LOG")" -eq 1 ]
-  ! grep -Eq '(^| )delete (pvc|volumesnapshot)( |/)' "$OC_LOG"
+  [ "$(grep -cE '(^| )delete (pvc|volumesnapshot)( |/)' "$OC_LOG" || true)" -eq 0 ]
 }
 
 @test 'recovery reaches archive creation with existing output' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; MakeRecoveryMocks; WriteRecoveryMetadata
   printf stale > "$EVIDENCE_ROOT/fixture-recovery-001/MEMORY.DMP"; RunRecovery
-  [ "$status" -ne 0 ]; [[ "$output" != *'Pre-existing extraction artifact rejected'* ]]
+  # Existing output is neither rejected nor rewritten; the extractor exits 0 after writing the archive (it writes no
+  # summary, so nothing else can fail the run here).
+  [ "$status" -eq 0 ]; [[ "$output" != *'Pre-existing extraction artifact rejected'* ]]; AssertExtractorWroteNoSummary
   # The extractor uses virtctl guestfs (not apply -f -) and writes partition-specific archives.
   archive="$(ls "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info--"*.tgz 2>/dev/null | head -1)"
   [ -s "$archive" ]
@@ -1079,11 +1117,21 @@ WriteElfMemoryFixture() {
   jq 'del(.evidenceMount)' "$BATS_TMPDIR/metadata.json" > "$BATS_TMPDIR/metadata.tmp"
   mv "$BATS_TMPDIR/metadata.tmp" "$BATS_TMPDIR/metadata.json"
   WriteElfMemoryFixture "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf"; RunRecovery
+  # No evidence-mount metadata and no identity marker: the extractor does not check them and still writes the archive.
   [ "$status" -eq 0 ]
-  rm -rf "$EVIDENCE_ROOT/fixture-recovery-001"; WriteRecoveryMetadata; MISSING_GUESTFISH=1; RunRecovery
-  [ "$status" -ne 0 ]
-  [[ "$output" == *guestfish* ]]
-  [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/stage-errors.jsonl" ]
+  [ -s "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info--sda3.tgz" ]
+  rm -rf "$EVIDENCE_ROOT/fixture-recovery-001" "$OC_LOG"; WriteRecoveryMetadata; MISSING_GUESTFISH=1; RunRecovery
+  # guestfish fails the partition discovery. The extractor does not check the discovery status (host README), so it
+  # exits 0, but it probes, copies and archives nothing, deletes its helper and writes no stage error or summary.
+  [ "$status" -eq 0 ]; AssertExtractorWroteNoSummary
+  [ "$(grep -c 'guestfish --ro -a /dev/vda run : list-filesystems' "$OC_LOG")" -eq 1 ]
+  [ "$(grep -cE 'set-program virt-sh|bash -o pipefail|test -d |tar zc ' "$OC_LOG" || true)" -eq 0 ]
+  [ -z "$(find "$EVIDENCE_ROOT/fixture-recovery-001" -name 'guest-fs--crash-info--*' -print -quit)" ]
+  [ "$(grep -c '^-n fixture-ns delete pod/libguestfs-tools-fixture-rootdisk --ignore-not-found --timeout=60s --wait=true$' "$OC_LOG")" -eq 1 ]
+  # The watcher's summary fails the run: the extraction archive is missing.
+  WriteWatcherSummary
+  [ "$status" -eq 1 ]; [ "$(jq -r .ok "$summary")" = false ]
+  jq -e '.missingRequiredArtifactTypes | index("archive") != null' "$summary"
 }
 
 # bridge--host-guest.py on its own (run by bsod-watcher.sh and preflight-rhov.sh). Reachable: only an inert, logging
