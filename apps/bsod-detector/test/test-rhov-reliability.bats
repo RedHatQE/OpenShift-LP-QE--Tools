@@ -59,14 +59,22 @@ EOF
 printf '%s\n' "$*" >> "$OC_LOG"
 if [[ "${HANG_VM_GET:-0}" == 1 && "$1 $2" == 'get vm' ]]; then sleep 1; exit 1; fi
 case "$1 $2" in
-  'get vm') cat "$FIXTURE_DIR/vm-manual.json" ;;
+  'get vm') cat "${VM_JSON:-$FIXTURE_DIR/vm-manual.json}" ;;
   'get vmi') cat "$FIXTURE_DIR/vmi-running.json" ;;
   'get pod')
     if [[ "$*" == *'kubevirt.io/vm='* ]]; then cat "$FIXTURE_DIR/pods-running.json"
     else printf '%s' "${PROBE_PHASE:-Succeeded}"
     fi ;;
   'get pvc')
-    if [[ "$3" == fixture-memory ]]; then cat "$FIXTURE_DIR/pvc-memory-dump.json"
+    if [[ "$3" == fixture-memory ]]; then
+      # MEMORY_PVC_JSON: the memory-dump PVC (default: the Bound fixture). While that file does not exist the PVC is not
+      # found; `apply -f` below then creates it.
+      memoryPvc="${MEMORY_PVC_JSON:-$FIXTURE_DIR/pvc-memory-dump.json}"
+      if [[ ! -e "$memoryPvc" ]]; then
+        [[ "$*" == *--ignore-not-found* ]] || { echo 'Error from server (NotFound): persistentvolumeclaims "fixture-memory" not found' >&2; exit 1; }
+      elif [[ "$*" == *'jsonpath={.status.phase}'* ]]; then jq -j .status.phase "$memoryPvc"
+      else cat "$memoryPvc"
+      fi
     elif [[ "$3" == fixture-evidence-pvc ]]; then cat "$FIXTURE_DIR/pvc-evidence.json"
     else cat "$FIXTURE_DIR/pvc-rootdisk.json"
     fi ;;
@@ -85,7 +93,16 @@ case "$1 $2" in
     fi
     echo yes ;;
   'exec -n') cat "$FIXTURE_DIR/domain-rootdisk.fixture" ;;
-  'apply -f') cat >> "$APPLY_LOG" ;;
+  'apply -f')
+    applied="$(cat)"; printf '%s\n' "$applied" >> "$APPLY_LOG"
+    # A memory-dump PVC created while MEMORY_PVC_JSON does not exist binds at once, with the requested size as its
+    # capacity unless MEMORY_PVC_PROVISIONED gives another.
+    if [[ -n "${MEMORY_PVC_JSON:-}" && ! -e "$MEMORY_PVC_JSON" ]] &&
+       jq -e '.kind == "PersistentVolumeClaim" and .metadata.name == "fixture-memory"' <<<"$applied" > /dev/null; then
+      jq --arg capacity "${MEMORY_PVC_PROVISIONED:-}" \
+        '.status = {phase: "Bound", capacity: {storage: (if $capacity == "" then .spec.resources.requests.storage else $capacity end)}}' \
+        <<<"$applied" > "$MEMORY_PVC_JSON"
+    fi ;;
   'delete pod') exit 0 ;;
   *)
     if [[ "$1" == api-resources ]]; then echo volumesnapshots.snapshot.storage.k8s.io
@@ -341,6 +358,157 @@ RunPreflight() {
     rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/findmnt.log"; RunPreflight
     [ "$status" -ne 0 ]; [[ "$output" == *'[config] BSOD_DET__EVIDENCE__MIN_FREE_GIB'*'must be a whole number of GiB (0-999999)'* ]]
     [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
+  done
+}
+
+# The fixture VM requests 16Gi, so the memory-dump PVC must hold at least 1.5 x 16Gi = 24Gi = 25769803776 bytes.
+MEMORY_DUMP_MIN_BYTES=25769803776
+
+# ServeMemoryPvcCapacity JSON: write the Bound memory-dump PVC fixture with .status.capacity set to JSON (null: no
+#   capacity) to $BATS_TMPDIR/memory-pvc.json and make RunPreflight serve it (sets preflightEnvArr).
+ServeMemoryPvcCapacity() {
+  jq --argjson capacity "${1:?}" 'if $capacity == null then del(.status.capacity) else .status.capacity = $capacity end' \
+    "$fixtures/pvc-memory-dump.json" > "$BATS_TMPDIR/memory-pvc.json"
+  preflightEnvArr=(MEMORY_PVC_JSON="$BATS_TMPDIR/memory-pvc.json")
+}
+
+# ResetPreflightRun [PATH...]: remove the previous run's directory, logs and applied documents, and any PATH given.
+ResetPreflightRun() {
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$AGENT_LOG" "$BATS_TMPDIR/apply.log" "$@"
+}
+
+# AssertStoppedInStorage: preflight stopped before the rbac phase, the probe Pod and the guest, and wrote no metadata.
+#   One && chain, so the result holds also where errexit is off (e.g. `AssertStoppedInStorage || ...`).
+AssertStoppedInStorage() {
+  [ "$status" -ne 0 ] && [ "$(grep -c '^auth can-i' "$OC_LOG" || true)" -eq 0 ] && [ ! -e "$AGENT_LOG" ] &&
+    [ ! -e "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]
+}
+
+# AssertNoPvcChange: in this run preflight applied no PVC, and its only other writes were `apply -f -` (the probe Pod)
+#   and Pod deletions: no PVC was created, resized, replaced or deleted (a PVC write is caught wherever its verb stands in
+#   the call; `auth can-i` access checks only read). One && chain, as AssertStoppedInStorage.
+AssertNoPvcChange() {
+  { [ ! -e "$BATS_TMPDIR/apply.log" ] || jq -se 'all(.kind != "PersistentVolumeClaim")' "$BATS_TMPDIR/apply.log" > /dev/null; } &&
+    [ "$(grep -E '^(apply|create|delete|patch|replace|edit|label|annotate|set|scale) ' "$OC_LOG" |
+      grep -cvE '^(apply -f -|delete pod .*)$' || true)" -eq 0 ] &&
+    [ "$(grep -v '^auth can-i ' "$OC_LOG" |
+      grep -cE '(^| )(create|delete|patch|replace|edit|label|annotate|set|scale) (pvc|persistentvolumeclaims?)( |/|$)' || true)" -eq 0 ]
+}
+
+@test 'QuantityBytes reads every Kubernetes quantity form exactly, rounding down, and refuses what it cannot read exactly' {
+  # The function exactly as preflight-rhov.sh defines it.
+  eval "$(sed -n '/^function QuantityBytes () {/,/^}/p' "$hostDir/preflight-rhov.sh")"
+  declare -F QuantityBytes
+  typeset item='' bytes=''
+  # <quantity>=<bytes>: each suffix, fractions, exponents with either sign, and rounding down (checked against exact
+  # rational arithmetic).
+  for item in 0=0 5.=5 1Ki=1024 1Mi=1048576 1Gi=1073741824 1Ti=1099511627776 1Pi=1125899906842624 \
+      7Ei=8070450532247928832 7.999Ei=9222219115350168961 1.5Gi=1610612736 .5Gi=536870912 0.0234375Ti=25769803776 \
+      1k=1000 1M=1000000 1G=1000000000 1T=1000000000000 1P=1000000000000000 1E=1000000000000000000 \
+      25769803776000000u=25769803776 1500000000n=1 1500m=1 999m=0 2.4e10=24000000000 24E9=24000000000 \
+      257698037760e-1=25769803776 257698037759e-1=25769803775 1e0003=1000 1e-30=0 9e18=9000000000000000000 \
+      24.0000000000000000000Gi=25769803776; do
+    bytes="$(QuantityBytes "${item%=*}")" || { echo "${item%=*}: refused" >&2; false; }
+    [ "$bytes" = "${item##*=}" ] || { echo "${item%=*}: $bytes" >&2; false; }
+  done
+  # Not a Kubernetes quantity, or valid but beyond exact 64-bit reading (2^63 bytes or more, more than 18 digits, a
+  # fraction of more than 18 digits before a binary suffix, an exponent of more than 4 digits).
+  for item in '' Gi . + 24Gii '24 Gi' -1 24gi 24K 24KB 1e 1e+ 1.2.3 8Ei 1e19 10E 9223372036854775807 \
+      0.0000000000000000001Ki 1e12345 1e-12345 0e12345; do
+    if bytes="$(QuantityBytes "$item")"; then echo "'$item' accepted as $bytes" >&2; false; fi
+    [ -z "$bytes" ]
+  done
+}
+
+@test 'preflight checks the memory-dump PVC capacity against 1.5 x VM memory in every Kubernetes quantity form' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  typeset capacity='' item='' message='' required="the required ${MEMORY_DUMP_MIN_BYTES} bytes"
+  # At or above the minimum: equal in plain bytes and binary, fraction, milli and negative-exponent forms; above it in
+  # decimal, exponent and binary forms. The evidence PVC fixture reports no capacity and still passes: only the
+  # memory-dump PVC is checked.
+  for capacity in 24Gi 25769803776 0.0234375Ti +25769803776000m 257698037760e-1 26G 2.6e10 32Gi; do
+    ResetPreflightRun; ServeMemoryPvcCapacity "$(jq -cn --arg storage "$capacity" '{storage: $storage}')"; RunPreflight
+    [ "$status" -eq 0 ] || { echo "capacity $capacity: status $status" >&2; false; }
+    [ -s "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]; AssertNoPvcChange
+  done
+  # Missing, unreadable or below the minimum: refused in the storage phase; the existing PVC is not resized, replaced or
+  # deleted.
+  # <.status.capacity JSON>|<error after "preflight-rhov: ERROR: [storage] memory-dump PVC fixture-memory ">
+  typeset -a caseArr=(
+    "{\"storage\":\"25769803775\"}|capacity 25769803775 (25769803775 bytes) is below ${required}"
+    "{\"storage\":\"16Gi\"}|capacity 16Gi (17179869184 bytes) is below ${required}"
+    # Decimal G is 10^9: 25G is below 24Gi, though a 1024-based reading (25 x 2^30) would pass it.
+    "{\"storage\":\"25G\"}|capacity 25G (25000000000 bytes) is below ${required}"
+    "{\"storage\":\"25.7e9\"}|capacity 25.7e9 (25700000000 bytes) is below ${required}"
+    "{\"storage\":\"24575.999Mi\"}|capacity 24575.999Mi (25769802727 bytes) is below ${required}"
+    # A negative exponent divides; a fraction of a byte is rounded down, never up to the minimum.
+    "{\"storage\":\"257698037750e-1\"}|capacity 257698037750e-1 (25769803775 bytes) is below ${required}"
+    "{\"storage\":\"25769803775999m\"}|capacity 25769803775999m (25769803775 bytes) is below ${required}"
+    "{\"storage\":\"0\"}|capacity 0 (0 bytes) is below ${required}"
+  )
+  for item in null '{}' '{"storage":25769803776}' '{"storage":null}'; do
+    caseArr+=("${item}|reports no .status.capacity.storage string, so it cannot be checked against ${required}")
+  done
+  # Not a Kubernetes quantity, negative, or beyond exact 64-bit reading (2^63 bytes, 19 digits).
+  for capacity in '' 24Gii '24 Gi' -32Gi 32GB lots 8Ei 1234567890123456789; do
+    message="capacity '${capacity}' is not a Kubernetes quantity preflight can read exactly (64-bit), so it cannot be"
+    caseArr+=("$(jq -cn --arg storage "$capacity" '{storage: $storage}')|${message} checked against ${required}")
+  done
+  for item in "${caseArr[@]}"; do
+    ResetPreflightRun; ServeMemoryPvcCapacity "${item%%|*}"; RunPreflight
+    AssertStoppedInStorage || { echo "case $item: not stopped in the storage phase (status $status)" >&2; false; }
+    # xtrace shows the message in single quotes, so its own single quotes appear as '\''.
+    message="$(printf '%s' "${item#*|}" | sed "s/'/'\\\\''/g")"
+    [[ "$output" == *"preflight-rhov: ERROR: [storage] memory-dump PVC fixture-memory ${message}"* ]] ||
+      { echo "case $item: unexpected output" >&2; false; }
+    AssertNoPvcChange
+  done
+}
+
+@test 'preflight creates a missing memory-dump PVC at 1.5 x VM memory and checks the capacity it reports' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  typeset newPvc="$BATS_TMPDIR/memory-new.json" vmJson="$BATS_TMPDIR/vm.json" preflight="$hostDir/preflight-rhov.sh"
+  # Not found: created with a valid request of ceil(1.5 x 16Gi) = 24Gi, bound and checked (capacity 24Gi).
+  preflightEnvArr=(MEMORY_PVC_JSON="$newPvc"); RunPreflight
+  [ "$status" -eq 0 ]
+  jq -se '[.[] | select(.kind == "PersistentVolumeClaim")] == [{apiVersion:"v1",kind:"PersistentVolumeClaim",
+    metadata:{name:"fixture-memory",namespace:"fixture-ns"},spec:{accessModes:["ReadWriteOnce"],
+    storageClassName:"fixture-storage-class",resources:{requests:{storage:"24Gi"}},volumeMode:"Filesystem"}}]' "$BATS_TMPDIR/apply.log"
+  grep -qx 'get pvc fixture-memory -n fixture-ns -o jsonpath={.status.phase}' "$OC_LOG"
+  # A 1000Mi VM needs 1572864000 bytes: the request is rounded up to 1.5Gi (1610612736 bytes), never below the minimum.
+  jq '.spec.template.spec.domain.resources.requests.memory = "1000Mi"' "$fixtures/vm-manual.json" > "$vmJson"
+  ResetPreflightRun "$newPvc"; preflightEnvArr=(MEMORY_PVC_JSON="$newPvc" VM_JSON="$vmJson"); RunPreflight
+  [ "$status" -eq 0 ]
+  [ "$(jq -sr '.[] | select(.kind == "PersistentVolumeClaim") | .spec.resources.requests.storage' "$BATS_TMPDIR/apply.log")" = 1.5Gi ]
+  # numfmt writes the locale's decimal point (3,0Gi under a comma-decimal locale, not a quantity), so preflight runs
+  # every numfmt call in the C locale.
+  [ "$(grep -o 'numfmt --' "$preflight" | wc -l)" -gt 0 ]
+  [ "$(grep -o 'numfmt --' "$preflight" | wc -l)" -eq "$(grep -o 'LC_ALL=C numfmt --' "$preflight" | wc -l)" ]
+  # Provisioned below the minimum (23Gi for 24Gi): refused before RBAC; the new PVC is left as it is, not deleted or
+  # replaced, and no second PVC is applied.
+  ResetPreflightRun "$newPvc"; preflightEnvArr=(MEMORY_PVC_JSON="$newPvc" MEMORY_PVC_PROVISIONED=23Gi); RunPreflight
+  AssertStoppedInStorage
+  [[ "$output" == *"preflight-rhov: ERROR: [storage] memory-dump PVC fixture-memory capacity 23Gi (24696061952 bytes) is below the required ${MEMORY_DUMP_MIN_BYTES} bytes; preflight does not resize or replace it: expand it or use a larger PVC"* ]]
+  [ -s "$newPvc" ]; [ "$(jq -s '[.[] | select(.kind == "PersistentVolumeClaim")] | length' "$BATS_TMPDIR/apply.log")" -eq 1 ]
+  [ "$(grep -cE '^(delete|patch|replace) (pvc|persistentvolumeclaim)' "$OC_LOG" || true)" -eq 0 ]
+}
+
+@test 'preflight refuses VM memory that gives no usable memory-dump minimum before touching the memory-dump PVC' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  typeset memory='' vmJson="$BATS_TMPDIR/vm.json"
+  # Zero, and values whose byte count or minimum does not fit in shell arithmetic: numfmt prints 2^63 for 8Ei, and for
+  # 6Ei and 4Ei 1.5 x the memory wraps (to a positive value below the memory for 6Ei).
+  for memory in 0 8Ei 6Ei 4Ei; do
+    ResetPreflightRun "$BATS_TMPDIR/memory-new.json"
+    jq --arg memory "$memory" '.spec.template.spec.domain.resources.requests.memory = $memory' "$fixtures/vm-manual.json" > "$vmJson"
+    preflightEnvArr=(VM_JSON="$vmJson" MEMORY_PVC_JSON="$BATS_TMPDIR/memory-new.json"); RunPreflight
+    AssertStoppedInStorage
+    [[ "$output" == *"preflight-rhov: ERROR: [storage] VM memory $memory (read as "*" bytes) is zero or too large to derive the memory-dump PVC minimum"* ]]
+    [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$BATS_TMPDIR/memory-new.json" ]
+    [ "$(grep -c '^get pvc fixture-memory' "$OC_LOG" || true)" -eq 0 ]
   done
 }
 

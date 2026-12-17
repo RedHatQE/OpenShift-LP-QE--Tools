@@ -5,7 +5,7 @@
   "spec": {
     "storageClassName": "fixture-storage-class",
     "volumeMode": "Filesystem",
-    "resources": {"requests": {"storage": "16Gi"}}
+    "resources": {"requests": {"storage": "24Gi"}}
   },
-  "status": {"phase": "Bound"}
+  "status": {"phase": "Bound", "capacity": {"storage": "24Gi"}}
 }

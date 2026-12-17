@@ -84,6 +84,57 @@ function RunTimed () {
     typeset seconds="${1:?}"; (($#)) && shift
     timeout --signal=TERM --kill-after=5 "${seconds}" "$@"
 }
+# Prints the size in bytes of Kubernetes quantity $1 (such as a PVC's .status.capacity.storage), rounded down to a whole
+# byte so that a capacity is never overstated. Accepted forms are those of Kubernetes: an optional '+', digits with an
+# optional fraction ('5.', '.5' and '1.5' included), then no suffix, a binary suffix (Ki Mi Gi Ti Pi Ei: 1024^1..1024^6),
+# a decimal suffix (n u m k M G T P E: 1000^-3..1000^6) or a decimal exponent (e or E with a signed integer). Returns 1
+# without output for any other text, a negative value included, and for a value it cannot compute exactly in 64-bit shell
+# arithmetic: more than 18 digits once leading zeros and trailing zeros of the fraction are dropped, an exponent of more
+# than 4 digits, a fraction of more than 18 digits before a binary suffix, or 2^63 bytes or more.
+function QuantityBytes () {
+    typeset quantity="${1?}"; (($#)) && shift
+    typeset intPart='' fracPart='' suffix='' expSign='' digits=''
+    # 10^18 < 2^63: the largest power of ten, and the most digits, that shell integers hold exactly.
+    typeset -i maxPow10=18 exp10=0 exp2=0 scale=1 quotient=0 remainder=0 fraction=0 i=0
+    [[ "${quantity}" =~ ^[+]?([0-9]*)([.]([0-9]*))?(Ki|Mi|Gi|Ti|Pi|Ei|[numkMGTPE]|[eE]([-+]?)0*([0-9]{1,4}))?$ ]] || return 1
+    intPart="${BASH_REMATCH[1]}" fracPart="${BASH_REMATCH[3]}" suffix="${BASH_REMATCH[4]}" expSign="${BASH_REMATCH[5]}"
+    [[ -n "${intPart}${fracPart}" ]] || return 1
+    case "${suffix}" in
+      ('') ;;
+      (Ki) exp2=10;; (Mi) exp2=20;; (Gi) exp2=30;; (Ti) exp2=40;; (Pi) exp2=50;; (Ei) exp2=60;;
+      (n) exp10=-9;; (u) exp10=-6;; (m) exp10=-3;; (k) exp10=3;; (M) exp10=6;; (G) exp10=9;; (T) exp10=12;; (P) exp10=15;; (E) exp10=18;;
+      (*) exp10="${expSign}10#${BASH_REMATCH[6]}";;
+    esac
+    # Trailing zeros of the fraction and leading zeros of the digits do not change the value: digits x 10^exp10 x 2^exp2,
+    # where exp10 <= 0 whenever exp2 > 0.
+    [[ "${fracPart}" =~ ^([0-9]*[1-9])?0*$ ]] || return 1
+    fracPart="${BASH_REMATCH[1]}"
+    [[ "${intPart}${fracPart}" =~ ^0*([0-9]*)$ ]] || return 1
+    digits="${BASH_REMATCH[1]}"
+    exp10=$((exp10 - ${#fracPart}))
+    [[ -n "${digits}" ]] || { echo 0; return 0; }
+    ((${#digits} <= maxPow10)) || return 1
+    # At most 18 digits divided by more than 10^18: below one byte.
+    if ((exp2 == 0 && exp10 < -maxPow10)); then echo 0; return 0; fi
+    ((exp10 >= -maxPow10 && exp10 <= maxPow10)) || return 1
+    for ((i = 0; i < (exp10 < 0 ? -exp10 : exp10); i++)); do scale=$((scale * 10)); done
+    if ((exp2 > 0)); then
+        # floor(digits x 2^exp2 / scale): the whole part shifted, plus the fraction's share computed one bit at a time
+        # until nothing is left (remainder < scale <= 10^18 keeps every step below 2^63).
+        quotient=$((10#${digits} / scale)) remainder=$((10#${digits} % scale))
+        ((quotient < (1 << (63 - exp2)))) || return 1
+        for ((i = 0; i < exp2 && remainder > 0; i++)); do
+            remainder=$((remainder * 2)) fraction=$((fraction * 2))
+            ((remainder < scale)) || { remainder=$((remainder - scale)); fraction=$((fraction + 1)); }
+        done
+        echo "$(((quotient << exp2) + (fraction << (exp2 - i))))"
+    elif ((exp10 >= 0)); then
+        ((10#${digits} <= 0x7fffffffffffffff / scale)) || return 1
+        echo "$((10#${digits} * scale))"
+    else echo "$((10#${digits} / scale))"
+    fi
+    true
+}
 function Cleanup () {
     ((isProbeCreated == 0)) || oc --request-timeout=20s delete pod "${probePod}" -n "${cfgArr[ns]}" --ignore-not-found --wait=true --timeout=15s 1> /dev/null || true
     isProbeCreated=0
@@ -117,12 +168,17 @@ function AwaitPhase () {
 # WaitForFirstConsumer storage classes are handled by creating a temporary consumer Pod to trigger binding.
 # An existing Pending PVC with a WaitForFirstConsumer storage class also gets a consumer (e.g. a previous run created
 # the PVC but the consumer Pod was denied before the PVC could bind); already Bound PVCs are left unchanged.
+# With a fifth argument above 0 (a byte count; the memory-dump PVC only), the Bound PVC's .status.capacity.storage, created
+# or existing, must also be at least that size; a missing, unreadable or smaller capacity fails. Nothing is resized,
+# replaced or deleted.
 function EnsurePVC () {
     typeset label="${1:?}"; (($#)) && shift
     typeset pvc="${1:?}"; (($#)) && shift
     typeset storageClass="${1:?}"; (($#)) && shift
     typeset size="${1:?}"; (($#)) && shift
-    typeset pvcJson='' bindState='' bindingMode=''
+    typeset -i minBytes="${1:-0}"; (($#)) && shift
+    typeset pvcJson='' bindState='' bindingMode='' capacity=''
+    typeset -i capacityBytes=0
     pvcJson="$(oc --request-timeout=30s get pvc "${pvc}" -n "${cfgArr[ns]}" -o json --ignore-not-found)" || Die "cannot read ${label} PVC ${cfgArr[ns]}/${pvc}"
     [[ -n "${pvcJson}" ]] || {
         jq -n --arg name "${pvc}" --arg ns "${cfgArr[ns]}" --arg sc "${storageClass}" --arg size "${size}" \
@@ -166,6 +222,14 @@ function EnsurePVC () {
         fi
     fi
     jq -e '.status.phase == "Bound" and (.spec.volumeMode // "Filesystem") == "Filesystem"' <<<"${pvcJson}" 1> /dev/null || Die "${label} PVC must be Bound and Filesystem mode"
+    if ((minBytes > 0)); then
+        capacity="$(jq -er '.status.capacity.storage | strings' <<<"${pvcJson}")" ||
+            Die "${label} PVC ${pvc} reports no .status.capacity.storage string, so it cannot be checked against the required ${minBytes} bytes"
+        capacityBytes="$(QuantityBytes "${capacity}")" ||
+            Die "${label} PVC ${pvc} capacity '${capacity}' is not a Kubernetes quantity preflight can read exactly (64-bit), so it cannot be checked against the required ${minBytes} bytes"
+        ((capacityBytes >= minBytes)) ||
+            Die "${label} PVC ${pvc} capacity ${capacity} (${capacityBytes} bytes) is below the required ${minBytes} bytes; preflight does not resize or replace it: expand it or use a larger PVC"
+    fi
     true
 }
 # A legacy image setting NAME (VALUE; empty counts as unset) never selects the guestfs image: HINT says what it meant
@@ -372,14 +436,21 @@ vmMemory="$(jq -r '.spec.domain.resources.requests.memory // .spec.domain.memory
 [[ -n "${vmMemory}" ]] || Die 'cannot determine VM memory from the VM spec (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'
 # KubeVirt requires memory-dump PVC capacity >= VMI memory × ~1.5 (ELF headers + filesystem overhead).
 # numfmt converts "16Gi" or "16384Mi" to bytes; a 50% overhead factor covers dump and FS metadata.
-typeset -i vmMemoryBytes=0; vmMemoryBytes="$(numfmt --from=iec-i "${vmMemory}" 2>/dev/null || numfmt --from=iec "${vmMemory}" 2>/dev/null)" || Die "cannot parse VM memory value: ${vmMemory}"
+# LC_ALL=C: numfmt reads and writes the decimal point of the locale, which Kubernetes quantities do not follow.
+typeset -i vmMemoryBytes=0; vmMemoryBytes="$(LC_ALL=C numfmt --from=iec-i "${vmMemory}" 2>/dev/null || LC_ALL=C numfmt --from=iec "${vmMemory}" 2>/dev/null)" || Die "cannot parse VM memory value: ${vmMemory}"
 typeset -i memDumpMinBytes=$(( (vmMemoryBytes * 3 + 1) / 2 ))   # ceil(1.5 × vmMemoryBytes)
-typeset memDumpMinSize="$(numfmt --to=iec-i --suffix='' "${memDumpMinBytes}")i"
+# A zero, negative or overflowed value (numfmt can print numbers bash cannot hold) would let any capacity pass.
+((vmMemoryBytes > 0 && memDumpMinBytes > vmMemoryBytes)) ||
+    Die "VM memory ${vmMemory} (read as ${vmMemoryBytes} bytes) is zero or too large to derive the memory-dump PVC minimum"
+# Request size of a new memory-dump PVC: --to=iec-i already appends the "i" of the binary suffix and rounds up.
+typeset memDumpMinSize=''
+memDumpMinSize="$(LC_ALL=C numfmt --to=iec-i --suffix='' "${memDumpMinBytes}")" || Die "cannot format the memory-dump PVC minimum of ${memDumpMinBytes} bytes"
 # Evidence PVC sized to hold multiple run evidence dirs (independent of VM memory).
 ((isEvidencePvcRequired == 0)) || EnsurePVC evidence "${cfgArr[evidenceId]}" "${metaArr[storageClass]}" "${cfgArr[evidenceSize]}"
 # Checked before EnsurePVC so the guest system disk can never become the target of a PVC apply.
 [[ "${cfgArr[memoryPvc]}" != "${metaArr[guestPvc]}" ]] || Die 'memory-dump PVC must be distinct from the guest system disk'
-EnsurePVC memory-dump "${cfgArr[memoryPvc]}" "${metaArr[storageClass]}" "${memDumpMinSize}"
+# EnsurePVC sizes only a PVC it creates; the minimum also makes it check the actual capacity of an existing or new one.
+EnsurePVC memory-dump "${cfgArr[memoryPvc]}" "${metaArr[storageClass]}" "${memDumpMinSize}" "${memDumpMinBytes}"
 # Snapshot class driver must match PVC provisioner — mismatches produce silent failures at snapshot time.
 metaArr[storageProvisioner]="$(oc --request-timeout=30s get storageclass "${metaArr[storageClass]}" -o json | jq -er .provisioner)" || Die "cannot read the provisioner of storage class ${metaArr[storageClass]}"
 typeset snapshotDriver=''; snapshotDriver="$(oc --request-timeout=30s get volumesnapshotclass "${cfgArr[snapClass]}" -o json | jq -er .driver)" || Die "cannot read the driver of snapshot class ${cfgArr[snapClass]}"
