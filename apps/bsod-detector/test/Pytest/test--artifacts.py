@@ -2,7 +2,9 @@
 import hashlib
 import io
 import re
+import struct
 import tarfile
+import zlib
 
 import pytest
 
@@ -20,6 +22,9 @@ from bsod_fixture.libs.artifacts import (
     MemoryTargzBytes,
     Pagedu64Bytes,
     PngBytes,
+    PngChunk,
+    PngScanlines,
+    RecompressedTar,
 )
 from bsod_fixture.libs.components import APP_DIR, HOST_DIR
 
@@ -51,6 +56,21 @@ def test_Classify_MapsEvidenceFileNamesToKinds(fxtReliability, tmp_path, name, k
 
 @pytest.mark.parametrize(('name', 'kind', 'data', 'expected'), [
     pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(), (True, 'png'), id='png'),
+    # One filter byte per row, image data split over IDAT chunks, Adam7 interlacing (a 4 x 4 RGB image: passes 1, 4, 5,
+    #   6 and 7 hold 1, 1, 1, 2 and 2 rows of 1, 1, 2, 2 and 4 pixels; passes 2 and 3 are empty) and a 1-bit palette
+    #   image with its PLTE.
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(width=3, height=2), (True, 'png'), id='png-two-rows'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(width=8, height=8, idatParts=3), (True, 'png'),
+                 id='png-split-idat'),
+    pytest.param('bsod-screenshot.png', 'screenshot',
+                 PngBytes(width=4, height=4, header=(8, 2, 0, 0, 1), imageData=zlib.compress(
+                     b''.join(b'\x00' + bytes(3 * columns) for (columns, rows) in ((1, 1), (1, 1), (2, 1), (2, 2),
+                                                                                  (4, 2)) for _ in range(rows)))),
+                 (True, 'png'), id='png-interlaced'),
+    pytest.param('bsod-screenshot.png', 'screenshot',
+                 PngBytes(width=9, height=2, header=(1, 3, 0, 0, 0), beforeIdat=PngChunk(b'PLTE', bytes(6)),
+                          imageData=zlib.compress(PngScanlines(2, 2, bytesPerPixel=1))),
+                 (True, 'png'), id='png-palette'),
     pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(), (True, 'dump'), id='pagedu64-dump'),
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(), (True, 'elf'), id='elf-core'),
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(trailing=bytes(16)), (True, 'elf'), id='elf-zero-padded'),
@@ -70,6 +90,37 @@ def test_ArtifactType_AcceptsWellFormedSyntheticArtifacts(fxtReliability, fxtArt
     pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(isCrcCorrupt=True), (False, 'png'), id='png-bad-crc'),
     pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(width=0), (False, 'png'), id='png-zero-width'),
     pytest.param('bsod-screenshot.png', 'screenshot', b'P6\n1 1\n255\n\x00\x00\x00', (False, 'unknown'), id='not-png'),
+    # Valid chunks and CRCs, but no image data the header describes: an empty IDAT, a zlib stream of nothing, one row
+    #   byte short or long, a filter type above 4, a cut zlib stream, data after it, and (all from 1 x 1 RGB) one
+    #   filter byte for a two-row image, as the fixture used to write it.
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(imageData=b''), (False, 'png'), id='png-empty-idat'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(imageData=zlib.compress(b'')), (False, 'png'),
+                 id='png-no-image-data'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(imageData=zlib.compress(b'\x00' + bytes(2))),
+                 (False, 'png'), id='png-image-data-short'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(imageData=zlib.compress(b'\x00' + bytes(4))),
+                 (False, 'png'), id='png-image-data-long'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(imageData=zlib.compress(b'\x05' + bytes(3))),
+                 (False, 'png'), id='png-bad-filter-type'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(imageData=zlib.compress(b'\x00' + bytes(3))[:-4]),
+                 (False, 'png'), id='png-zlib-stream-cut'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(imageData=zlib.compress(b'\x00' + bytes(3)) + b'x'),
+                 (False, 'png'), id='png-data-after-zlib-stream'),
+    pytest.param('bsod-screenshot.png', 'screenshot',
+                 PngBytes(height=2, imageData=zlib.compress(b'\x00' + bytes(6))), (False, 'png'),
+                 id='png-one-filter-byte-for-two-rows'),
+    # Chunk order and header: IDAT chunks interrupted by another chunk, a palette image without PLTE, a bit depth the
+    #   colour type does not allow, and a width above the decoding bound (rejected before any image data is read).
+    pytest.param('bsod-screenshot.png', 'screenshot',
+                 PngBytes(width=8, height=8, idatParts=2, betweenIdat=PngChunk(b'tEXt', b'k\x00v')), (False, 'png'),
+                 id='png-idat-interrupted'),
+    pytest.param('bsod-screenshot.png', 'screenshot',
+                 PngBytes(header=(8, 3, 0, 0, 0), imageData=zlib.compress(PngScanlines(1, 1, bytesPerPixel=1))),
+                 (False, 'png'), id='png-palette-without-plte'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(header=(4, 2, 0, 0, 0)), (False, 'png'),
+                 id='png-bad-bit-depth'),
+    pytest.param('bsod-screenshot.png', 'screenshot', PngBytes(width=32769, imageData=zlib.compress(b'\x00')),
+                 (False, 'png'), id='png-beyond-decoding-bound'),
     pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(size=16), (False, 'dump[truncated]'), id='truncated-dump'),
     pytest.param('MEMORY.DMP', 'dump', Pagedu64Bytes(signature=MINIDUMP_SIGNATURE),
                  (False, 'dump[invalid-signature]'), id='minidump-signature'),
@@ -97,6 +148,25 @@ def test_ArtifactType_AcceptsWellFormedSyntheticArtifacts(fxtReliability, fxtArt
 ])
 def test_ArtifactType_RejectsMalformedSyntheticArtifacts(fxtReliability, fxtArtifacts, name, kind, data, expected):
     assert fxtReliability.ArtifactType(fxtArtifacts.Write(name, data), kind) == expected
+
+
+def test_PngBytes_WritesOneFilterBytePerRow():
+    # Each row of the fixture's image data is its own filter byte and 3 * width pixel bytes, so multi-row fixtures are
+    #   valid PNGs; single-row fixtures are unchanged.
+    png = PngBytes(width=2, height=3)
+    (length,) = struct.unpack_from('>I', png, 33)
+    assert png[37:41] == b'IDAT'
+    assert zlib.decompress(png[41:41 + length]) == (b'\x00' + bytes(6)) * 3
+
+
+@pytest.mark.parametrize(('size', 'interlace', 'expected'), [
+    pytest.param((5, 3), 0, [(16, 3)], id='plain'),
+    pytest.param((1, 1), 1, [(4, 1)], id='adam7-one-pixel'),
+    pytest.param((8, 8), 1, [(4, 1), (4, 1), (7, 1), (7, 2), (13, 2), (13, 4), (25, 4)], id='adam7-8x8'),
+])
+def test_PngRows_GivesTheScanlinesInStreamOrder(fxtReliability, size, interlace, expected):
+    # 8-bit RGB: 3 bytes per pixel plus the filter byte per row.
+    assert fxtReliability.PngRows(*size, 8, 2, interlace) == expected
 
 
 # bsod-watcher.sh gives the check of a downloaded memory dump 60 s, so the export is read in one pass: opened once, as
@@ -156,6 +226,23 @@ ARCHIVE_NAME = 'guest-fs--crash-info--sda3.tgz'
     # Every member is intact; only the gzip trailer (CRC and length) is cut, which a tar scan alone would not notice.
     pytest.param(ExtractionArchiveBytes()[:-4], (False, 'archive[corrupt]'), id='truncated-gzip-trailer'),
     pytest.param(ExtractionArchiveBytes({}), (False, 'archive[incomplete]'), id='empty-archive'),
+    # A required path occurs once, whatever follows it: a later empty, valid or directory entry at the same path after
+    #   normalization.
+    pytest.param(ExtractionArchiveBytes(extra=((EXTRACTION_SYSTEM_EVTX, b''),)), (False, 'archive[duplicate-member]'),
+                 id='duplicate-member-empty'),
+    pytest.param(ExtractionArchiveBytes(extra=((f'./{EXTRACTION_SYSTEM_EVTX}', EvtxBytes()),)),
+                 (False, 'archive[duplicate-member]'), id='duplicate-member-valid'),
+    pytest.param(ExtractionArchiveBytes(extra=((f'{EXTRACTION_MEMORY}/', None),)), (False, 'archive[duplicate-member]'),
+                 id='duplicate-member-directory'),
+    # The tar ending, inside a complete gzip stream: the members alone, one of the two end blocks, or a non-zero block
+    #   after the members, are rejected; recompressing the whole tar is the control.
+    pytest.param(RecompressedTar(ExtractionArchiveBytes()), (True, 'archive'), id='recompressed-control'),
+    pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=0), (False, 'archive[corrupt]'),
+                 id='tar-end-blocks-missing'),
+    pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=512), (False, 'archive[corrupt]'),
+                 id='tar-one-end-block'),
+    pytest.param(RecompressedTar(ExtractionArchiveBytes(), keep=0, after=b'\x01' * 512 + bytes(1024)),
+                 (False, 'archive[corrupt]'), id='tar-non-zero-block-after-members'),
 ])
 def test_ArtifactType_ChecksTheExtractionArchiveWithoutExtracting(fxtReliability, fxtArtifacts, tmp_path, data,
                                                                  expected):

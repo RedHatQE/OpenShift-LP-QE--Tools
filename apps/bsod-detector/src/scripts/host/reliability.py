@@ -142,14 +142,78 @@ def ProgressStep(args: argparse.Namespace) -> None:
 
 
 
+# The screenshot check decodes the image data within these bounds (a 7680 x 4320 RGBA screen is about 133 MB) and
+#   rejects a larger image instead of reading it.
+PNG_MAX_DIMENSION = 32768
+PNG_MAX_IMAGE_BYTES = 256 * 1024 * 1024
+# Bit depths allowed for each PNG colour type, and its samples per pixel.
+PNG_BIT_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+# The seven Adam7 passes: first column, first row, column step and row step.
+PNG_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def PngRows(width: int, height: int, bitDepth: int, colorType: int, interlace: int) -> list[tuple[int, int]]:
+    '''The scanlines of a PNG image in stream order, as (bytes per row, filter byte included; number of rows) runs.'''
+    bitsPerPixel = PNG_CHANNELS[colorType] * bitDepth
+    runs = []
+    for (column, row, columnStep, rowStep) in (PNG_ADAM7 if interlace else ((0, 0, 1, 1),)):
+        passWidth = max(0, (width - column + columnStep - 1) // columnStep)
+        passHeight = max(0, (height - row + rowStep - 1) // rowStep)
+        if passWidth and passHeight:
+            runs.append((1 + (passWidth * bitsPerPixel + 7) // 8, passHeight))
+    return runs
+
+
+def PngImageDataValid(compressed: bytes, runs: list[tuple[int, int]]) -> bool:
+    '''
+    True when the combined IDAT data is one complete zlib stream, with nothing after it, that inflates to exactly the
+    scanlines of `runs`, each starting with a filter type of 0 to 4. Inflated in bounded steps; the caller bounds the
+    total size.
+    '''
+    expected = sum(rowBytes * count for (rowBytes, count) in runs)
+    rowLengths = (rowBytes for (rowBytes, count) in runs for _ in range(count))
+    # The offset of the next row's filter byte in the inflated data, and that row's length.
+    nextRow = 0
+    rowBytes = next(rowLengths)
+    produced = 0
+    decoder = zlib.decompressobj()
+    pending = compressed
+    step = 1 << 20
+    try:
+        while True:
+            output = decoder.decompress(pending, step)
+            pending = decoder.unconsumed_tail
+            if produced + len(output) > expected:
+                return False
+            while nextRow < produced + len(output):
+                if output[nextRow - produced] > 4:
+                    return False
+                nextRow += rowBytes
+                rowBytes = next(rowLengths, expected)
+            produced += len(output)
+            if not pending and len(output) < step:
+                break
+        tail = decoder.flush()
+    except zlib.error:
+        return False
+    return not tail and decoder.eof and not decoder.unused_data and produced == expected
+
+
 def ValidatePng(path: Path) -> bool:
-    '''Verify PNG signature, chunk CRCs, IHDR and IEND.'''
+    '''
+    Verify the PNG signature, chunk CRCs, a well-formed IHDR first, a PLTE for a palette image, consecutive IDAT chunks
+    whose image data decodes to the scanlines IHDR describes (within PNG_MAX_DIMENSION and PNG_MAX_IMAGE_BYTES), and
+    IEND last.
+    '''
     data = path.read_bytes()
     if len(data) < 45 or not data.startswith(b'\x89PNG\r\n\x1a\n'):
         return False
     offset = 8
-    seenIhdr = False
-    seenIdat = False
+    header: tuple[int, ...] = ()
+    seenPlte = False
+    idatChunks: list[bytes] = []
+    idatEnded = False
     while offset + 12 <= len(data):
         length = struct.unpack_from('>I', data, offset)[0]
         end = offset + 12 + length
@@ -160,17 +224,32 @@ def ValidatePng(path: Path) -> bool:
         expectedCrc = struct.unpack_from('>I', data, offset + 8 + length)[0]
         if zlib.crc32(chunkType + payload) & 0xFFFFFFFF != expectedCrc:
             return False
-        if not seenIhdr:
+        if not header:
             if chunkType != b'IHDR' or length != 13:
                 return False
-            width, height = struct.unpack_from('>II', payload)[0:2]
-            if width == 0 or height == 0:
+            header = struct.unpack('>IIBBBBB', payload)
+            (width, height, bitDepth, colorType, compression, filterMethod, interlace) = header
+            if not (0 < width <= PNG_MAX_DIMENSION and 0 < height <= PNG_MAX_DIMENSION):
                 return False
-            seenIhdr = True
-        if chunkType == b'IDAT':
-            seenIdat = True
+            if bitDepth not in PNG_BIT_DEPTHS.get(colorType, ()) or (compression, filterMethod) != (0, 0):
+                return False
+            if interlace not in (0, 1):
+                return False
+        elif chunkType == b'PLTE':
+            seenPlte = True
+        elif chunkType == b'IDAT':
+            if idatEnded:
+                return False
+            idatChunks.append(payload)
+        elif idatChunks:
+            idatEnded = True
         if chunkType == b'IEND':
-            return length == 0 and end == len(data) and seenIdat
+            if length != 0 or end != len(data) or not idatChunks or (header[3] == 3 and not seenPlte):
+                return False
+            runs = PngRows(*header[0:4], header[6])
+            if sum(rowBytes * count for (rowBytes, count) in runs) > PNG_MAX_IMAGE_BYTES:
+                return False
+            return PngImageDataValid(b''.join(idatChunks), runs)
         offset = end
     return False
 
@@ -317,41 +396,79 @@ EXTRACTION_ARCHIVE_MEMBERS = {
     'Windows/System32/winevt/Logs/Application.evtx': b'ElfFile\x00',
 }
 EXTRACTION_ARCHIVE_MAX_MEMBERS = 10000
+# A tar ends with two zero-filled 512-byte blocks (GNU tar then pads with zeros to its record size).
+TAR_END_BYTES = 1024
+
+
+class TarTailStream:
+    '''
+    Passes reads of the decompressed archive through to the tar scan, counting the bytes and remembering the position
+    of the last non-zero one, so that the scan's end can be checked against what follows it.
+    '''
+
+    def __init__(self, stream) -> None:
+        self.stream = stream
+        self.size = 0
+        self.lastNonZero = -1
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.stream.read(size)
+        kept = len(data.rstrip(b'\0'))
+        if kept:
+            self.lastNonZero = self.size + kept - 1
+        self.size += len(data)
+        return data
 
 
 def ValidateExtractionArchive(path: Path) -> tuple[bool, str]:
     '''
     Check the extraction archive in one streaming, read-only pass; nothing is extracted. It must be a complete gzip
-    stream (its trailing CRC and length are verified) holding a tar of at most EXTRACTION_ARCHIVE_MAX_MEMBERS plain
+    stream (its trailing CRC and length are verified) holding a complete tar (after its last member, at least the two
+    zero blocks of the end-of-archive marker and nothing but zeros) of at most EXTRACTION_ARCHIVE_MAX_MEMBERS plain
     relative files and directories (no absolute or parent paths, links or device nodes) with every
-    EXTRACTION_ARCHIVE_MEMBERS file, non-empty and starting with its signature. Any other result, including a truncated
-    or partial archive, is invalid.
+    EXTRACTION_ARCHIVE_MEMBERS file exactly once, non-empty and starting with its signature. Any other result, including
+    a truncated or partial archive, is invalid.
     '''
     found: set[str] = set()
+    seen: set[str] = set()
     try:
-        with gzip.open(path, 'rb') as compressed, tarfile.open(fileobj=compressed, mode='r|') as archive:
-            for (count, member) in enumerate(archive, 1):
-                if count > EXTRACTION_ARCHIVE_MAX_MEMBERS:
-                    return False, 'archive[too-many-members]'
-                parts = PurePosixPath(member.name).parts
-                if member.name.startswith('/') or '..' in parts:
-                    return False, 'archive[unsafe-path]'
-                if not (member.isfile() or member.isdir()):
-                    return False, 'archive[unsupported-member]'
-                name = '/'.join(part for part in parts if part != '.')
-                signature = EXTRACTION_ARCHIVE_MEMBERS.get(name)
-                if signature is None or not member.isfile() or member.size <= 0:
-                    continue
-                # Only the member's first bytes are read, in memory, while the stream passes over it.
-                stream = archive.extractfile(member)
-                if stream is None or stream.read(len(signature)) != signature:
-                    return False, 'archive[bad-member-signature]'
-                found.add(name)
-            # The tar scan can stop at the end-of-archive marker; reading the rest of the gzip stream makes the gzip
-            # module verify its trailing CRC and length, so a truncated or corrupt stream is caught.
-            while compressed.read(1 << 20):
-                pass
+        with gzip.open(path, 'rb') as compressed:
+            tail = TarTailStream(compressed)
+            with tarfile.open(fileobj=tail, mode='r|') as archive:
+                for (count, member) in enumerate(archive, 1):
+                    if count > EXTRACTION_ARCHIVE_MAX_MEMBERS:
+                        return False, 'archive[too-many-members]'
+                    parts = PurePosixPath(member.name).parts
+                    if member.name.startswith('/') or '..' in parts:
+                        return False, 'archive[unsafe-path]'
+                    if not (member.isfile() or member.isdir()):
+                        return False, 'archive[unsupported-member]'
+                    name = '/'.join(part for part in parts if part != '.')
+                    signature = EXTRACTION_ARCHIVE_MEMBERS.get(name)
+                    if signature is None:
+                        continue
+                    # A required path, after normalization, occurs once: a second entry (of any type) would give the
+                    #   archive two versions of that file.
+                    if name in seen:
+                        return False, 'archive[duplicate-member]'
+                    seen.add(name)
+                    if not member.isfile() or member.size <= 0:
+                        continue
+                    # Only the member's first bytes are read, in memory, while the stream passes over it.
+                    stream = archive.extractfile(member)
+                    if stream is None or stream.read(len(signature)) != signature:
+                        return False, 'archive[bad-member-signature]'
+                    found.add(name)
+                # The scan also ends without an error at the end of the data, after a partial or non-zero header block;
+                #   `offset` is where it looked for the next header.
+                tarEnd = archive.offset
+                # Reading the rest of the gzip stream makes the gzip module verify its trailing CRC and length, so a
+                # truncated or corrupt stream is caught.
+                while tail.read(1 << 20):
+                    pass
     except (tarfile.TarError, OSError, EOFError, zlib.error):
+        return False, 'archive[corrupt]'
+    if tail.size - tarEnd < TAR_END_BYTES or tail.lastNonZero >= tarEnd:
         return False, 'archive[corrupt]'
     if found != set(EXTRACTION_ARCHIVE_MEMBERS):
         return False, 'archive[incomplete]'

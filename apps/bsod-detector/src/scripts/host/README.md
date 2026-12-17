@@ -540,11 +540,12 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 | `InitialProgressState()` | Create empty progress state machine for a disk device |
 | `AdvanceProgress()` | State machine: track write progress, detect quiescence, complete on idle |
 | `ProgressStep()` | Load state, parse domstats from stdin, advance, save state, emit result |
-| `ValidatePng()` | Verify PNG signature, chunk CRCs, IHDR, IEND structure |
+| `ValidatePng()`, `PngRows()`, `PngImageDataValid()` | Verify the PNG signature, chunk CRCs, a well-formed IHDR first, a PLTE for a palette image, consecutive IDAT chunks and IEND last, and that the combined IDAT data is one complete zlib stream, with nothing after it, inflating (in bounded steps) to exactly the scanlines IHDR describes, Adam7 passes included, each with a filter type of 0 to 4; an image above 32768 pixels per side or 256 MiB of decoded data is rejected unread |
 | `ElfCoreLayout()`, `ValidateElf()` | Validate an ELF `ET_CORE` header and program header table extents (KubeVirt writes `e_ehsize` 0) |
 | `ValidateMemoryTargz()` | Validate the KubeVirt `vm-memory.elf.tar.gz` (one ELF member); any unexpected error is reported as corrupt |
 | `ValidateDump()` | Validate a PAGEDU64 (Windows kernel dump) header |
 | `ValidateEvtx()` | Check EVTX magic header (ElfFile\x00) |
+| `ValidateExtractionArchive()`, `TarTailStream` | Read the extraction archive once without extracting it: a complete gzip stream (trailer checked) holding a complete tar (after its last member, at least the two zero blocks of the end-of-archive marker and only zeros), at most 10000 plain relative files and directories, and each required file exactly once (a second entry at the same path after normalization, of any type, is rejected), non-empty and starting with its signature |
 | `ArtifactType()` | Classify and validate file format (screenshot/memory/dump/evtx/json) |
 | `Sha256File()` | Compute SHA256 hash of a file |
 | `ValidateArtifact()` | Validate single artifact file; emit format + hash |
@@ -560,7 +561,8 @@ Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may
 | `rhov-snapshot-recovery` | memory, json |
 
 Neither mode requires a loose EVTX file, a checksum manifest or a stage result; any other mode fails the summary as
-unknown. Screenshots must be PNG; dumps must be PAGEDU64 with at least a complete 0x2000-byte header.
+unknown. Screenshots must be PNGs whose image data decodes to the image their header describes; dumps must be
+PAGEDU64 with at least a complete 0x2000-byte header.
 
 #### Commands
 

@@ -6,6 +6,7 @@ ELF program headers); nothing is taken from a real guest, dump or cluster. Artif
 per-test evidence directory under pytest's temporary path, one at a time or as the representative run
 (REPRESENTATIVE_RUN_FILES).
 '''
+import gzip
 import io
 import json
 import struct
@@ -18,17 +19,35 @@ import pytest
 PAGEDU64_HEADER_SIZE = 0x2000
 
 
-def PngBytes(width: int = 1, height: int = 1, isCrcCorrupt: bool = False) -> bytes:
-    '''A minimal PNG: signature, one IHDR chunk, one IDAT chunk and IEND, with real chunk CRCs unless `isCrcCorrupt`.'''
-    def Chunk(kind: bytes, payload: bytes) -> bytes:
-        crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
-        return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', crc)
-    ihdr = Chunk(b'IHDR', struct.pack('>II5B', width, height, 8, 2, 0, 0, 0))
-    scanline = b'\x00' + bytes(3 * max(width, 1) * max(height, 1))
-    idat = Chunk(b'IDAT', zlib.compress(scanline))
+def PngChunk(kind: bytes, payload: bytes) -> bytes:
+    '''One PNG chunk: length, type, payload and its real CRC.'''
+    crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+    return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', crc)
+
+
+def PngScanlines(width: int, height: int, bytesPerPixel: int = 3) -> bytes:
+    '''Uncompressed image data of a non-interlaced 8-bit PNG: per row, filter type 0 and `width` zero pixels.'''
+    return (b'\x00' + bytes(bytesPerPixel * max(width, 1))) * max(height, 1)
+
+
+def PngBytes(width: int = 1, height: int = 1, isCrcCorrupt: bool = False, *, header: tuple[int, ...] = (8, 2, 0, 0, 0),
+             imageData: bytes | None = None, idatParts: int = 1, beforeIdat: bytes = b'', betweenIdat: bytes = b'') -> bytes:
+    '''
+    A minimal PNG: signature, IHDR (`header`: bit depth, colour type, compression, filter and interlace method; 8-bit
+    RGB by default), IDAT and IEND, with real chunk CRCs unless `isCrcCorrupt` (on IHDR). `imageData` is the IDAT data
+    as written (by default the compressed PngScanlines of an 8-bit RGB image, one filter byte per row), split into
+    `idatParts` IDAT chunks; `beforeIdat` and `betweenIdat` are chunks inserted before the first and after the first
+    IDAT chunk.
+    '''
+    ihdr = PngChunk(b'IHDR', struct.pack('>II5B', width, height, *header))
     if isCrcCorrupt:
         ihdr = ihdr[:-1] + bytes([ihdr[-1] ^ 0xFF])
-    return b'\x89PNG\r\n\x1a\n' + ihdr + idat + Chunk(b'IEND', b'')
+    data = zlib.compress(PngScanlines(width, height)) if imageData is None else imageData
+    size = -(-len(data) // idatParts) if data else 0
+    parts = [data[index:index + size] for index in range(0, len(data), size)] if size else [b'']
+    idat = [PngChunk(b'IDAT', part) for part in parts]
+    return (b'\x89PNG\r\n\x1a\n' + ihdr + beforeIdat + idat[0] + betweenIdat + b''.join(idat[1:]) +
+            PngChunk(b'IEND', b''))
 
 
 def Pagedu64Bytes(*, size: int = PAGEDU64_HEADER_SIZE, signature: bytes = b'PAGEDU64') -> bytes:
@@ -79,12 +98,13 @@ def ExtractionFiles() -> dict[str, bytes]:
 
 
 def ExtractionArchiveBytes(files: dict[str, bytes] | None = None, *, prefix: str = './',
-                           links: tuple[str, ...] = ()) -> bytes:
+                           links: tuple[str, ...] = (), extra: tuple[tuple[str, bytes | None], ...] = ()) -> bytes:
     '''
     A gzip tar laid out like the offline extraction archive, which the extractor writes with `tar zc -C <dir> ./`:
     the `prefix` root and each parent directory as directory members ahead of the files under them. `files` maps
     member paths (under `prefix`) to content, by default ExtractionFiles(); each name in `links` is added as a
-    symlink. Built in memory; nothing is written or extracted.
+    symlink, then each (name, content) of `extra` as given, without the prefix (a directory for None). Built in
+    memory; nothing is written or extracted.
     '''
     if files is None:
         files = ExtractionFiles()
@@ -110,7 +130,29 @@ def ExtractionArchiveBytes(files: dict[str, bytes] | None = None, *, prefix: str
             info = tarfile.TarInfo(prefix + name)
             (info.type, info.linkname) = (tarfile.SYMTYPE, 'target')
             archive.addfile(info)
+        for (name, data) in extra:
+            info = tarfile.TarInfo(name)
+            if data is None:
+                (info.type, info.mode) = (tarfile.DIRTYPE, 0o755)
+                archive.addfile(info)
+            else:
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
     return buffer.getvalue()
+
+
+def RecompressedTar(archive: bytes, keep: int | None = None, after: bytes = b'') -> bytes:
+    '''
+    The gzip tar `archive` decompressed and compressed again as a complete gzip stream: with `keep`, only that many
+    bytes after the last member are kept (of the end-of-archive zero blocks and padding), followed by `after`.
+    '''
+    raw = gzip.decompress(archive)
+    if keep is not None:
+        with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
+            tar.getmembers()
+            end = tar.offset
+        raw = raw[:end + keep] + after
+    return gzip.compress(raw)
 
 
 def EvtxBytes(size: int = 4096) -> bytes:
