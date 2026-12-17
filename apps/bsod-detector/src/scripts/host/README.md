@@ -2,7 +2,7 @@
 
 Scripts that run on the orchestration host (CI operator machine or laptop).
 
-Current extraction contract: `extract--guest-os--crash-info.sh --metadata METADATA.json` reads the shared output directory from metadata and writes `guest-fs--crash-info--<partition>.tgz` from the complete set of one NTFS partition, recursively mapping raw pagefile.sys bytes to MEMORY.DMP and retaining EVTX source paths. The archive goes to a private temporary file in the output directory and replaces the final one only after the read-only archive check (`reliability.py validate-artifact --type archive`, the check the watcher also applies) accepts it, so a failed or rejected archive never replaces an existing one. It does not convert dump bytes, retain loose EVTX or generate JSON/checksums. Its final reliability summary call remains commented out, and EXIT cleanup runs once. A successful exit does not establish that an archive was written (no partition may hold the complete set); the watcher still requires one new complete archive.
+Current extraction contract: `extract--guest-os--crash-info.sh --metadata METADATA.json` reads the shared output directory from metadata and writes `guest-fs--crash-info--<partition>.tgz` from the complete set of one NTFS partition, recursively mapping raw pagefile.sys bytes to MEMORY.DMP and retaining EVTX source paths. The archive goes to a private temporary file in the output directory and replaces the final one only after the read-only archive check (`reliability.py validate-artifact --type archive`, the check the watcher also applies) accepts it, so a failed or rejected archive never replaces an existing one. It does not convert dump bytes, retain loose EVTX or generate JSON/checksums. Its final reliability summary call remains commented out. Its single EXIT trap runs the cleanup (this run's temporary archive, virtctl and the helper Pod) once, but only when Bash executes that trap: after a SIGKILL (for example the watcher's `--kill-after`, also while the cleanup is still running) or the rare TERM under the watcher's `timeout` that ends Bash without its EXIT trap, the temporary archive can be left and the helper Pod is not deleted by the extractor, and a signal in the instant between `mktemp` and recording the file's name leaves that file even when the trap runs. An interrupted or timed-out run therefore does not prove that the cleanup ran or completed (details under the `extract--guest-os--crash-info.sh` Responsibilities below). A successful exit does not establish that an archive was written (no partition may hold the complete set); the watcher still requires one new complete archive.
 
 These scripts manage the full BSOD detection and artifact extraction pipeline orchestrated from outside the Kubernetes cluster.
 
@@ -459,7 +459,7 @@ including a failed preflight and the armed deadline.
   │    │    ├─ Detect Windows partition dynamically
   │    │    ├─ Independent readonly guestfish copy-out per file
   │    │    ├─ Stream mapped guest-fs--crash-info--<partition>.tgz
-  │    │    └─ EXIT cleanup once (no final summary invocation)
+  │    │    └─ EXIT trap cleanup, once, only when Bash runs the trap (no final summary invocation)
   │    └─ write evidence-summary.json (the VM stays Stopped)
   │
   ├─ Wait for watcher readiness; nothing is injected
@@ -526,7 +526,7 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 4. Discover the NTFS partitions in a checked assignment (a failed discovery, or none listed, stops the extractor with
    that status). Probe each NTFS partition and copy the requested files independently into that partition's own helper directory. Archive only a complete set, into a private temporary file, and rename it over `guest-fs--crash-info--<partition>.tgz` only if the read-only archive check accepts it; otherwise try the next partition.
 5. Leave only `# Python Code to parse MEMORY.DMP` as a placeholder; no parser, JSON or checksum generation is performed.
-6. Skip the commented final summary validator; run EXIT cleanup once. Native errors remain visible, but zero does not prove that an archive was written.
+6. Skip the commented final summary validator; the EXIT trap runs the cleanup once, only when Bash executes it (not after a SIGKILL, including the watcher's `--kill-after`, or the rare TERM that ends Bash without its EXIT trap). Native errors remain visible, but zero does not prove that an archive was written.
 
 Output, when its stage succeeds: `guest-fs--crash-info--<partition>.tgz`. It may include raw pagefile.sys bytes named MEMORY.DMP; this rename is not conversion or validation as a Windows dump. No JSON/parser/checksum files, fresh extraction summary, loose EVTX or extraction log are produced. Existing watcher outputs are left unchanged.
 

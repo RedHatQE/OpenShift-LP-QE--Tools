@@ -716,11 +716,12 @@ Close virtctl stdin, reap virtctl, delete the Pod if virtctl ran when cleanup be
 guestfish list-filesystems returns:
   /dev/sda1: vfat   ← EFI System Partition (skipped — not NTFS)
   /dev/sda2: (none) ← MSR partition (skipped — no filesystem)
-  /dev/sda3: ntfs   ← C:\ Windows system partition ← extracted here
+  /dev/sda3: ntfs   ← Windows system partition in this example ← extracted here
   /dev/sda4: ntfs   ← WinRE recovery partition (skipped — no evtx files)
 
-First NTFS partition whose complete set (page file, System.evtx, Application.evtx) copies and passes the read-only
-archive check = Windows C:\
+The first NTFS partition, in listing order, whose complete set (page file, System.evtx, Application.evtx) copies and
+passes the read-only archive check is extracted. This is a heuristic: it does not establish the partition's Windows
+drive identity or prove that it is C:\.
 ```
 
 The partition name (`sda3`) is detected dynamically every run — never hardcoded.
