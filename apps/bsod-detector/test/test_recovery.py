@@ -671,7 +671,7 @@ class RecoveryTests(unittest.TestCase):
         source = recovery.read_text()
         self.assertNotRegex(source, r'\bDie\b')
         messages = re.findall(r'(?:^|\{)[ \t]*: ([\'"])(.*?)\1', source, re.MULTILINE)
-        self.assertEqual(len(messages), 18)
+        self.assertEqual(len(messages), 19)
         for quote, message in messages:
             with self.subTest(message=message):
                 self.assertTrue(message[0].isupper())
@@ -1639,6 +1639,20 @@ class ArchiveRecoveryTests(unittest.TestCase):
                 self.assertEqual((case.out / 'guest-fs--crash-info--sda3.tgz').read_bytes(), before)
                 case.AssertOnlyArchiveChecks(1)
                 case.AssertDeleted()
+
+    def test_Extractor_FailedRenameRemovesTheTemporaryArchive(self):
+        # The archive is accepted but cannot be renamed into place (the final path is a directory): the temporary file
+        #   is removed, what is at the final path is left as it was, and the extractor exits with the rename's status.
+        final = self.out / 'guest-fs--crash-info--sda3.tgz'
+        final.mkdir()
+        (final / 'keep').write_text('existing content')
+        result = self.RunRecovery()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('cannot be renamed into place (status 1); no archive was replaced.', result.stderr)
+        self.assertEqual(sorted(path.name for path in final.iterdir()), ['keep'])
+        self.assertEqual((final / 'keep').read_text(), 'existing content')
+        self.AssertOnlyArchiveChecks(1)
+        self.AssertDeleted()
 
     def test_Extractor_IncompleteSetKeepsTheExistingArchive(self):
         # The page file is not copied: nothing is archived or checked, and the earlier run's archive keeps its bytes.

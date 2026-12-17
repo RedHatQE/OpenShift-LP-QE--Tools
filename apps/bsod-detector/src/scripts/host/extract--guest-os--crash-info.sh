@@ -247,7 +247,7 @@ typeset -A fileArr=(
     [/Windows/System32/winevt/Logs/Application.evtx]=''
 )
 typeset ntfsPart='' archiveTmp='' checkResult=''
-typeset -i copiedCount=0 archiveStatus=0 checkStatus=0
+typeset -i copiedCount=0 archiveStatus=0 checkStatus=0 renameStatus=0
 while IFS= read -r ntfsPart; do
     # ntfsPart: /dev/sda<N>
     # Each partition stages into its own helper directory, so the files of different partitions never mix.
@@ -338,7 +338,13 @@ while IFS= read -r ntfsPart; do
     checkStatus=$?
     printf '%s\n' "${checkResult}" 1>&2
     ((checkStatus)) || {
-        mv -fT -- "${archiveTmp}" "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz"
+        renameStatus=0
+        mv -fT -- "${archiveTmp}" "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz" || renameStatus=$?
+        ((! renameStatus)) || {
+            rm -f -- "${archiveTmp}"
+            : "The accepted archive of ${ntfsPart} cannot be renamed into place (status ${renameStatus}); no archive was replaced."
+            exit "${renameStatus}"
+        }
         break
     }
     rm -f -- "${archiveTmp}"
