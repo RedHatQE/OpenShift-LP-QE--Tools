@@ -517,24 +517,24 @@ jq '.invalidArtifacts' ...               # [] = all files structurally valid
 
 2. **Visual confirmation**:
    ```bash
-   file bsod-screenshot.png
-   display bsod-screenshot.png  # See blue screen
+   file "$run_dir"/bsod-screenshot.png
+   display "$run_dir"/bsod-screenshot.png  # See blue screen
    ```
 
 3. **Check infrastructure**:
    ```bash
-   jq '.node, .snapshotClass, .storageClass' recovery-metadata.json
+   jq '.node, .snapshotClass, .storageClass' "$run_dir"/recovery-metadata.json
    ```
 
 4. **Parse host signals** (CPU flags, hypervisor state):
    ```bash
-   jq '.hyperv.features[] | select(.risk=="high")' host-signals.json
+   jq '.hyperv.features[] | select(.risk=="high")' "$run_dir"/host-signals.json
    ```
 
-5. **Extract and analyze memory dump** (offline):
+5. **Extract and analyze memory dump** (offline; the extracted files go to the current directory):
    ```bash
-   inner_file=$(tar -tzf vm-memory.elf.tar.gz | grep -i '\.memory\.dump$' | head -1)
-   tar -xzf vm-memory.elf.tar.gz -O "$inner_file" > memory.dump
+   inner_file=$(tar -tzf "$run_dir"/vm-memory.elf.tar.gz | grep -i '\.memory\.dump$' | head -1)
+   tar -xzf "$run_dir"/vm-memory.elf.tar.gz -O "$inner_file" > memory.dump
    elf2dmp memory.dump memory-windows.dmp
    vol -f memory-windows.dmp windows.crashinfo.CrashInfo
    ```

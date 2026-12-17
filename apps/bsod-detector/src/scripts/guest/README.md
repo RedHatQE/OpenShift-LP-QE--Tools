@@ -102,7 +102,10 @@ policy, without an override, so that policy must allow the uploaded script):
 1. Run `.\configure--OS.ps1`, with `-task` if the drivers or the guest agent are needed.
 2. If it reports `success: false`, fix the cause given in `note` and run it again with the same `-task`.
 3. If it reports `needReboot: true`, restart Windows yourself and run `.\configure--OS.ps1` again without `-task`.
-   The run is complete when it reports `success: true` and `needReboot: false` (`note`: `All settings verified.`).
+   The run is complete when it reports `success: true` and `needReboot: false` (`note`: `All settings verified.`) and
+   the `-task` run printed no `WARN:` line for a driver (a `pnputil` exit status or an INF not found in the ISO) or the
+   guest-agent installer. Those warnings change neither `success` nor `needReboot`, and a run without `-task` does not
+   check the drivers again, so resolve them (and run again with the same `-task`) before completing the image.
 4. If a run after a restart still reports `needReboot: true`, its output shows why: `OK: <name> := <value>` or
    `OK: Removed ...` for a registry change, and `WARN:` for a locked `C:\DedicatedDump.sys` or a page file that is not
    active or too small. A page-file setting change prints no line of its own. A page file that stays inactive or too
@@ -117,7 +120,9 @@ Every run with bit `0x01` or `0x02` set downloads the ISO again.
 - Installer exit codes `1641` and `3010` are accepted as success and do not set `needReboot`.
 - Only `amd64` driver builds are looked for. The ISO is the current `latest-virtio` build, and the script checks no
   checksum of it.
-- Values are compared by data only, so a value whose data already matches keeps its existing registry type.
+- Values are compared by registry type and data: a value with the right data but another type (a validator
+  `wrong type` result) is written again with its type and sets `needReboot`, so the rerun-and-restart workflow above
+  repairs it.
 - Preflight never applies these settings. It only checks them with `validate-crash-settings.ps1` and stops when they
   do not match `crash-control.json`, so run this script (and restart Windows when it asks) before arming a test.
 
@@ -152,7 +157,9 @@ with `-dataFile C:\Windows\Temp\crash-control.json`. `BSOD_DET__VALIDATE__CRASH_
 
 A mismatch is reported in the JSON, not through the exit status. Preflight accepts exactly one JSON document with
 `script` `validate-crash-settings.ps1`, `action` `validated`, `ok`, `matchesRecommended` and `pageFile.adequate` true
-and `current.AutoReboot` 0.
+and `current.AutoReboot` 0. It also requires `pageFile.configured` to be exactly one entry, `C:\pagefile.sys` with fixed
+initial and maximum sizes, because the offline extraction reads `C:\pagefile.sys`: an adequate entry under another name
+(for example `C:\swap.sys`) or a second entry passes the validator but stops preflight.
 
 Values in `crash-control.json`, compared with what `configure--OS.ps1` writes:
 

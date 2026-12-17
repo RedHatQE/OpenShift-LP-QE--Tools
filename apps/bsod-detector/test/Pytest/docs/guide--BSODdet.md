@@ -100,8 +100,10 @@ sequenceDiagram
     end
 ```
 
-The diagram shows the passive path only. If detection is ambiguous or a capture step fails, the watcher exits without
-stopping the VM. When preflight fails, the run directory exists but holds no evidence summary, so `summary` is `None`.
+The diagram shows the passive path only. If detection is ambiguous, or a required capture step fails (the dump
+monitor's baseline, the screenshot or the host signals), the watcher exits without stopping the VM. A failed memory dump
+is best effort: it is recorded and fails the summary, but the watcher still stops the VM and runs the offline recovery
+when the required captures succeeded. When preflight fails, the run directory exists but holds no evidence summary, so `summary` is `None`.
 Preflight's and the runner's other effects (PVCs, a probe Pod, a best-effort domain patch and pre-crash copies) are
 listed under the runner README's [Effects](../../../src/scripts/bsod-pipeline/README.md#effects); the host README's
 [Execution Flow](../../../src/scripts/host/README.md#execution-flow-passive-watch) lists each helper's steps.

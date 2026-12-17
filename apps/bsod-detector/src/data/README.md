@@ -107,8 +107,9 @@ inside the Windows guest, by hand, and can be run again: matching registry and p
   Its only JSON is the one-line result object (`success`, `needReboot`, `note`) it prints.
 - Those values match `recommended.values` in `crash-control.json`: `CrashDumpEnabled` 7, `AutoReboot` 0,
   `AlwaysKeepMemoryDump` 1, `Overwrite` 1 and `LogEvent` 1 as `DWord`, and `DumpFile` `%SystemRoot%\MEMORY.DMP` as
-  `ExpandString`. It compares data only, so it does not correct the registry type of a value whose data already
-  matches.
+  `ExpandString`. It compares the registry type as well as the data: a value with the right data but another type (for
+  example `DumpFile` as `String`, which the validator reports as `wrong type`) is written again with its type, which
+  also sets `needReboot`, so rerunning it and restarting Windows repairs that result.
 - It deletes `C:\DedicatedDump.sys` (a locked file only produces a warning and is deleted on a later run) and the
   `DedicatedDumpFile` value if present, turns off the system-managed page file, and sets a single `pagefile.sys`
   entry on the system drive whose initial and maximum sizes are both at least RAM + 257 MB. The validator accepts

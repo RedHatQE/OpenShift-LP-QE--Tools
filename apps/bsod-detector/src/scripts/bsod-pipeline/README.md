@@ -46,8 +46,10 @@ run.
   `./-...`). When it is unset or empty, the runner uses `${HOME}/bsod-evidence` (`HOME` must be absolute),
   which it creates (mode 0700) when nothing is there yet. A symlink or file at the default is refused, and an explicit
   directory is never created. Preflight checks the filesystem that contains it
-  (`findmnt -T`): not `overlay`, `tmpfs`, `ramfs` or `rootfs`, a network filesystem for evidence kind `network`, and at
-  least `BSOD_DET__EVIDENCE__MIN_FREE_GIB` (default 20) GiB free.
+  (`findmnt -T`): not `overlay`, `tmpfs`, `ramfs` or `rootfs`, not the root filesystem (a containing mount at `/`, as
+  for a `HOME` on the root filesystem), a network filesystem for evidence kind `network`, and at least
+  `BSOD_DET__EVIDENCE__MIN_FREE_GIB` (default 20) GiB free. Only the test identity marker (`.bsod-storage-identity`
+  holding the storage ID) skips these filesystem checks.
 - **Guestfs image**: one digest-pinned image serves the run. Preflight's probe Pod checks it (`bash` and `guestfish`),
   `recovery-metadata.json` records it as `recoveryImage`, and the watcher hands exactly that image to the offline
   extraction (`virtctl guestfs --image`). The default, pinned in `src/data/guestfs-image.json`, is the
@@ -110,7 +112,7 @@ of those steps ends within 95 seconds (its timeout plus a 5-second kill grace).
   through a VirtualMachineExport (deleted afterwards), stops the VM and extracts guest files offline through a
   `virtctl guestfs` helper Pod, within `BSOD_DET__TIMEOUT__RECOVERY` (default 3600 s). A run passes only if the
   extraction leaves one complete new `guest-fs--crash-info--<partition>.tgz`. The watcher never restarts the VM, so it
-  is left Stopped; the runner never starts it. If detection is ambiguous or a screenshot or host-signal capture fails, the watcher exits without stopping the VM. An initial domain-XML capture failure only logs a warning and retains any earlier copy; the host-signal step retries if no copy exists, and only if that retry also fails does the watcher exit without stopping the VM. A memory dump failure (request rejected, API-reported failure, or timeout) is recorded as a stage error; the watcher still stops the VM and runs offline recovery (which copies `pagefile.sys`), but the recorded error always fails the summary verdict, even when recovery produces a complete archive. If the virt-launcher pod terminates while a memory dump is pending, the failure is logged without recording a stage error; the watcher still stops the VM and runs offline recovery, but the summary may still fail because the memory artifact is missing.
+  is left Stopped; the runner never starts it. If detection is ambiguous, or the dump monitor cannot take its baseline, or a screenshot or host-signal capture fails, the watcher exits without stopping the VM. An initial domain-XML capture failure only logs a warning and retains any earlier copy; the host-signal step retries if no copy exists, and only if that retry also fails does the watcher exit without stopping the VM. A memory dump failure (request rejected, API-reported failure, or timeout) is recorded as a stage error; the watcher still stops the VM and runs offline recovery (which copies `pagefile.sys`), but the recorded error always fails the summary verdict, even when recovery produces a complete archive. If the virt-launcher pod terminates while a memory dump is pending, the failure is logged without recording a stage error; the watcher still stops the VM and runs offline recovery, but the summary may still fail because the memory artifact is missing. In both cases the stop happens only when the other captures (dump monitor baseline, screenshot, host signals) succeeded, and the extraction runs only when the stop and the readiness checks after it succeed.
 - If no crash happens before `BSOD_DET__ARMED__TIMEOUT`, the run fails (exit status 1) and the VM is not stopped.
 
 ## Artifacts
