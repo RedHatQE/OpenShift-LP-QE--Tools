@@ -430,10 +430,11 @@ metaArr[volumeMode]="$(jq -r .spec.volumeMode <<<"${pvcJson}")"
 
 phase=storage
 # Memory-dump PVC must be large enough for VMI memory plus filesystem overhead; guest disk size is irrelevant.
+# The memory of the running VMI, read above: KubeVirt checks the claim against the VMI's memory request when the dump is
+# requested, and the VM template can differ from the running VMI (an edit that waits for a restart), so it is not used.
 typeset vmMemory=''
-vmMemory="$(jq -r '.spec.domain.resources.requests.memory // .spec.domain.memory.guest // empty' "${vmFile}")" || true
-[[ -n "${vmMemory}" ]] || vmMemory="$(jq -r '.spec.template.spec.domain.resources.requests.memory // .spec.template.spec.domain.memory.guest // empty' "${vmFile}")" || true
-[[ -n "${vmMemory}" ]] || Die 'cannot determine VM memory from the VM spec (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'
+vmMemory="$(jq -r '.spec.domain.resources.requests.memory // .spec.domain.memory.guest // empty' "${vmiFile}")" || true
+[[ -n "${vmMemory}" ]] || Die 'cannot determine VM memory from the running VMI (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'
 # KubeVirt requires memory-dump PVC capacity >= VMI memory × ~1.5 (ELF headers + filesystem overhead).
 # numfmt converts "16Gi" or "16384Mi" to bytes; a 50% overhead factor covers dump and FS metadata.
 # LC_ALL=C: numfmt reads and writes the decimal point of the locale, which Kubernetes quantities do not follow.

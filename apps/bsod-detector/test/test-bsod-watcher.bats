@@ -3,8 +3,9 @@
 # trigger or memory dump is involved. Covered: the crash response from the dump monitor to the evidence summary (CrashResponse and
 # StopVMAndRecover, with mocked `oc`, `virtctl`, extractor and summary writer, including the 10s stabilization pause, the bounded
 # extraction and the read-only check of the archive it must leave, run by the real reliability.py on tiny dummy archives), the
-# memory dump download and the cleanup of the VirtualMachineExport the run created (DownloadMemoryDump), and the --help and
-# unknown-argument handling of the script itself. The startup and arming tests run the whole script instead, with mocked commands
+# memory dump download and the cleanup of the VirtualMachineExport the run created (DownloadMemoryDump), the armed deadline of the
+# watch loop (Watch, with mocked pings, domain state and crash decision whose durations only move the fake clock), and the --help
+# and unknown-argument handling of the script itself. The startup and arming tests run the whole script instead, with mocked commands
 # and the real 1 s pause of Arm: without bridge--host-guest.py next to it the watcher stops before any command; with it, the
 # arming ping runs the bridge on the target of synthetic preflight metadata and the watcher stops before it arms. They use copies
 # of the watcher next to an inert file at the bridge's path, and the shipped watcher next to the real bridge.
@@ -50,12 +51,13 @@ teardown() {
 
 # MakeMocks: every command the tested functions run, each recorded in order in MOCK_DIR/calls; anything unexpected is also recorded
 # in MOCK_DIR/unexpected and fails. MOCK_BIN holds the shared timeout(1) shim and summary writer; MOCK_BIN/recovery holds the `oc`
-# and `virtctl` of the stop and recovery, MOCK_BIN/export those of the memory dump export, MOCK_BIN/arm the bridge stand-in and
-# the `python3`, `oc` and `virtctl` of the arming tests, and MOCK_BIN/real the `oc` and `virtctl` of the shipped watcher's
-# arming test. Only the driver, RunCli and RunArm put them first on PATH; the driver points the watcher's script directory at
+# and `virtctl` of the stop and recovery, MOCK_BIN/export those of the memory dump export, MOCK_BIN/watch those of the watch
+# loop, MOCK_BIN/arm the bridge stand-in and the `python3`, `oc` and `virtctl` of the arming tests, and MOCK_BIN/real the `oc`
+# and `virtctl` of the shipped watcher's arming test. Only the driver, RunCli and RunArm put them first on PATH; the driver points the watcher's script directory at
 # MOCK_DIR/host for the extractor and reliability.py.
 MakeMocks() {
-  mkdir -p "${MOCK_BIN}/recovery" "${MOCK_BIN}/export" "${MOCK_BIN}/arm" "${MOCK_BIN}/real" "${MOCK_DIR}/host"
+  mkdir -p "${MOCK_BIN}/recovery" "${MOCK_BIN}/export" "${MOCK_BIN}/watch" "${MOCK_BIN}/arm" "${MOCK_BIN}/real" \
+    "${MOCK_DIR}/host"
   cat > "${MOCK_BIN}/timeout" <<'EOF'
 #!/usr/bin/env bash
 # Recording shim: logs the arguments of each timeout(1) call, then runs the real timeout(1).
@@ -66,13 +68,16 @@ EOF
   cat > "${MOCK_BIN}/python3" <<'EOF'
 #!/usr/bin/env bash
 # Mock python3: the evidence summary writer is only recorded; the read-only archive check of a dummy archive runs the real
-# reliability.py (linked into MOCK_DIR/host). Anything else is unexpected.
+# reliability.py (linked into MOCK_DIR/host). For the watch loop, the bridge ping (MOCK_DIR/host/bridge--host-guest.py, never
+# created) always misses and the crash decision prints MOCK_DECISION. Anything else is unexpected.
 set -euo pipefail; shopt -s inherit_errexit
 printf 'python3 %s\n' "$*" >> "${MOCK_DIR}/calls"
+[[ "$#" -ne 2 || "${1} ${2}" != "${MOCK_DIR}/host/bridge--host-guest.py ping" ]] || exit 1
 [[ "${1:-}" == "${MOCK_DIR}/host/reliability.py" ]] || { printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97; }
 case "${2:-} ${3:-} ${4:-} ${5:-}" in
   ('write-summary '*) ;;
   ("validate-artifact --type archive --path") exec "${REAL_PYTHON}" -B "$@";;
+  ('decision '*) printf '%s\n' "${MOCK_DECISION:?}";;
   (*) printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97;;
 esac
 true
@@ -189,6 +194,28 @@ case "${1:-}" in
 esac
 true
 EOF
+  cat > "${MOCK_BIN}/watch/oc" <<'EOF'
+#!/usr/bin/env bash
+# Mock oc for the watch loop: the domain is paused, the VMI Running and its launcher pod present. Anything else fails.
+set -euo pipefail; shopt -s inherit_errexit
+printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
+case "$*" in
+  ('--request-timeout=10s exec -n synthetic-ns virt-launcher-synthetic -- virsh domstate synthetic-ns_synthetic-vm')
+    printf 'paused\n';;
+  ('--request-timeout=30s get vmi synthetic-vm -n synthetic-ns -o jsonpath={.status.phase}') printf 'Running';;
+  ('--request-timeout=30s get pod virt-launcher-synthetic -n synthetic-ns') ;;
+  (*) printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97;;
+esac
+true
+EOF
+  cat > "${MOCK_BIN}/watch/virtctl" <<'EOF'
+#!/usr/bin/env bash
+# Mock virtctl: the watch loop never runs virtctl (no capture, no VM stop).
+set -euo pipefail; shopt -s inherit_errexit
+printf 'virtctl %s\n' "$*" >> "${MOCK_DIR}/calls"
+printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"
+exit 97
+EOF
   cat > "${MOCK_BIN}/arm/oc" <<'EOF'
 #!/usr/bin/env bash
 # Mock oc: only the pvpanic event watch is expected, and it ends at once, so the watcher stops before it arms. Anything else fails.
@@ -262,7 +289,8 @@ jq -n --arg outputDir "$(realpath -m "${out}")" --arg run "${run}" --arg image "
   memoryDumpPvc: "synthetic-memdump-pvc", recoveryImage: $image, recoveryImageContract: "bash+guestfish-v2"}' > "${metadata}"
 EOF
   chmod +x "${MOCK_BIN}/timeout" "${MOCK_BIN}/python3" "${MOCK_BIN}/recovery/oc" "${MOCK_BIN}/recovery/virtctl" \
-    "${MOCK_BIN}/export/oc" "${MOCK_BIN}/export/virtctl" "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" \
+    "${MOCK_BIN}/export/oc" "${MOCK_BIN}/export/virtctl" "${MOCK_BIN}/watch/oc" "${MOCK_BIN}/watch/virtctl" \
+    "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" \
     "${MOCK_BIN}/arm/bridge" "${MOCK_BIN}/arm/python3" "${MOCK_BIN}/arm/oc" "${MOCK_BIN}/arm/virtctl" "${MOCK_BIN}/real/oc" \
     "${MOCK_BIN}/real/virtctl" "${MOCK_DIR}/preflight-records.sh"
   true
@@ -346,6 +374,73 @@ RunExport() {
   rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/export-create.json" "${MOCK_DIR}/export-delete.json"
   run env MOCK_DOWNLOAD_STATUS="${downloadStatus}" bash "${driver}" export DownloadMemoryDump "${1:?}"
   printf '%s\n' "${output}"
+  true
+}
+
+# RunWatch DECISION_DELAY STOP_DELAY: runs Watch once with the watch mocks, BSOD_DET__TIMEOUT__ARMED 60 (deadline at fake second
+# 60), --interval 5 and --miss 2: every bridge ping misses, so the second miss, at fake second 5, asks for the crash decision,
+# which prints a capture decision. The decision is taken to last DECISION_DELAY fake seconds and the event-watch stop that
+# follows it STOP_DELAY; nothing sleeps. A thin layer over the real StopEventWatch moves the fake clock when it returns. The
+# decision runs in a command substitution, whose subshell cannot move the watcher's clock: the layer over the real RunTimed
+# writes its duration to MOCK_DIR/elapsed, and a DEBUG trap traced into WatchOnce and Watch only (builtins only) adds it to the
+# fake clock before Watch's next command, right after the decision returns. Watch's next phase and crash state go to
+# MOCK_DIR/watch-result; its output is printed so that a failing test shows it.
+RunWatch() {
+  typeset decisionDelay="${1:?}" stopDelay="${2:?}"
+  cat > "${BATS_TMPDIR}/watch-functions.sh" <<'EOF'
+# The watcher's functions, then the watch-test settings and duration layer of RunWatch.
+source "${WATCHER_BASE_FUNCTIONS:?}"
+bridgeScript="${MOCK_DIR}/host/bridge--host-guest.py"
+cfgArr[armedTimeout]=60; cfgArr[interval]=5; cfgArr[miss]=2
+metaArr[domain]=synthetic-ns_synthetic-vm; pvpanicFile="${MOCK_DIR}/rundir/pvpanic.current"
+eval "Original$(declare -f RunTimed)"
+eval "Original$(declare -f StopEventWatch)"
+function RunTimed () {
+    OriginalRunTimed "$@" || return
+    [[ " $* " != *' decision '* ]] || printf '%s\n' "${MOCK_DECISION_DELAY}" > "${MOCK_DIR}/elapsed"
+}
+function ApplyElapsed () {
+    typeset -i elapsed=0
+    read -r elapsed < "${MOCK_DIR}/elapsed"; : > "${MOCK_DIR}/elapsed"
+    SECONDS=$((SECONDS + elapsed)); echo "decision +${elapsed} now=${SECONDS}" >> "${MOCK_DIR}/clock"
+}
+trap '[[ ! -s "${MOCK_DIR}/elapsed" ]] || ApplyElapsed' DEBUG
+function StopEventWatch () {
+    OriginalStopEventWatch
+    SECONDS=$((SECONDS + MOCK_STOP_DELAY)); echo "StopEventWatch +${MOCK_STOP_DELAY} now=${SECONDS}" >> "${MOCK_DIR}/clock"
+    echo StopEventWatch >> "${MOCK_DIR}/calls"
+}
+function WatchOnce () {
+    typeset nextPhase='' crashState=''
+    Watch nextPhase crashState
+    printf 'phase=%s state=%s\n' "${nextPhase}" "${crashState}" > "${MOCK_DIR}/watch-result"
+}
+declare -ft WatchOnce Watch
+EOF
+  rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/watch-result" "${MOCK_DIR}/elapsed"
+  run env WATCHER_BASE_FUNCTIONS="${WATCHER_FUNCTIONS}" WATCHER_FUNCTIONS="${BATS_TMPDIR}/watch-functions.sh" \
+    MOCK_DECISION='{"decision":"capture"}' MOCK_DECISION_DELAY="${decisionDelay}" MOCK_STOP_DELAY="${stopDelay}" \
+    bash "${driver}" watch WatchOnce
+  printf '%s\n' "${output}"
+  true
+}
+
+# AssertWatchResult PHASE STATE DECISION_DELAY STOP_DELAY: Watch (run by RunWatch with those durations) ended with that next phase
+#   and crash state, after exactly one crash decision and one event-watch stop, in that order on the fake clock (the second
+#   missed ping at 5, then each duration), and with no virtctl call or other unexpected command. Only an expired watch logs
+#   that its capture decision came after the deadline.
+AssertWatchResult() {
+  typeset -i decided=$((5 + ${3:?})); typeset -i stopped=$((decided + ${4:?}))
+  [ "${status}" -eq 0 ]
+  [ "$(<"${MOCK_DIR}/clock")" = "sleep 5 now=5"$'\n'"decision +${3} now=${decided}"$'\n'"StopEventWatch +${4} now=${stopped}" ]
+  [ "$(<"${MOCK_DIR}/result")" = "status=0 end=${stopped}" ]
+  [ "$(<"${MOCK_DIR}/watch-result")" = "phase=${1:?} state=${2?}" ]
+  typeset lateLine='capture decision completed after the armed deadline (domstate=paused); no response'
+  if [[ "${1}" == expired ]]; then [[ "${output}" == *"${lateLine}"* ]]; else [[ "${output}" != *"${lateLine}"* ]]; fi
+  [ "$(grep -c ' decision ' "${MOCK_DIR}/calls")" -eq 1 ]
+  [ "$(grep -cx StopEventWatch "${MOCK_DIR}/calls")" -eq 1 ]
+  [ "$(grep -c '^virtctl ' "${MOCK_DIR}/calls" || true)" -eq 0 ]
+  [ ! -e "${MOCK_DIR}/unexpected" ]
   true
 }
 
@@ -598,6 +693,29 @@ AssertRecoveryFailed() {
     fi
     # Nothing the extractor or an earlier run wrote is deleted.
     if [[ "${item%%|*}" != none ]]; then [ -s "${archive}" ]; fi
+  done
+}
+
+@test 'watcher watch: a capture decision completed before the armed deadline starts the response' {
+  RunWatch 0 0
+  AssertWatchResult respond paused 0 0
+  # Decided at fake second 5 and done at 59, the last second before the deadline: still a response.
+  RunWatch 54 0
+  AssertWatchResult respond paused 54 0
+}
+
+@test 'watcher watch: a capture decision completed at or after the armed deadline expires the watch without a response' {
+  typeset -i delay=0
+  # The crash decision itself ends at the deadline (60) or after it (65), though the crash was seen before it.
+  for delay in 55 60; do
+    RunWatch "${delay}" 0
+    AssertWatchResult expired '' "${delay}" 0
+  done
+  # The decision ends in time (fake second 5), but stopping the event watch reaches the deadline: no response either, because the
+  # deadline is checked after that step, right before the response.
+  for delay in 55 60; do
+    RunWatch 0 "${delay}"
+    AssertWatchResult expired '' 0 "${delay}"
   done
 }
 

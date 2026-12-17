@@ -41,6 +41,9 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
 - Arms with one bridge ping and a KubeVirt `Panicked` event watch, then writes the run ID to `--ready-file`.
 - Pings every `--interval` seconds; after `--miss` missed pings, `reliability.py decision` decides from domstate, VMI phase,
   launcher-pod presence and the event watch whether to capture.
+- Responds (capture, then the VM stop) only to a capture decision completed before the armed deadline; one completed at
+  or after it ends the watch as expired, without capture or a VM stop, also when the crash began shortly before the
+  deadline (the watcher cannot tell when it began), and logs `capture decision completed after the armed deadline`.
 - Captures `domain-bsod.xml`, a screenshot, the KubeVirt memory dump (downloaded with `--port-forward` through a
   VirtualMachineExport it creates and then deletes by name and UID) and host signals, monitors dump write progress, stops the
   VM and runs `extract--guest-os--crash-info.sh --metadata` with `BSOD_DET__GUEST_FS__CTR_IMG` set to the metadata's
@@ -136,7 +139,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs`, is a network filesystem for kind `network`, and has at least the free-space floor available | None |
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
 | `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
-| `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; the memory-dump PVC's reported capacity (`.status.capacity.storage`, existing or newly created) is at least 1.5 × the VM memory, read as an exact Kubernetes quantity; a missing, unreadable or smaller capacity fails (nothing is resized, replaced or deleted); snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump 1.5 × the VM memory, rounded up) and waits up to 120 s for it to bind |
+| `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; the memory-dump PVC's reported capacity (`.status.capacity.storage`, existing or newly created) is at least 1.5 × the running VMI's memory (`.spec.domain.resources.requests.memory`, else `.spec.domain.memory.guest`; a VMI with neither fails; the VM template is not read for it), read as an exact Kubernetes quantity; a missing, unreadable or smaller capacity fails (nothing is resized, replaced or deleted); snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump 1.5 × the running VMI's memory, rounded up) and waits up to 120 s for it to bind |
 | `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then `get`, `create` and `delete` on `virtualmachineexports.export.kubevirt.io` (see VirtualMachineExport permissions), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
 | `recovery-image` | A probe Pod checks the guestfs image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
 | `guest` | Every call through `bridge--host-guest.py`: QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
@@ -356,6 +359,8 @@ guest-fs--crash-info--<partition>.tgz  (archive members: Windows/System32/winevt
 
 **Responsibilities**:
 - Scan `launcher-compute.log` for Intel split-lock `#AC` trap patterns defined in `host-signals.json`
+- Only grep status 1 counts as no match for a signal; an invalid pattern or any other failed search exits 1 with the
+  signal ID, without output
 - Extract Hyper-V enlightenment feature states from `domain.xml` (tlbflush, ipi, vapic, spinlocks, synictimer)
 - Detect if split-lock mitigation is applied (tlbflush + ipi both off)
 - Generate crash-correlation assessment

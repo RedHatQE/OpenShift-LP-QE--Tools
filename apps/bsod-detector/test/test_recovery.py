@@ -159,7 +159,8 @@ elif args[0] == 'exec':
     (root / 'exec-started').touch()
     command = args[args.index('--') + 1:]
     if command[0] == 'guestfish':
-        if scenario == 'exec-error':
+        # exec-error: the discovery works; every later guestfish call (each partition probe) fails.
+        if scenario == 'exec-error' and 'list-filesystems' not in command:
             print('mock guestfish exec failure', file=sys.stderr)
             sys.exit(27)
         if scenario == 'no-guestfish':
@@ -429,10 +430,10 @@ class RecoveryTests(unittest.TestCase):
         return [event[1]['argv'] for event in self.Lifecycle()
                 if event[0] == 'virtctl' and 'argv' in event[1]]
 
-    def AssertDeleted(self, waitCount=None, count=None):
+    def AssertDeleted(self, waitCount=None, count=1):
+        # One blocking delete of the run's helper Pod: the extractor writes no summary, so a summary already in the run
+        #   directory adds no second cleanup.
         deletes = [call for call in self.Calls() if call[0] == 'delete']
-        if count is None:
-            count = 2 if (self.out / 'extraction-summary.json').exists() else 1
         self.assertEqual(len(deletes), count)
         for call in deletes:
             self.assertEqual(call[1:3], ['-n', self.metadata['namespace']])
@@ -818,13 +819,19 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue((self.root / 'helper-pod').exists())
         self.assertFalse((self.out / 'extraction-summary.json').exists())
 
-    def test_Cleanup_EmptyArgumentReplacesMalformedVmJsonStatus(self):
+    def test_Cleanup_MalformedVmJsonKeepsTheJqStatusWithoutHelper(self):
+        # The VM status check's jq fails on the malformed JSON, before any helper exists; Cleanup returns jq's own status
+        #   (it never fails on an empty argument), whatever jq version reports it.
+        jqStatus = subprocess.run(['jq', '-es', '.'], input='{\n', text=True, capture_output=True, check=False,
+                                  timeout=10).returncode
+        self.assertNotEqual(jqStatus, 0)
         result = self.RunRecovery('bad-json')
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, jqStatus, result.stderr)
         self.assertIn('parse error', result.stderr)
-        self.assertIn('1: parameter null or not set', result.stderr)
+        self.assertNotIn('parameter null or not set', result.stderr)
         self.assertEqual([call[0] for call in self.Calls()], ['get'])
-        self.assertFalse((self.out / 'parse-dump-header.json').exists())
+        self.assertFalse((self.root / 'helper-pod').exists())
+        self.assertFalse(list(self.out.glob('guest-fs--crash-info--*.tgz')))
         self.assertFalse((self.out / 'extraction-summary.json').exists())
 
     def test_Cleanup_HasOnlyExitTrapAndSuppliedCommands(self):
@@ -1048,53 +1055,75 @@ class RecoveryTests(unittest.TestCase):
         self.AssertDeleted()
         self.assertEqual((self.out / 'parse-dump-header.json').read_text(), '{"ok":false}')
 
-    def test_Extractor_FailureStagesFailAndCleanUp(self):
-        for scenario in ('wait-error', 'no-guestfish', 'discovery-error', 'exec-error', 'copy-error',
-                         'empty-copy', 'no-ntfs', 'cleanup-error'):
+    def test_Extractor_GuestSideFailuresEndWithoutACompleteArchiveAndCleanUp(self):
+        # The extractor reads the partition discovery through process substitution and skips a failed probe or copy
+        #   (`|| continue`), so a failed or empty guestfish step does not fail it: it exits 0 after deleting the helper,
+        #   with no archive or an incomplete one, and bsod-watcher.sh rejects a run without one complete new archive.
+        #   ArchiveRecoveryTests covers the statuses of failed Kubernetes steps (wait, delete) and the discovery-error and
+        #   copy-error cases. The extractor archives through `tar` and makes no `oc cp` call, so the mock's `oc cp`
+        #   scenarios (empty-copy) no longer apply.
+        evtxLogs = ['Windows/System32/winevt/Logs/Application.evtx', 'Windows/System32/winevt/Logs/System.evtx']
+        # scenario: (archive members, None for no archive; text on STDERR, if any)
+        cases = {
+            # guestfish is unavailable at the discovery.
+            'no-guestfish': (None, 'mock guestfish unavailable'),
+            # Every listed partition fails its probe.
+            'exec-error': (None, 'mock guestfish exec failure'),
+            'no-ntfs': (None, None),
+            'empty-filesystems': (None, None),
+            # The partition listed before the discovery failed is still searched.
+            'discovery-partial-error': (evtxLogs, 'mock discovery failure'),
+        }
+        for (scenario, (members, message)) in cases.items():
             with self.subTest(scenario=scenario):
                 case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
                 case.setUp()
                 self.addCleanup(case.doCleanups)
                 result = case.RunRecovery(scenario)
-                expected = {'wait-error': 19, 'cleanup-error': 25}.get(scenario, 1)
-                self.assertEqual(result.returncode, expected, result.stderr)
-                case.AssertDeleted(count=1 if scenario == 'cleanup-error' else None,
-                                   waitCount=0 if scenario == 'cleanup-error' else None)
-                if scenario != 'cleanup-error':
-                    self.assertFalse(list(case.out.glob('**/*.evtx')))
-
-    def test_Extractor_DiscoveryFailureOrEmptyResultStopsAndCleans(self):
-        for scenario in ('discovery-error', 'discovery-partial-error', 'no-ntfs', 'empty-filesystems'):
-            with self.subTest(scenario=scenario):
-                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
-                case.setUp()
-                self.addCleanup(case.doCleanups)
-                result = case.RunRecovery(scenario)
-                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.returncode, 0, result.stderr)
                 case.AssertDeleted()
-                self.assertFalse(any(call[0] == 'cp' for call in case.Calls()))
-                self.assertFalse((case.out / 'parse-dump-header.json').exists())
-                self.assertFalse((case.out / 'extraction-summary.json').exists())
-                self.assertFalse((case.out / 'stage-errors.jsonl').exists())
-                if scenario.startswith('discovery-'):
-                    self.assertIn('mock discovery failure', result.stderr)
+                archives = sorted(case.out.glob('guest-fs--crash-info--*.tgz'))
+                if members is None:
+                    self.assertEqual(archives, [])
+                    self.assertFalse([call for call in case.Calls() if call[0] == 'exec' and 'bash' in call])
+                else:
+                    self.assertEqual([path.name for path in archives], ['guest-fs--crash-info--sda3.tgz'])
+                    with tarfile.open(archives[0]) as payload:
+                        self.assertEqual(sorted(entry.name.removeprefix('./') for entry in payload if entry.isfile()), members)
+                self.assertFalse(list(case.out.rglob('*.evtx')))
+                for name in ('extraction-summary.json', 'stage-errors.jsonl'):
+                    self.assertFalse((case.out / name).exists(), name)
+                if message:
+                    self.assertIn(message, result.stderr)
 
-    def test_FindNTFS_StatusEvaluatedInConditionalContext(self):
-        helper = re.search(r'^function FindNTFS \(\) \{\n.*?^\}', recovery.read_text(), re.MULTILINE | re.DOTALL).group()
+    def test_FindNTFS_ListsNtfsPartitionsAndFailsOnlyWhenItListsNone(self):
+        source = recovery.read_text()
+        helper = re.search(r'^function FindNTFS \(\) \{\n.*?^\}', source, re.MULTILINE | re.DOTALL).group()
         self.assertIn('done 0< <(\n        oc -n "${ns}" exec', helper)
         self.assertNotIn('output=', helper)
         self.assertNotIn('<<<', helper)
-        self.assertIn('producerPid=$!\n    wait "${producerPid}" || return 1', helper)
-        for scenario in ('', 'discovery-error', 'discovery-partial-error', 'no-ntfs', 'empty-filesystems'):
+        # The extractor reads FindNTFS through process substitution, so its status never stops the extractor (see
+        #   test_Extractor_GuestSideFailuresEndWithoutACompleteArchiveAndCleanUp).
+        self.assertIn('done 0< <(FindNTFS "${hlprPod}" "${helperPodCtr}")', source)
+        # FindNTFS fails only when it lists no NTFS partition; the guestfish status is not checked, so a discovery that
+        #   fails after listing one still lists it. It runs here as in the extractor: not in a conditional context, so
+        #   errexit applies, with the helper Pod present.
+        (self.root / 'helper-pod').touch()
+        cases = {
+            '': (0, '/dev/sda2\n/dev/sda3\n/dev/sda4\n'),
+            'discovery-error': (1, ''),
+            'discovery-partial-error': (0, '/dev/sda3\n'),
+            'no-ntfs': (1, ''),
+            'empty-filesystems': (1, ''),
+        }
+        for (scenario, (status, stdout)) in cases.items():
             with self.subTest(scenario=scenario):
-                (self.root / 'probe-done').touch()
                 command = ('set -euxo pipefail; shopt -s inherit_errexit\n'
                            'typeset ns=fixture-ns\n'
-                           + helper + '\ntypeset -i status=0\nFindNTFS fixture-pod libguestfs || status=$?\nexit "${status}"\n')
+                           + helper + '\nFindNTFS fixture-pod libguestfs\n')
                 result = subprocess.run(['bash', '-c', command, 'discovery-fixture'],
                                         env=dict(self.env, SCENARIO=scenario), text=True, capture_output=True, timeout=10)
-                self.assertEqual(result.returncode, 0 if not scenario else 1, result.stderr)
-                self.assertEqual(result.stdout, '/dev/sda2\n/dev/sda3\n/dev/sda4\n' if not scenario else '')
+                self.assertEqual((result.returncode, result.stdout), (status, stdout), result.stderr)
                 if scenario.startswith('discovery-'):
                     self.assertIn('mock discovery failure', result.stderr)
 
@@ -1233,6 +1262,7 @@ class RecoveryTests(unittest.TestCase):
 class ArchiveRecoveryTests(unittest.TestCase):
     RunRecovery = RecoveryTests.RunRecovery
     Calls = RecoveryTests.Calls
+    AssertDeleted = RecoveryTests.AssertDeleted
 
     def setUp(self):
         RecoveryTests.setUp(self)
@@ -1244,11 +1274,6 @@ class ArchiveRecoveryTests(unittest.TestCase):
                           '    Path(os.environ["MOCK_ROOT"], "reliability-invoked").touch()\n'
                           f'os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n')
         python.chmod(0o755)
-
-    def AssertDeleted(self, waitCount=None, count=None):
-        if count is None:
-            count = 1
-        RecoveryTests.AssertDeleted(self, waitCount=waitCount, count=count)
 
     def ArchiveContents(self):
         # The extractor writes partition-specific archives: guest-fs--crash-info--<partition>.tgz

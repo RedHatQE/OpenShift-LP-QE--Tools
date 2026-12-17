@@ -265,7 +265,8 @@ Before you start:
   - The runner patches the domain on a best-effort basis (`pvpanic`, `on_crash=preserve`).
   - Only after a crash that happens on its own does the watcher capture evidence and stop the VM. Nothing restarts the
     VM, so it stays Stopped.
-  - Without such a crash before the deadline, the run fails and the VM is not stopped.
+  - Unless the watcher completes its capture decision for such a crash before the deadline, the run fails and the VM is
+    not stopped (also for a crash that began shortly before the deadline but was not decided before it).
 - **One watch at a time**: no other `Watch()` call, runner or watcher against the same VM, and no parallel test runs.
 - **Two terminals**: as the same user on the same host, with bash 4.4 or later, GNU coreutils (`mktemp`, `stat`,
   `tail` with `--pid`), GNU findutils (`find`) and util-linux `flock`, as on RHEL or Fedora. Terminal 2 makes no
@@ -489,7 +490,7 @@ stays with the evidence.
 | `bridge--host-guest.py ping and event watch healthy; watcher armed` | The watcher's own readiness line. |
 | `bsod-runner: watcher armed for <ns>/<vm> (run <runId>).`, then `bsod-runner: watching passively; nothing is injected. ...` | Verified armed: the runner read this run's ID from the watcher's readiness marker, `<evidence directory>/<runId>/watcher-ready` (see [`watcher-ready`](../../README.md#watcher-ready-42-b)), and terminal 2 prints `>>> Run ID: <runId>`. The watcher is armed and observing the guest for a crash that happens on its own. A started test or a passed preflight does not mean the watcher is armed. |
 | No new lines | Normal while armed: the watcher pings the guest every 5 seconds and logs only `missed ping <n>/<m> (domstate=...)`. Silence alone does not establish a hang. |
-| `ERROR [detection]: armed observation phase exceeded <N>s without a crash`, then `bsod-runner: ERROR: watcher/recovery pipeline failed with status 1; ...` | No crash happened on its own before the deadline: exit status 1, `isPassed` false, and the VM is not stopped. |
+| `ERROR [detection]: armed observation phase exceeded <N>s without a crash`, then `bsod-runner: ERROR: watcher/recovery pipeline failed with status 1; ...` | The watcher completed no capture decision before the deadline: no crash happened on its own, or one that began shortly before the deadline was not decided before it. Exit status 1, `isPassed` false, and the VM is not stopped. |
 | `dump progress: <status> (<reason>, writes=<bytes>)` | Logged only after a crash was detected, and only while disk statistics are available: the guest writing its dump to disk. |
 | `download progress: <size>` | Logged every 30 seconds during the memory-dump download, only after a crash was detected; the download has no hard time limit. Slow progress alone does not establish a hang: check whether the reported size grows from one sample to the next and whether the evidence storage still has free space (for example with `df -h` on the evidence directory). Check locally; do not share or attach the crash dumps, which may contain host-identifying data. |
 | `bsod-runner: evidence verified in <outDir>; VM <ns>/<vm> left Stopped.` | The run passed: exit status 0 and `isPassed` true. |

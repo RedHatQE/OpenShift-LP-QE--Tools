@@ -77,14 +77,14 @@ sequenceDiagram
             loop until a crash happens on its own, or the armed deadline
                 W->>B: agent ping (read-only)
             end
-            alt a natural crash is detected
+            alt a natural crash is detected (capture decision complete before the deadline)
                 W->>W: capture evidence, stop the VM (existing recovery)
                 W->>X: offline extraction of guest files
                 W->>W: write evidence-summary.json
                 W-->>R: exit status
                 R->>R: check this run's summary and that the VM is Stopped
                 Note over R,W: VM left Stopped, evidence retained,<br/>VM and disks neither deleted nor restarted
-            else the armed deadline expires without a crash
+            else the armed deadline expires without a completed capture decision
                 W->>W: record a detection stage error, write evidence-summary.json (not ok)
                 W-->>R: exit 1, the VM is not stopped
             end
@@ -169,7 +169,8 @@ set. Every other runner setting keeps its documented default and cannot be chang
   restarts or deletes the VM or its disks, and restores nothing.
 - `Watch()` blocks until the runner exits. The VM may be stopped only by the watcher's existing recovery after a crash
   that happened on its own; it is then left Stopped and the evidence is retained, as the runner documents. Without a
-  crash before the deadline the run fails and the VM is not stopped.
+  capture decision completed before the deadline (also for a crash that began shortly before it) the run fails and the
+  VM is not stopped.
 - If `timeoutSec` expires first, the fixture sends TERM to its own runner process, whose existing handler stops
   preflight or the watcher (each removes only its own temporary state), and sends KILL after 3900 more seconds: the
   watcher acts on TERM after its current step, the longest of which is the offline extraction (3600 s by default). A

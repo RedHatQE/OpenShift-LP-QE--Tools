@@ -55,6 +55,9 @@ def test_Classify_MapsEvidenceFileNamesToKinds(fxtReliability, tmp_path, name, k
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(), (True, 'elf'), id='elf-core'),
     pytest.param('vm-memory.elf', 'memory', ElfCoreBytes(trailing=bytes(16)), (True, 'elf'), id='elf-zero-padded'),
     pytest.param('vm-memory.elf.tar.gz', 'memory', MemoryTargzBytes(), (True, 'tar.gz[elf]'), id='memory-targz'),
+    # The nonstandard KubeVirt layout: no program headers.
+    pytest.param('vm-memory.elf.tar.gz', 'memory', MemoryTargzBytes(payload=ElfCoreBytes(programCount=0)),
+                 (True, 'tar.gz[elf]'), id='memory-targz-kubevirt-layout'),
     pytest.param('System.evtx', 'evtx', EvtxBytes(), (True, 'evtx'), id='evtx'),
     pytest.param('recovery-metadata.json', 'json', '{"runId": "fixture-run-001"}', (True, 'json'), id='json'),
     pytest.param('watcher.log', 'log', 'line one\nline two\n', (True, 'text'), id='log'),
@@ -83,6 +86,11 @@ def test_ArtifactType_AcceptsWellFormedSyntheticArtifacts(fxtReliability, fxtArt
                  id='targz-not-elf'),
     pytest.param('vm-memory.elf.tar.gz', 'memory', b'\x1f\x8b' + bytes(30), (False, 'tar.gz-corrupt'),
                  id='targz-corrupt'),
+    # Every member is intact; only the gzip trailer (CRC and length) is cut, in either ELF layout.
+    pytest.param('vm-memory.elf.tar.gz', 'memory', MemoryTargzBytes()[:-8], (False, 'tar.gz-corrupt'),
+                 id='targz-gzip-trailer-cut'),
+    pytest.param('vm-memory.elf.tar.gz', 'memory', MemoryTargzBytes(payload=ElfCoreBytes(programCount=0))[:-8],
+                 (False, 'tar.gz-corrupt'), id='targz-kubevirt-layout-gzip-trailer-cut'),
     pytest.param('System.evtx', 'evtx', EvtxBytes(size=1024), (False, 'evtx'), id='evtx-short'),
     pytest.param('recovery-metadata.json', 'json', '{not json', (False, 'invalid-json'), id='json-invalid'),
     pytest.param('watcher.log', 'log', b'binary\x00log', (False, 'text'), id='log-with-nul'),

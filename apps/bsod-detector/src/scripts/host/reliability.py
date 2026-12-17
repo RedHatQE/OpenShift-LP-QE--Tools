@@ -260,11 +260,13 @@ def ValidateMemoryTargz(path: Path) -> tuple[bool, str]:
         if eType != 4:  # ET_CORE = 4
             return False, 'tar.gz[not-elf]'
         layout = ElfCoreLayout(elfBytes)
-        if layout is None:
-            return True, 'tar.gz[elf]'  # ELF magic + ET_CORE confirmed; layout non-standard
-        _class, _order, _hdr, phOffset, phEntrySize, phCount = layout
-        if phOffset + phEntrySize * phCount > member.size:
-            return False, 'tar.gz[elf-phdr-outside-member]'
+        # layout None: ELF magic + ET_CORE confirmed; layout non-standard (no program header check).
+        if layout is not None:
+            _class, _order, _hdr, phOffset, phEntrySize, phCount = layout
+            if phOffset + phEntrySize * phCount > member.size:
+                return False, 'tar.gz[elf-phdr-outside-member]'
+        # Only the end of the gzip stream checks its trailer (CRC-32 and length): the tar scan and the member read above
+        # still succeed when it is missing. Read the stream to its end in bounded chunks before either layout is accepted.
         with gzip.open(path, 'rb') as gz:
             while gz.read(1 << 20):
                 pass

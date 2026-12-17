@@ -6,7 +6,7 @@ umask 077
 #   arm        Ping the guest through bridge--host-guest.py, start the pvpanic event watch and publish --ready-file.
 #   watch      Ping the guest through the bridge; after missed pings reliability.py decides whether the evidence shows a crash.
 #   respond    Capture evidence, wait for the dump, stop the VM and run the offline extractor.
-#   expired    No crash before the armed timeout: record it, write the summary and exit 1.
+#   expired    No capture decision completed before the armed timeout: record it, write the summary and exit 1 (no VM stop).
 # The VM is never restarted. Options: see ParseArgs (--help prints a short usage). Environment names and defaults: see cfgArr below.
 
 typeset scriptDir=''; scriptDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -339,7 +339,7 @@ function Watch () {
     typeset -n nextPhaseRef="${1:?}"; (($#)) && shift
     typeset -n crashStateRef="${1:?}"; (($#)) && shift
     typeset state='' vmiPhase='' decision=''
-    typeset -i misses=0
+    typeset -i misses=0 isCapture=0
     typeset -i deadline=$((SECONDS + cfgArr[armedTimeout]))
     typeset -a flagArr=()
     while ((SECONDS < deadline)); do
@@ -355,12 +355,21 @@ function Watch () {
             oc --request-timeout=30s get pod "${metaArr[launcherPod]}" -n "${cfgArr[ns]}" >/dev/null 2>&1 && flagArr+=(--pod-present)
             decision="$(RunTimed 20 python3 "${scriptDir}/reliability.py" decision "${flagArr[@]}")" ||
                 Fatal detection 'ambiguous or unavailable crash evidence'
+            isCapture=0
+            if [[ "$(jq -r .decision <<<"${decision}")" == capture ]]; then
+                StopEventWatch
+                isCapture=1
+            fi
+            # Deadline rule: the response (evidence capture, then the VM stop) starts only when the capture decision is
+            # complete before the armed deadline. This check runs after every command of the decision, so nothing that can
+            # outlast the deadline runs between it and the response. A decision completed at or after the deadline expires
+            # the watch, also when the crash itself began before the deadline: when it began is not known here.
             if ((SECONDS >= deadline)); then
+                ((! isCapture)) || Log "capture decision completed after the armed deadline (domstate=${state}); no response"
                 nextPhaseRef='expired'
                 return 0
             fi
-            if [[ "$(jq -r .decision <<<"${decision}")" == capture ]]; then
-                StopEventWatch
+            if ((isCapture)); then
                 crashStateRef="${state}"; nextPhaseRef='respond'
                 return 0
             fi

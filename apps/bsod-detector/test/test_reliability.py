@@ -58,22 +58,26 @@ def Pagedu64Bytes(code=1):
     return bytes(data)
 
 
-def KubevirtMemoryTargz():
-    '''virtctl-style tar.gz whose .memory.dump has KubeVirt e_ehsize=0 / empty phdrs.'''
+def MemoryTargz(payload):
+    '''virtctl-style tar.gz with one vm.memory.dump member holding `payload`.'''
     import gzip
     import tarfile
 
-    header = bytearray(64)
-    header[:16] = b'\x7fELF\x02\x01\x01' + bytes(9)
-    struct.pack_into('<H', header, 0x10, 4)
-    struct.pack_into('<H', header, 0x34, 0)
-    payload = bytes(header) + bytes(64)
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode='w') as tar:
         info = tarfile.TarInfo(name='vm.memory.dump')
         info.size = len(payload)
         tar.addfile(info, io.BytesIO(payload))
     return gzip.compress(buffer.getvalue())
+
+
+def KubevirtMemoryTargz():
+    '''virtctl-style tar.gz whose .memory.dump has KubeVirt e_ehsize=0 / empty phdrs.'''
+    header = bytearray(64)
+    header[:16] = b'\x7fELF\x02\x01\x01' + bytes(9)
+    struct.pack_into('<H', header, 0x10, 4)
+    struct.pack_into('<H', header, 0x34, 0)
+    return MemoryTargz(bytes(header) + bytes(64))
 
 
 def EvtxBytes():
@@ -187,6 +191,21 @@ class ReliabilityTests(unittest.TestCase):
             result = RunHelper('validate-artifact', '--type', 'memory', '--path', str(path))
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertEqual(json.loads(result.stdout)['format'], 'tar.gz[elf]')
+
+    def test_memory_targz_without_its_gzip_trailer_is_rejected_in_both_layouts(self):
+        # Only the 8-byte gzip trailer (CRC-32 and length) is cut, so every tar member is still intact. The KubeVirt layout
+        #   (no program headers) and a standard ELF core (one program header) each pass intact and fail cut.
+        layouts = {'kubevirt': KubevirtMemoryTargz(), 'standard': MemoryTargz(ElfBytes())}
+        with tempfile.TemporaryDirectory() as temporary:
+            for (layout, data) in layouts.items():
+                for (variant, payload, expected) in (('intact', data, (0, True, 'tar.gz[elf]')),
+                                                     ('trailer-cut', data[:-8], (1, False, 'tar.gz-corrupt'))):
+                    with self.subTest(layout=layout, variant=variant):
+                        path = Path(temporary) / f'{layout}-{variant}.elf.tar.gz'
+                        path.write_bytes(payload)
+                        result = RunHelper('validate-artifact', '--type', 'memory', '--path', str(path))
+                        reply = json.loads(result.stdout)
+                        self.assertEqual((result.returncode, reply['ok'], reply['format']), expected, result.stdout)
 
     def test_summary_verifies_a_present_manifest_without_interpreting_stage_results(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -342,15 +361,26 @@ class MockViolation(BaseException):
     '''Raised by FakeOC for a call it must refuse; not an Exception, so the bridge's handlers cannot absorb it.'''
 
 
+class Delayed:
+    '''
+    A FakeOC entry that takes `seconds` on the FakeClock before `entry` answers it. Past its subprocess timeout the call
+    is cut off there instead, as subprocess.run does (TimeoutExpired); no real time passes.
+    '''
+
+    def __init__(self, seconds, entry):
+        (self.seconds, self.entry) = (seconds, entry)
+
+
 class FakeOC:
     '''
     Inert `subprocess.run` stand-in: records each call and answers from QGA_REPLIES; it never starts a process.
 
     Each scripted entry answers one call in order: a QGA_REPLIES key, an (exitCode, stdout, stderr) tuple, an exception
-    to raise or 'refuse' (a MockViolation). Unscripted calls get the reply for their QMP command (guest-exec-status:
-    exited with code 0). A call that is not a bridge agent command (exact argv shape, numeric --timeout, one of
-    AGENT_COMMANDS) or whose scripted reply key names another command is recorded in `violations` and raises
-    MockViolation.
+    to raise, 'refuse' (a MockViolation) or one of these wrapped in Delayed. Unscripted calls get the reply for their
+    QMP command (guest-exec-status: exited with code 0). A call that is not a bridge agent command (exact argv shape,
+    numeric --timeout, one of AGENT_COMMANDS), whose subprocess timeout is not the virsh wait plus 5s (a status poll's
+    may be lower, but above 0) or whose scripted reply key names another command is recorded in `violations` and
+    raises MockViolation. Each subprocess timeout is kept in `processTimeouts`; Delayed entries move `clock`.
     '''
 
     AGENT_COMMANDS = ('guest-ping', 'guest-exec', 'guest-exec-status', 'guest-file-open', 'guest-file-write', 'guest-file-close')
@@ -359,6 +389,8 @@ class FakeOC:
         self.scripted = list(scripted)
         self.calls = []
         self.violations = []
+        self.processTimeouts = []
+        self.clock = None
 
     def Refuse(self, reason):
         self.violations.append(reason)
@@ -372,12 +404,26 @@ class FakeOC:
         )
         if not (isAgentCommand and argv[11].isdigit()):
             self.Refuse(f'unexpected command reached the oc stand-in: {argv}')
-        if (kwargs.get('timeout') != int(argv[11]) + 5) or kwargs.get('check') is not False:
-            self.Refuse(f'unexpected subprocess options: {kwargs}')
         execute = json.loads(argv[13]).get('execute')
+        (processTimeout, processLimit) = (kwargs.get('timeout'), int(argv[11]) + 5)
+        isBoundedPoll = (
+            (execute == 'guest-exec-status') and isinstance(processTimeout, (int, float)) and
+            not isinstance(processTimeout, bool) and (0 < processTimeout < processLimit)
+        )
+        if ((processTimeout != processLimit) and not isBoundedPoll) or kwargs.get('check') is not False:
+            self.Refuse(f'unexpected subprocess options: {kwargs}')
+        self.processTimeouts.append(processTimeout)
         if execute not in self.AGENT_COMMANDS:
             self.Refuse(f'unexpected QMP command: {argv[13]}')
         entry = self.scripted.pop(0) if self.scripted else None
+        if isinstance(entry, Delayed):
+            if self.clock is None:
+                self.Refuse('a Delayed entry needs the FakeClock')
+            if (entry.seconds > processTimeout):
+                self.clock.Advance(processTimeout)
+                raise subprocess.TimeoutExpired(argv, processTimeout)
+            self.clock.Advance(entry.seconds)
+            entry = entry.entry
         if (entry == 'refuse'):
             self.Refuse('scripted refusal')
         if isinstance(entry, str) and (entry != 'reply-without-return'):
@@ -400,7 +446,7 @@ class FakeOC:
 
 
 class FakeClock:
-    '''Monotonic clock advanced only by the bridge's sleeps; any wall-clock read fails the test.'''
+    '''Monotonic clock advanced only by the bridge's sleeps and Delayed FakeOC calls; any wall-clock read fails the test.'''
 
     def __init__(self):
         self.now = 1000.0
@@ -411,6 +457,10 @@ class FakeClock:
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
+        self.now += seconds
+
+    def Advance(self, seconds):
+        '''Time a FakeOC call takes; not a bridge sleep, so not recorded in `sleeps`.'''
         self.now += seconds
 
     def time(self):
@@ -427,6 +477,7 @@ class BridgeTestCase(unittest.TestCase):
     def Patched(self, fakeOC, environ):
         '''Patch `subprocess.run`, the clock and `os.environ` inside the `with` block only; yield the FakeClock.'''
         clock = FakeClock()
+        fakeOC.clock = clock
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(self.module.subprocess, 'run', fakeOC))
             for name in ('monotonic', 'sleep', 'time'):
@@ -566,7 +617,7 @@ class BridgeTransportTests(BridgeTestCase):
         launch = {'execute': 'guest-exec', 'arguments': {'path': 'fixture.exe', 'arg': ['/fixture-arg'], 'capture-output': True}}
         poll = {'execute': 'guest-exec-status', 'arguments': {'pid': 4242}}
         self.assertEqual(fakeOC.calls, [AgentArgv(300, launch), AgentArgv(300, poll), AgentArgv(300, poll)])
-        self.assertEqual(clock.sleeps, [3])
+        self.assertEqual((fakeOC.processTimeouts, clock.sleeps), ([305, 305, 305], [3]))
 
     def test_Exec_TimeoutIs124AndMissingExitCodeIs125(self):
         running = FakeOC('guest-exec', *['guest-exec-status-running'] * 200)
@@ -584,8 +635,52 @@ class BridgeTransportTests(BridgeTestCase):
             self.RunCLI('exec', 'fixture.exe', fakeOC=failing),
             'The `guest-exec` timed out waiting for pid 4242: The `virsh` failed (timeout=9): error: fixture poll lost',
         )
-        # Polls every 3s from t=0 while more than 10s remain: t=0..588 retried, t=591 raised.
+        # Polls every 3s from t=0 while more than 10s remain: t=0..588 retried, t=591 raised; that last poll's subprocess
+        #   gets the 9s left, not 9 + 5.
         self.assertEqual(fakeOC.Commands().count('guest-exec-status'), 198)
+        self.assertEqual(fakeOC.processTimeouts[-1], 9)
+
+    # The 600s poll window, with calls that take time (Delayed): launched at t=0, polls start at t=0 and t=299 and take
+    #   296s and 297s, so the third poll starts at t=599 with 1s left.
+    def test_Exec_StatusPollNearTheDeadlineGetsOnlyTheRemainingTime(self):
+        fakeOC = FakeOC('guest-exec', Delayed(296, 'guest-exec-status-running'), Delayed(297, 'guest-exec-status-running'),
+                        Delayed(5, 'guest-exec-status-exited'))
+        (status, stdout, stderr, _, clock) = self.RunCLI('exec', 'fixture.exe', fakeOC=fakeOC)
+        # virsh waits at most what is left (1s at t=599) and its subprocess is stopped with the window, at t=600 exactly:
+        #   the exited reply that would have come at t=604 is never received, and the result is the timeout (not an
+        #   agent error).
+        self.assertEqual((status, stdout, stderr), (124, '', 'Waited 600s without exit.\n'))
+        self.assertEqual([int(argv[11]) for argv in fakeOC.calls], [300, 300, 300, 1])
+        self.assertEqual(fakeOC.processTimeouts, [305, 305, 301, 1])
+        self.assertEqual((clock.sleeps, clock.now), ([3, 3], 1600.0))
+
+    def test_Exec_StatusPollStoppedBeforeTheDeadlineIsRetried(self):
+        # The first poll's subprocess is stopped at its own 305s limit, long before the deadline: retried like any
+        #   other poll error, then the guest's result.
+        fakeOC = FakeOC('guest-exec', Delayed(400, 'guest-exec-status-running'), 'guest-exec-status-exited')
+        (status, stdout, stderr, _, clock) = self.RunCLI('exec', 'fixture.exe', fakeOC=fakeOC)
+        self.assertEqual((status, stdout, stderr), (3, 'fixture stdout\n', 'fixture stderr\n'))
+        # Retried at t=308 with 292s left.
+        self.assertEqual((fakeOC.processTimeouts, clock.sleeps, clock.now), ([305, 305, 292], [3], 1308.0))
+
+    def test_Exec_ExitedReplyAtOrAfterTheDeadlineIsNotAccepted(self):
+        for (seconds, expected) in ((1, (124, '', 'Waited 600s without exit.\n')), (0.5, (3, 'fixture stdout\n', 'fixture stderr\n'))):
+            with self.subTest(seconds=seconds):
+                fakeOC = FakeOC('guest-exec', Delayed(296, 'guest-exec-status-running'),
+                                Delayed(297, 'guest-exec-status-running'), Delayed(seconds, 'guest-exec-status-exited'))
+                (status, stdout, stderr, _, clock) = self.RunCLI('exec', 'fixture.exe', fakeOC=fakeOC)
+                # Received at t=600 (the deadline) it is a timeout; at t=599.5 it is the guest's result.
+                self.assertEqual((status, stdout, stderr), expected)
+                self.assertEqual((fakeOC.Commands().count('guest-exec-status'), clock.now), (3, 1000.0 + 599 + seconds))
+
+    def test_Exec_PauseAfterAPollEndsAtTheDeadline(self):
+        fakeOC = FakeOC('guest-exec', Delayed(298.5, 'guest-exec-status-running'), Delayed(297, 'guest-exec-status-running'))
+        (status, stdout, stderr, _, clock) = self.RunCLI('exec', 'fixture.exe', fakeOC=fakeOC)
+        self.assertEqual((status, stdout, stderr), (124, '', 'Waited 600s without exit.\n'))
+        # The second poll starts at t=301.5 with 298.5s left and ends at t=598.5; the pause is the 1.5s left, not 3s.
+        self.assertEqual([int(argv[11]) for argv in fakeOC.calls], [300, 300, 298])
+        self.assertEqual(fakeOC.processTimeouts, [305, 305, 298.5])
+        self.assertEqual((clock.sleeps, clock.now), ([3, 1.5], 1600.0))
 
     def test_Exec_LaunchReplyWithoutPidIsOneLineErrorWithoutPolling(self):
         fakeOC = self.AssertOneLineError(self.RunCLI('exec', 'fixture.exe', fakeOC=FakeOC('guest-exec-without-pid')),
@@ -631,6 +726,15 @@ class BridgeTransportTests(BridgeTestCase):
                     fakeOC(argv, timeout=(int(timeout) + 5) if timeout.isdigit() else 15, check=False)
                 self.assertEqual(len(fakeOC.violations), 1)
                 self.assertIn(reason, fakeOC.violations[0])
+        # Only a status poll may get less than the virsh wait plus 5s: never more, and above 0.
+        status = {'execute': 'guest-exec-status', 'arguments': {'pid': 4242}}
+        for (qmp, processTimeout) in (({'execute': 'guest-ping'}, 9), (status, 16), (status, 0), (status, True)):
+            with self.subTest(qmp=qmp['execute'], processTimeout=processTimeout):
+                fakeOC = FakeOC()
+                with self.assertRaises(MockViolation):
+                    fakeOC(AgentArgv(10, qmp), timeout=processTimeout, check=False)
+                self.assertEqual(len(fakeOC.violations), 1)
+                self.assertIn('unexpected subprocess options', fakeOC.violations[0])
 
     def test_RefusedCall_IsNotAbsorbedByPollRetries(self):
         # A refused status poll must fail the test, not be retried as an agent error.

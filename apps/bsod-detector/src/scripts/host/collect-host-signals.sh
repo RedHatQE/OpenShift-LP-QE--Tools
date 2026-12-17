@@ -160,6 +160,11 @@ while IFS= read -r sig; do
             echo "${scrName%.sh}: invalid PCRE pattern for signal ${id}: ${pattern}: $(cat -- "${matchLines}")" >&2
             exit 1
         fi
+        # Only status 1 means no match; any other failure (grep not run, killed, ...) fails the scan for this signal.
+        ((grepStatus <= 1)) || {
+            echo "${scrName%.sh}: cannot search the kernel log for signal ${id} (grep status ${grepStatus})" >&2
+            exit 1
+        }
         ((grepStatus == 0)) || : > "${matchLines}"
         if ((grepStatus == 0)); then
             ScanMatches 'CPU\s+\d+/KVM/\d+' "${matchLines}" "${threadHits}" "${id}"

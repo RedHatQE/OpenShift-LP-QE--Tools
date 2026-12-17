@@ -251,6 +251,32 @@ EOF
     '[[["split-lock-trap",0,[]],["kvm-internal-error",0,[]]],false]' ]
 }
 
+# Only grep status 1 is an expected no-match. A signal search that fails otherwise (here an inert wrapper that exits with
+#   STUB_GREP_STATUS for the signal search, `grep -P`, and runs the real grep for everything else) fails the run with the
+#   signal ID instead of being recorded as zero matches; status 2 is the invalid-pattern case tested above.
+# shellcheck disable=SC2016 # The stand-in's body is written literally; it expands $1 and STUB_GREP_STATUS when it runs.
+@test "host-signals fails on a signal search that errors and records no match only for grep status 1" {
+  realGrep="$(type -P grep)"
+  printf '#!/usr/bin/env bash\n[ "$1" != -P ] || exit "$STUB_GREP_STATUS"\nexec %q "$@"\n' "$realGrep" \
+    > "$BATS_TMPDIR/mockbin/grep"
+  chmod +x "$BATS_TMPDIR/mockbin/grep"
+  tmpDir="$BATS_TMPDIR/tmp"
+  mkdir "$tmpDir"
+  for grepStatus in 3 126 137; do
+    run --separate-stderr env TMPDIR="$tmpDir" STUB_GREP_STATUS="$grepStatus" bash "$SCRIPT" --log-file "$SPLIT_LOCK_LOG" \
+      --vm no-such-vm --domain-xml "$DOMAIN_XML_MITIGATED"
+    [ "$status" -eq 1 ]
+    [[ "$stderr" == *"cannot search the kernel log for signal split-lock-trap (grep status $grepStatus)"* ]]
+    [ -z "$output" ]
+    [ -z "$(find "$tmpDir" -mindepth 1 -print -quit)" ]
+  done
+  run --separate-stderr env STUB_GREP_STATUS=1 bash "$SCRIPT" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm \
+    --domain-xml "$DOMAIN_XML_MITIGATED"
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[[.kernelSignals[] | [.id, .count, .matches]], .splitLockDetected]' <<< "$output")" = \
+    '[[["split-lock-trap",0,[]],["kvm-internal-error",0,[]]],false]' ]
+}
+
 @test "host-signals keeps the result of empty logs and of an empty or partial signal file" {
   : > "$BATS_TMPDIR/empty.log"
   run_host_signals --log-file "$BATS_TMPDIR/empty.log" --vm no-such-vm --domain-xml "$DOMAIN_XML_MITIGATED"

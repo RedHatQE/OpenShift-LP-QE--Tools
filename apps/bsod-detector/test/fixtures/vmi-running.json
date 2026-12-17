@@ -3,6 +3,7 @@
   "kind": "VirtualMachineInstance",
   "metadata": {"name": "fixture-vm", "namespace": "fixture-ns"},
   "spec": {
+    "domain": {"resources": {"requests": {"memory": "16Gi"}}},
     "volumes": [
       {"name": "rootdisk", "persistentVolumeClaim": {"claimName": "fixture-rootdisk"}}
     ]

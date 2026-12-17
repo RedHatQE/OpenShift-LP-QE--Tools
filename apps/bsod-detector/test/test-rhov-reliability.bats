@@ -60,7 +60,7 @@ printf '%s\n' "$*" >> "$OC_LOG"
 if [[ "${HANG_VM_GET:-0}" == 1 && "$1 $2" == 'get vm' ]]; then sleep 1; exit 1; fi
 case "$1 $2" in
   'get vm') cat "${VM_JSON:-$FIXTURE_DIR/vm-manual.json}" ;;
-  'get vmi') cat "$FIXTURE_DIR/vmi-running.json" ;;
+  'get vmi') cat "${VMI_JSON:-$FIXTURE_DIR/vmi-running.json}" ;;
   'get pod')
     if [[ "$*" == *'kubevirt.io/vm='* ]]; then cat "$FIXTURE_DIR/pods-running.json"
     else printf '%s' "${PROBE_PHASE:-Succeeded}"
@@ -361,7 +361,7 @@ RunPreflight() {
   done
 }
 
-# The fixture VM requests 16Gi, so the memory-dump PVC must hold at least 1.5 x 16Gi = 24Gi = 25769803776 bytes.
+# The running fixture VMI requests 16Gi, so the memory-dump PVC must hold at least 1.5 x 16Gi = 24Gi = 25769803776 bytes.
 MEMORY_DUMP_MIN_BYTES=25769803776
 
 # ServeMemoryPvcCapacity JSON: write the Bound memory-dump PVC fixture with .status.capacity set to JSON (null: no
@@ -469,7 +469,7 @@ AssertNoPvcChange() {
 @test 'preflight creates a missing memory-dump PVC at 1.5 x VM memory and checks the capacity it reports' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
-  typeset newPvc="$BATS_TMPDIR/memory-new.json" vmJson="$BATS_TMPDIR/vm.json" preflight="$hostDir/preflight-rhov.sh"
+  typeset newPvc="$BATS_TMPDIR/memory-new.json" vmiJson="$BATS_TMPDIR/vmi.json" preflight="$hostDir/preflight-rhov.sh"
   # Not found: created with a valid request of ceil(1.5 x 16Gi) = 24Gi, bound and checked (capacity 24Gi).
   preflightEnvArr=(MEMORY_PVC_JSON="$newPvc"); RunPreflight
   [ "$status" -eq 0 ]
@@ -477,9 +477,9 @@ AssertNoPvcChange() {
     metadata:{name:"fixture-memory",namespace:"fixture-ns"},spec:{accessModes:["ReadWriteOnce"],
     storageClassName:"fixture-storage-class",resources:{requests:{storage:"24Gi"}},volumeMode:"Filesystem"}}]' "$BATS_TMPDIR/apply.log"
   grep -qx 'get pvc fixture-memory -n fixture-ns -o jsonpath={.status.phase}' "$OC_LOG"
-  # A 1000Mi VM needs 1572864000 bytes: the request is rounded up to 1.5Gi (1610612736 bytes), never below the minimum.
-  jq '.spec.template.spec.domain.resources.requests.memory = "1000Mi"' "$fixtures/vm-manual.json" > "$vmJson"
-  ResetPreflightRun "$newPvc"; preflightEnvArr=(MEMORY_PVC_JSON="$newPvc" VM_JSON="$vmJson"); RunPreflight
+  # A 1000Mi VMI needs 1572864000 bytes: the request is rounded up to 1.5Gi (1610612736 bytes), never below the minimum.
+  jq '.spec.domain.resources.requests.memory = "1000Mi"' "$fixtures/vmi-running.json" > "$vmiJson"
+  ResetPreflightRun "$newPvc"; preflightEnvArr=(MEMORY_PVC_JSON="$newPvc" VMI_JSON="$vmiJson"); RunPreflight
   [ "$status" -eq 0 ]
   [ "$(jq -sr '.[] | select(.kind == "PersistentVolumeClaim") | .spec.resources.requests.storage' "$BATS_TMPDIR/apply.log")" = 1.5Gi ]
   # numfmt writes the locale's decimal point (3,0Gi under a comma-decimal locale, not a quantity), so preflight runs
@@ -498,18 +498,47 @@ AssertNoPvcChange() {
 @test 'preflight refuses VM memory that gives no usable memory-dump minimum before touching the memory-dump PVC' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
-  typeset memory='' vmJson="$BATS_TMPDIR/vm.json"
+  typeset memory='' vmiJson="$BATS_TMPDIR/vmi.json"
   # Zero, and values whose byte count or minimum does not fit in shell arithmetic: numfmt prints 2^63 for 8Ei, and for
   # 6Ei and 4Ei 1.5 x the memory wraps (to a positive value below the memory for 6Ei).
   for memory in 0 8Ei 6Ei 4Ei; do
     ResetPreflightRun "$BATS_TMPDIR/memory-new.json"
-    jq --arg memory "$memory" '.spec.template.spec.domain.resources.requests.memory = $memory' "$fixtures/vm-manual.json" > "$vmJson"
-    preflightEnvArr=(VM_JSON="$vmJson" MEMORY_PVC_JSON="$BATS_TMPDIR/memory-new.json"); RunPreflight
+    jq --arg memory "$memory" '.spec.domain.resources.requests.memory = $memory' "$fixtures/vmi-running.json" > "$vmiJson"
+    preflightEnvArr=(VMI_JSON="$vmiJson" MEMORY_PVC_JSON="$BATS_TMPDIR/memory-new.json"); RunPreflight
     AssertStoppedInStorage
     [[ "$output" == *"preflight-rhov: ERROR: [storage] VM memory $memory (read as "*" bytes) is zero or too large to derive the memory-dump PVC minimum"* ]]
     [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$BATS_TMPDIR/memory-new.json" ]
     [ "$(grep -c '^get pvc fixture-memory' "$OC_LOG" || true)" -eq 0 ]
   done
+}
+
+@test 'preflight takes the memory-dump minimum from the running VMI, not the VM template' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  typeset vmJson="$BATS_TMPDIR/vm.json" vmiJson="$BATS_TMPDIR/vmi.json"
+  typeset below="capacity 23Gi (24696061952 bytes) is below the required ${MEMORY_DUMP_MIN_BYTES} bytes"
+  # The template was lowered to 8Gi but the running VMI still has 16Gi (an edit that waits for a restart): the minimum
+  # stays 24Gi, so a 23Gi PVC is refused although 1.5 x 8Gi = 12Gi would pass it.
+  jq '.spec.template.spec.domain.resources.requests.memory = "8Gi"' "$fixtures/vm-manual.json" > "$vmJson"
+  ResetPreflightRun; ServeMemoryPvcCapacity '{"storage":"23Gi"}'; preflightEnvArr+=(VM_JSON="$vmJson"); RunPreflight
+  AssertStoppedInStorage
+  [[ "$output" == *"preflight-rhov: ERROR: [storage] memory-dump PVC fixture-memory ${below}"* ]]
+  # A VMI with only .spec.domain.memory.guest (16Gi), the template still at 8Gi: the VMI value gives the minimum (24Gi
+  # passes, 23Gi does not).
+  jq '.spec.domain = {memory: {guest: "16Gi"}}' "$fixtures/vmi-running.json" > "$vmiJson"
+  ResetPreflightRun; ServeMemoryPvcCapacity '{"storage":"24Gi"}'; preflightEnvArr+=(VM_JSON="$vmJson" VMI_JSON="$vmiJson")
+  RunPreflight
+  [ "$status" -eq 0 ]; [ -s "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]; AssertNoPvcChange
+  ResetPreflightRun; ServeMemoryPvcCapacity '{"storage":"23Gi"}'; preflightEnvArr+=(VM_JSON="$vmJson" VMI_JSON="$vmiJson")
+  RunPreflight
+  AssertStoppedInStorage
+  [[ "$output" == *"preflight-rhov: ERROR: [storage] memory-dump PVC fixture-memory ${below}"* ]]
+  # A VMI without either field: refused before the memory-dump PVC is read, even though the template names 16Gi.
+  jq 'del(.spec.domain)' "$fixtures/vmi-running.json" > "$vmiJson"
+  ResetPreflightRun; preflightEnvArr=(VMI_JSON="$vmiJson"); RunPreflight
+  AssertStoppedInStorage
+  [[ "$output" == *'preflight-rhov: ERROR: [storage] cannot determine VM memory from the running VMI (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'* ]]
+  [ "$(grep -c '^get pvc fixture-memory' "$OC_LOG" || true)" -eq 0 ]; AssertNoPvcChange
 }
 
 # AssertProbedAndRecorded IMAGE: preflight passed, its probe Pod ran exactly IMAGE and the metadata records IMAGE as the

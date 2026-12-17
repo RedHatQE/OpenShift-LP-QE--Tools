@@ -79,6 +79,10 @@ class TargetError(ValueError):
     '''A missing, empty, malformed or inconsistent TARGET setting.'''
 
 
+class AgentTimeout(RuntimeError):
+    '''An agent command whose `oc exec` subprocess was stopped at its time limit.'''
+
+
 def ReadTargetSetting(*keys: str) -> str:
     '''
     Return the value of the first of the environment `keys` (the rest are
@@ -188,15 +192,20 @@ class GuestAgent:
         self,
         qmpCommand: dict[str, Any],
         timeout: int = 300,
+        processLimit: Optional[float] = None,
     ) -> Any:
         '''
         Send one QMP command and return the reply's `return` payload.
 
-        The `timeout` bounds the virsh wait (the subprocess gets 5s more).
-        Raises RuntimeError on a transport or virsh failure, non-JSON output,
-        or a JSON object without `return`.
+        The `timeout` bounds the virsh wait (the subprocess gets 5s more, but
+        never more than `processLimit` seconds when that is given).
+        Raises AgentTimeout (a RuntimeError) when the subprocess reaches its
+        time limit, and RuntimeError on any other transport or virsh failure,
+        non-JSON output, or a JSON object without `return`.
         '''
         processTimeout = timeout + 5
+        if (processLimit is not None):
+            processTimeout = min(processTimeout, processLimit)
         try:
             completed = subprocess.run(
                 [
@@ -212,9 +221,9 @@ class GuestAgent:
             )
         except subprocess.TimeoutExpired as err:
             # The exception text repeats the whole argv (up to 85 KiB).
-            raise RuntimeError(
+            raise AgentTimeout(
                 f'The `oc exec` of {qmpCommand["execute"]} timed out after '
-                f'{processTimeout}s.'
+                f'{processTimeout:g}s.'
             ) from err
         except Exception as err:
             raise RuntimeError(f'The `oc exec` failed: {err}') from err
@@ -251,14 +260,21 @@ class GuestAgent:
             )
         return pid
 
-    def GetExecStatus(self, pid: int, timeout: int) -> dict[str, Any]:
+    def GetExecStatus(
+        self,
+        pid: int,
+        timeout: int,
+        processLimit: Optional[float] = None,
+    ) -> dict[str, Any]:
         '''
         Return the guest-exec-status reply for a guest PID; raise
-        RuntimeError if it is not a JSON object.
+        RuntimeError if it is not a JSON object. `processLimit` caps the
+        subprocess time (see SendCommand).
         '''
         status = self.SendCommand(
             {'execute': 'guest-exec-status', 'arguments': {'pid': pid}},
             timeout=timeout,
+            processLimit=processLimit,
         )
         if not isinstance(status, dict):
             raise RuntimeError(
@@ -277,28 +293,42 @@ class GuestAgent:
         exits.
 
         Returns ExitedResult() or a {'pid', 'timeout': True, 'message'}
-        record. Status-poll errors are retried every 3s until 10s or less of
+        record. Each status request's local `oc exec` subprocess and the 3s
+        pause after it end by the deadline (virsh waits the whole seconds
+        left, at least 1); a request stopped there, like an exited reply
+        that arrives at or after the deadline, gives the timeout record.
+        Other status-poll errors are retried every 3s until 10s or less of
         the window remain, then raised as RuntimeError. A launch failure is
         raised immediately.
         '''
         launchTimeout = min(300, max(10, int(pollTimeout)))
         pid = self.LaunchProgram(path, args, timeout=launchTimeout)
         deadline = time.monotonic() + pollTimeout
-        while (time.monotonic() < deadline):
+        while True:
+            remaining = deadline - time.monotonic()
+            if (remaining <= 0):
+                break
             try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                status = self.GetExecStatus(pid, timeout=min(300, max(1, int(remaining))))
-                if status.get('exited'):
+                status = self.GetExecStatus(
+                    pid,
+                    timeout=min(300, max(1, int(remaining))),
+                    processLimit=remaining,
+                )
+                if (status.get('exited') and (time.monotonic() < deadline)):
                     return ExitedResult(pid, status)
             except RuntimeError as err:
+                # Stopped by the end of the window: the program did not report its exit in time.
+                if (isinstance(err, AgentTimeout) and (time.monotonic() >= deadline)):
+                    break
                 if ((deadline - time.monotonic()) <= 10):
                     raise RuntimeError(
                         'The `guest-exec` timed out waiting for '
                         f'pid {pid}: {err}'
                     ) from err
-            time.sleep(3)
+            remaining = deadline - time.monotonic()
+            if (remaining <= 0):
+                break
+            time.sleep(min(3, remaining))
         return {
             'pid': pid,
             'timeout': True,
