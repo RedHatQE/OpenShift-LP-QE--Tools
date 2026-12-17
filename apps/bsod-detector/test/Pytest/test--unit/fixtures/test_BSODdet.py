@@ -185,8 +185,10 @@ def test_Watch_AcceptsADeprecatedRecoveryImageNamingGuestFsImageAndPassesOnlyTha
     fake = FakeRunner(outcomes=(1,))
     StartWatch(fxtBSODdet, fake, fxtOptedIn, recoveryImage=PINNED_IMAGE, guestFsImage=PINNED_IMAGE)
     [(_, kwargs)] = fake.calls
-    # Exactly the one image, under its current name; the deprecated name never reaches the runner.
-    assert {name: value for (name, value) in kwargs['env'].items() if 'IMAGE' in name or 'IMG' in name} == {
+    # Exactly the one image, under its current name; the deprecated name never reaches the runner. Only the BSOD
+    #   settings are compared: an unrelated inherited variable such as CI_REGISTRY_IMAGE is passed on as it is.
+    assert {name: value for (name, value) in kwargs['env'].items()
+            if name.startswith('BSOD_DET__') and ('IMAGE' in name or 'IMG' in name)} == {
         'BSOD_DET__GUEST_FS__CTR_IMG': PINNED_IMAGE}
     warning = ('recoveryImage is deprecated and no longer selects an image; it names the same image as guestFsImage, so '
                'it is accepted and not passed on; drop it')

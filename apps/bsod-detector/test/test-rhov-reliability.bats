@@ -964,9 +964,7 @@ data[:8] = b'ElfFile\x00'
 (root / 'fixture.evtx').write_bytes(data)
 (root / 'oc.py').write_text(fixture.mockOC)
 for name, body in (('mkdir', fixture.helperMkdir), ('guestfish', fixture.helperGuestfish), ('mv', fixture.helperMv)):
-    path = root / 'helper-bin' / name
-    path.write_text(f'#!{sys.executable}\n' + body)
-    path.chmod(0o755)
+    fixture.WriteStandIn(root / 'helper-bin' / name, body)
 EOF
   cat > "$BATS_TMPDIR/mockbin/oc" <<'EOF'
 #!/usr/bin/env bash
@@ -1048,8 +1046,11 @@ WriteRecoveryMetadata() {
       evidenceMount:{target:$target,source:"server:/evidence",fsType:"xfs",device:"0:99",kind:"pvc",id:"fixture-evidence-pvc"}}' > "$BATS_TMPDIR/metadata.json"
 }
 
+# RunRecovery: run the extractor with only these variables (`env -i`), so an image or stand-in setting exported in the
+#   caller's shell (BSOD_DET__RECOVERY__IMAGE for a real deployment, SCENARIO, ...) cannot change the run.
 RunRecovery() {
-  run env PATH="$BATS_TMPDIR/mockbin:$PATH" KUBECONFIG=/dev/null REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" \
+  run env -i PATH="$BATS_TMPDIR/mockbin:$PATH" HOME="$BATS_TMPDIR" TMPDIR="$BATS_TMPDIR" KUBECONFIG=/dev/null \
+    REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" MOCK_ROOT="$MOCK_ROOT" \
     BSOD_DET__GUEST_FS__CTR_IMG='registry.test/guestfs:fixture@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' \
     OC_LOG="$OC_LOG" \
     MISSING_GUESTFISH="${MISSING_GUESTFISH:-0}" DUMP_CODE="${DUMP_CODE:-10}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" \
@@ -1144,6 +1145,19 @@ WriteElfMemoryFixture() {
   [ "$(<"$EVIDENCE_ROOT/fixture-recovery-001/MEMORY.DMP")" = stale ]
   tar tzf "$archive" | grep -q 'Windows/System32/winevt/Logs/System.evtx'
   grep -q '^-n fixture-ns delete pod/' "$OC_LOG"
+}
+
+@test 'recovery tests ignore image and stand-in settings exported in the caller shell' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; MakeRecoveryMocks; WriteRecoveryMetadata
+  # A deprecated image setting that names another image would stop the extractor before recovery, and the stand-in
+  #   settings would make the shared mock fail; none of them reaches the run.
+  export BSOD_DET__RECOVERY__IMAGE="registry.test/guestfs:other@sha256:$(printf 'a%.0s' {1..64})"
+  export BSOD_DET__GUESTFS__NTFS_IMAGE="$BSOD_DET__RECOVERY__IMAGE" SCENARIO=api-error MOCK_DELETE_STATUS=25
+  RunRecovery
+  [ "$status" -eq 0 ]
+  [ -s "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info--sda3.tgz" ]
+  [ "$(grep -c '^-n fixture-ns delete pod/libguestfs-tools-fixture-rootdisk --ignore-not-found --timeout=60s --wait=true$' "$OC_LOG")" -eq 1 ]
 }
 
 @test 'recovery handles unavailable guestfish without requiring storage metadata' {

@@ -232,9 +232,17 @@ EOF
   [ "$status" -ne 0 ]
   [ -z "$output" ]
   [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
-  printf '#!/usr/bin/env bash\nsleep 30\n' > "$BATS_TMPDIR/mockbin/virsh"
-  run --separate-stderr timeout --preserve-status -s TERM 3 bash "$SCRIPT" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm
-  [ "$status" -eq 143 ]
+  # TERM to the collector's process group while the inert virsh stand-in waits: the stand-in publishes a marker, polled
+  #   with a bound, so the private directory is known to exist before TERM; it is gone after it.
+  printf '#!/usr/bin/env bash\n: > %q\nexec sleep 30\n' "$BATS_TMPDIR/virsh-ready" > "$BATS_TMPDIR/mockbin/virsh"
+  setsid bash "$SCRIPT" --log-file "$SPLIT_LOCK_LOG" --vm no-such-vm > /dev/null 2>&1 &
+  typeset collector=$! termStatus=0 tries=0
+  while [ ! -e "$BATS_TMPDIR/virsh-ready" ] && ((tries++ < 300)); do sleep 0.1; done
+  [ -e "$BATS_TMPDIR/virsh-ready" ]
+  [ -n "$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]
+  kill -TERM -- "-$collector"
+  wait "$collector" || termStatus=$?
+  [ "$termStatus" -eq 143 ]
   [ -z "$(find "$TMPDIR" -mindepth 1 -print -quit)" ]
 }
 

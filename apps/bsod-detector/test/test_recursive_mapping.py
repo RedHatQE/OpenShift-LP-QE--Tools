@@ -1,7 +1,6 @@
 import json
 import re
 import subprocess
-import sys
 import tarfile
 import unittest
 import zlib
@@ -60,9 +59,7 @@ class RecursiveMappingTests(unittest.TestCase):
         self.disk = self.root / 'guest-disk'
         self.disk.mkdir()
         for name, body in (('guestfish', guestfish), ('mv', move)):
-            command = self.root / 'helper-bin' / name
-            command.write_text(f'#!{sys.executable}\n' + body)
-            command.chmod(0o755)
+            fixtures.WriteStandIn(self.root / 'helper-bin' / name, body)
         fixtures.WriteRecordingPython(self.bin)
         # The default mapping's files, synthetic: the EVTX logs start with their signature, so the archive passes the
         #   real read-only check.

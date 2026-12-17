@@ -122,7 +122,8 @@ def test_WriteSummary_NaturalModeRejectsAPartialExtractionArchive(fxtRunReliabil
 
 
 @pytest.mark.parametrize('case', [
-    'complete', 'malformed-json', 'invalid-evtx', 'hash-mismatch', 'not-in-manifest', 'orphan-entry',
+    'complete', 'malformed-json', 'invalid-evtx', 'hash-mismatch', 'optional-hash-mismatch', 'not-in-manifest',
+    'orphan-entry',
 ])
 def test_WriteSummary_NaturalModeValidatesPresentFilesAndAnyManifest(fxtReliability, fxtRunReliability, fxtArtifacts,
                                                                      case):
@@ -135,6 +136,9 @@ def test_WriteSummary_NaturalModeValidatesPresentFilesAndAnyManifest(fxtReliabil
     WriteManifest(fxtReliability, fxtArtifacts, extraEntries)
     if case == 'hash-mismatch':
         fxtArtifacts.Write('bsod-screenshot.png', PngBytes(width=2))
+    if case == 'optional-hash-mismatch':
+        # Still a structurally valid EVTX file, only no longer the one the manifest lists.
+        fxtArtifacts.Write(EVTX_ARTIFACT[0], EvtxBytes(size=8192))
     if case == 'not-in-manifest':
         fxtArtifacts.Write('late.json', '{}')
     (status, summary) = Summarize(fxtRunReliability, fxtArtifacts.root, 'natural-rhov')
@@ -147,6 +151,8 @@ def test_WriteSummary_NaturalModeValidatesPresentFilesAndAnyManifest(fxtReliabil
         'invalid-evtx': (True, {'System.evtx': None}, [], []),
         # The only screenshot is now invalid, so the required kind is missing as well.
         'hash-mismatch': (False, {'bsod-screenshot.png': 'manifest-hash-mismatch'}, [], ['screenshot']),
+        # A checksum mismatch fails the summary for an optional kind too, without making a required kind missing.
+        'optional-hash-mismatch': (False, {'System.evtx': 'manifest-hash-mismatch'}, [], []),
         'not-in-manifest': (False, {'late.json': 'manifest-entry-missing'}, [], []),
         'orphan-entry': (False, {}, [{'stage': 'checksum', 'error': 'manifest entry without file: gone.json'}], []),
     }[case]

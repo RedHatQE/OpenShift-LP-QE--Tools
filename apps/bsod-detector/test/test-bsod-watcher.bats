@@ -25,6 +25,7 @@ setup() {
   unset "${!BSOD_DET__@}" || true
   REAL_TIMEOUT="$(command -v timeout)"; export REAL_TIMEOUT
   REAL_PYTHON="$(command -v python3)"; export REAL_PYTHON
+  REAL_SLEEP="$(command -v sleep)"; export REAL_SLEEP
   mkdir -p "${MOCK_BIN}" "${MOCK_DIR}"
   # The watcher ends by calling Main unconditionally, so load everything before its traps: settings and functions only. Xtrace is
   # left out to keep the output readable; the option line is the only other change.
@@ -218,12 +219,32 @@ exit 97
 EOF
   cat > "${MOCK_BIN}/arm/oc" <<'EOF'
 #!/usr/bin/env bash
-# Mock oc: only the pvpanic event watch is expected, and it ends at once, so the watcher stops before it arms. Anything else fails.
+# Mock oc: only the pvpanic event watch is expected, and it ends at once (after MOCK_EVENT_WATCH_DELAY seconds, if set), so
+# the watcher stops before it arms. It records its parent, the event watch's timeout(1), for the sleep stand-in. Anything else
+# fails.
 set -euo pipefail; shopt -s inherit_errexit
 typeset eventWatch='--request-timeout=60s get events -n synthetic-ns --watch-only'
 eventWatch+=' --field-selector reason=Panicked,involvedObject.name=synthetic-vm -o name'
 printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
 [[ "$*" == "${eventWatch}" ]] || { printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97; }
+printf '%s\n' "${PPID}" > "${MOCK_DIR}/event-watch-pid"
+"${REAL_SLEEP}" "${MOCK_EVENT_WATCH_DELAY:-0}"
+true
+EOF
+  cat > "${MOCK_BIN}/arm/sleep" <<'EOF'
+#!/usr/bin/env bash
+# sleep stand-in of the arming tests: Arm's 1 s pause (`sleep 1`) returns once the event watch has started and its process
+# (the PID the oc stand-in records, taken and removed here so that the next run waits for its own) is gone, each within
+# 30 s, so the watcher's `kill -0` then finds it exited however slowly the stand-in ran. Any other sleep is the real one.
+set -euo pipefail; shopt -s inherit_errexit
+[[ "$*" == 1 ]] || exec "${REAL_SLEEP}" "$@"
+typeset -i tries=0
+while [[ ! -s "${MOCK_DIR}/event-watch-pid" ]] && ((tries++ < 300)); do "${REAL_SLEEP}" 0.1; done
+[[ -s "${MOCK_DIR}/event-watch-pid" ]] || exit 0
+typeset pid=''; pid="$(<"${MOCK_DIR}/event-watch-pid")"
+rm -f "${MOCK_DIR}/event-watch-pid"
+tries=0
+while kill -0 "${pid}" 2>/dev/null && ((tries++ < 300)); do "${REAL_SLEEP}" 0.1; done
 true
 EOF
   cat > "${MOCK_BIN}/real/oc" <<'EOF'
@@ -236,7 +257,7 @@ typeset eventWatch='--request-timeout=60s get events -n synthetic-ns --watch-onl
 eventWatch+=' --field-selector reason=Panicked,involvedObject.name=synthetic-vm -o name'
 printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
 case "$*" in
-  ("${eventWatch}") ;;
+  ("${eventWatch}") printf '%s\n' "${PPID}" > "${MOCK_DIR}/event-watch-pid"; "${REAL_SLEEP}" "${MOCK_EVENT_WATCH_DELAY:-0}";;
   (*' -- virsh qemu-agent-command --timeout 10 synthetic-ns_synthetic-vm {"execute": "guest-ping"}')
     [[ "${MOCK_PING_TRANSPORT:-ok}" != fail ]] || { echo 'error: synthetic transport failure' >&2; exit 1; }
     printf '{"return": {}}\n';;
@@ -253,6 +274,7 @@ printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"
 exit 97
 EOF
   cp "${MOCK_BIN}/arm/virtctl" "${MOCK_BIN}/real/virtctl"
+  cp "${MOCK_BIN}/arm/sleep" "${MOCK_BIN}/real/sleep"
   cat > "${MOCK_DIR}/preflight-stand-in.sh" <<'EOF'
 #!/usr/bin/env bash
 # Stand-in for preflight-rhov.sh in watcher copies: preflight must not run in the tests that use it, so running it is recorded as
@@ -292,7 +314,7 @@ EOF
     "${MOCK_BIN}/export/oc" "${MOCK_BIN}/export/virtctl" "${MOCK_BIN}/watch/oc" "${MOCK_BIN}/watch/virtctl" \
     "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" \
     "${MOCK_BIN}/arm/bridge" "${MOCK_BIN}/arm/python3" "${MOCK_BIN}/arm/oc" "${MOCK_BIN}/arm/virtctl" "${MOCK_BIN}/real/oc" \
-    "${MOCK_BIN}/real/virtctl" "${MOCK_DIR}/preflight-records.sh"
+    "${MOCK_BIN}/real/virtctl" "${MOCK_BIN}/arm/sleep" "${MOCK_BIN}/real/sleep" "${MOCK_DIR}/preflight-records.sh"
   true
 }
 
@@ -481,7 +503,8 @@ RunArm() {
   typeset dir="${1:?}"; (($#)) && shift
   typeset pingStatus="${1:?}"; (($#)) && shift
   typeset outDir="${BATS_TMPDIR}/evidence/synthetic-run"
-  rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/bridge-env" "${outDir}"
+  rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/bridge-env" \
+    "${MOCK_DIR}/event-watch-pid" "${outDir}"
   jq -n --arg outputDir "$(realpath -m "${outDir}")" --arg image "${metaImage-${SYNTHETIC_IMAGE}}" \
     --arg contract "${metaContract:-bash+guestfish-v2}" '{schema: 2, runId: "synthetic-run", outputDir: $outputDir,
     namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic", domain: "synthetic-ns_synthetic-vm",
@@ -958,6 +981,16 @@ AssertRecoveryFailed() {
   grep -qF "bsod-watcher: ERROR: --guestfs-image ${SYNTHETIC_IMAGE} differs from the guestfs image preflight probed: ${other}" <<<"${output}"
   if grep -E '^bridge |get events' "${MOCK_DIR}/calls"; then false; fi
   [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -e "${BATS_TMPDIR}/evidence/synthetic-run/watcher-ready" ]
+}
+
+@test 'watcher arming: an event-watch stand-in that ends after the 1 s pause still stops the watcher before it arms' {
+  # The arming tests do not depend on how fast the event-watch stand-in exits: their sleep stand-in holds Arm's 1 s pause
+  # until the event watch is gone, here 2 s after it started.
+  typeset dir="${BATS_TMPDIR}/slow-watch/src/scripts/host"
+  MakeWatcherCopy "${dir}" bridge
+  RunArm "${dir}" 0 MOCK_EVENT_WATCH_DELAY=2
+  AssertStoppedBeforeArming 'event watcher exited before arming'
+  [ "$(grep -c '^oc --request-timeout=60s get events ' "${MOCK_DIR}/calls")" -eq 1 ]
 }
 
 @test 'watcher arming: a failed bridge--host-guest.py ping stops the watcher before the event watch' {

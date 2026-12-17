@@ -2,7 +2,8 @@
 set -euxo pipefail; shopt -s inherit_errexit
 
 typeset testDir=''
-testDir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# CDPATH='': with an exported CDPATH, a `cd` that searched it would also print the directory into testDir.
+testDir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 : '=== BSOD Detector Test Suite ==='
 

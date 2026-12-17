@@ -14,6 +14,20 @@ print(len(bad))
   [ "$missing" -eq 0 ]
 }
 
+# run-tests.sh resolves its own directory as one path: with an exported CDPATH, a `cd` that searched it would also
+#   print the directory, giving testDir two lines (and invalid unittest paths). Run on the lines up to that assignment,
+#   in a copy of the test layout, from the copy's root as the README's relative call does.
+@test "run-tests.sh resolves its directory as one path when CDPATH is exported" {
+  tree="$BATS_TMPDIR/cdpath tree"
+  mkdir -p "$tree/test"
+  { sed -n '1,/^testDir=/p' "$TESTS_DIR/run-tests.sh"; printf 'printf "%%s\\n" "${testDir}"\n'; } > "$tree/test/run-tests.sh"
+  [ "$(grep -c '^testDir=' "$tree/test/run-tests.sh")" -eq 1 ]
+  cd "$tree"
+  run bash -c 'CDPATH=. bash test/run-tests.sh 2> /dev/null'
+  [ "$status" -eq 0 ]
+  [ "$output" = "$tree/test" ]
+}
+
 @test "host-signals patterns and enlightenment entries are usable" {
   while IFS= read -r pattern; do
     printf '' | grep -P "$pattern" >/dev/null 2>&1 || [ "$?" -le 1 ]

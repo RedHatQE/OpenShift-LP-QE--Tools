@@ -126,11 +126,14 @@ class GuestfsLifecycleTests(unittest.TestCase):
     def test_owned_stdin_descriptor_survives_coprocess_reaping(self):
         line = 'exec {guestfsStdIn}>&"${guestfsProc[1]}"-'
         self.assertEqual(fixtures.recovery.read_text().count(line), 1)
+        # The coprocess exits only after the parent moved its stdin descriptor and wrote a line to it, so the move never
+        #   races the coprocess's exit (which unsets guestfsProc once it is reaped).
         script = ('set -euo pipefail\n'
                   'typeset -i guestfsStdIn=0\n'
-                  'coproc guestfsProc { sleep 0.3; exit 3; }\n'
+                  'coproc guestfsProc { read -r _; exit 3; }\n'
                   'typeset -i pid="${guestfsProc_PID}"\n'
                   + line + '\n'
+                  'printf \'release\\n\' 1>&"${guestfsStdIn}"\n'
                   'wait "${pid}" || (($? == 3))\n'
                   '/bin/true\n'
                   '[ -e "/proc/$$/fd/${guestfsStdIn}" ]\n'
@@ -293,8 +296,9 @@ class GuestfsLifecycleTests(unittest.TestCase):
                                         recorded.format(fixtureImg, other, 'BSOD_DET__GUEST_FS__CTR_IMG'))
         # The recorded image, as the watcher exports it, extracts exactly as the pipeline does.
         case = self.NewCase()
-        case.AssertRunsImage(case.RunRecovery(), fixtureImg, 'the image preflight probed and recorded for this run')
-        self.assertIn('(from BSOD_DET__GUEST_FS__CTR_IMG; ', case.RunRecovery().stderr)
+        result = case.RunRecovery()
+        case.AssertRunsImage(result, fixtureImg, 'the image preflight probed and recorded for this run')
+        self.assertIn('(from BSOD_DET__GUEST_FS__CTR_IMG; ', result.stderr)
         # Another image only through --guestfs-image: run exactly, with a warning that preflight did not probe it.
         case = self.NewCase()
         case.env.pop('BSOD_DET__GUEST_FS__CTR_IMG')

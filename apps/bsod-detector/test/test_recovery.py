@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -14,6 +15,7 @@ import tempfile
 import tarfile
 import time
 import unittest
+from unittest.mock import patch
 import zlib
 
 
@@ -378,11 +380,29 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 '''
 
 
+def WriteStandIn(path, body):
+    '''
+    Install the Python code `body` as the executable stand-in `path`, run by this interpreter. The code goes to
+    `<path>.py` next to it, and `path` is a /bin/sh launcher that executes the interpreter as one quoted argument: a
+    shebang line would split an interpreter path that contains spaces (as a virtual environment's can). The launcher
+    replaces itself with the interpreter, so the stand-in keeps its process ID and parent.
+    '''
+    path = Path(path)
+    code = path.with_name(path.name + '.py')
+    code.write_text(body)
+    path.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(code))} "$@"\n')
+    path.chmod(0o755)
+
+
+# Variables the stand-ins read to change their behavior; the shared setup clears any a caller's shell exported, and
+#   the tests that need one set it themselves.
+MOCK_SETTINGS = ('SCENARIO', 'MOCK_DELETE_STATUS', 'VIRTCTL_ATTACH_DELAY', 'VIRTCTL_EOF_STATUS', 'VIRTCTL_STAYS_ATTACHED',
+                 'FAIL_SOURCE', 'ARCHIVE_CHECK')
+
+
 def WriteRecordingPython(binDir):
     '''Install recordingPython as binDir/python3, run by this interpreter.'''
-    python = Path(binDir) / 'python3'
-    python.write_text(f'#!{sys.executable}\n' + recordingPython)
-    python.chmod(0o755)
+    WriteStandIn(Path(binDir) / 'python3', recordingPython)
 
 
 def ReliabilityCalls(root):
@@ -453,24 +473,16 @@ class RecoveryTests(unittest.TestCase):
         self.out.mkdir()
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        mock = self.bin / 'oc'
-        mock.write_text(f'#!{sys.executable}\n' + mockOC)
-        mock.chmod(0o755)
-        virtctl = self.bin / 'virtctl'
-        virtctl.write_text(f'#!{sys.executable}\n' + mockVirtctl)
-        virtctl.chmod(0o755)
+        WriteStandIn(self.bin / 'oc', mockOC)
+        WriteStandIn(self.bin / 'virtctl', mockVirtctl)
         helperBin = self.root / 'helper-bin'
         helperBin.mkdir()
         (self.root / 'helper-fs').mkdir()
         for name, body in (('mkdir', helperMkdir), ('guestfish', helperGuestfish), ('mv', helperMv)):
-            tool = helperBin / name
-            tool.write_text(f'#!{sys.executable}\n' + body)
-            tool.chmod(0o755)
-        mountMock = self.bin / 'findmnt'
-        mountMock.write_text(f'#!{sys.executable}\nimport json, os\n'
-                            'print(json.dumps({"filesystems": [{"target": os.environ["MOCK_ROOT"], '
-                            '"source": "server:/evidence", "fstype": "xfs", "maj:min": "0:99"}]}))\n')
-        mountMock.chmod(0o755)
+            WriteStandIn(helperBin / name, body)
+        WriteStandIn(self.bin / 'findmnt', 'import json, os\n'
+                     'print(json.dumps({"filesystems": [{"target": os.environ["MOCK_ROOT"], '
+                     '"source": "server:/evidence", "fstype": "xfs", "maj:min": "0:99"}]}))\n')
         self.metadata = {
             'schema': 2, 'runId': self.out.name, 'outputDir': str(self.out),
             'namespace': 'fixture-ns', 'vm': 'fixture-vm', 'guestPvc': 'rootdisk',
@@ -502,6 +514,8 @@ class RecoveryTests(unittest.TestCase):
                         BSOD_DET__GUEST_FS__CTR_IMG=fixtureImg)
         self.env.pop('BSOD_DET__RECOVERY__IMAGE', None)
         self.env.pop('BSOD_DET__GUESTFS__NTFS_IMAGE', None)
+        for name in MOCK_SETTINGS:
+            self.env.pop(name, None)
 
     def RunRecovery(self, scenario='', *args, script=recovery, cwd=None):
         self.meta.write_text(json.dumps(self.metadata))
@@ -638,13 +652,11 @@ class RecoveryTests(unittest.TestCase):
     def test_Extractor_DirectOcPreservesOnlyScopedDeadlines(self):
         realTimeout = shutil.which('timeout', path=os.environ['PATH'])
         self.assertIsNotNone(realTimeout)
-        timeoutMock = self.bin / 'timeout'
-        timeoutMock.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
-                              'from pathlib import Path\n'
-                              'with (Path(os.environ["MOCK_ROOT"]) / "timeouts.jsonl").open("a") as calls:\n'
-                              '    calls.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-                              f'os.execv({realTimeout!r}, [{realTimeout!r}, *sys.argv[1:]])\n')
-        timeoutMock.chmod(0o755)
+        WriteStandIn(self.bin / 'timeout', 'import json, os, sys\n'
+                     'from pathlib import Path\n'
+                     'with (Path(os.environ["MOCK_ROOT"]) / "timeouts.jsonl").open("a") as calls:\n'
+                     '    calls.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+                     f'os.execv({realTimeout!r}, [{realTimeout!r}, *sys.argv[1:]])\n')
         self.env['BSOD_DET__COMMAND__TIMEOUT'] = 'not-a-timeout'
         result = self.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -961,7 +973,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse((self.root / 'helper-pod').exists())
 
     def test_Cleanup_ErrorReplacesOriginalFailureOnExit(self):
-        mock = self.bin / 'oc'
+        mock = self.bin / 'oc.py'
         mock.write_text(mock.read_text().replace("scenario == 'cleanup-error'", "scenario == 'wait-error'"))
         result = self.RunRecovery('wait-error')
         self.assertEqual(result.returncode, 25, result.stderr)
@@ -1052,6 +1064,38 @@ class RecoveryTests(unittest.TestCase):
                         'guestfish', '--ro', '-a', '/dev/vda', 'run', ':', 'list-filesystems',
                     ]])
                     self.assertEqual(result.stdout, '/dev/sda2\n/dev/sda3\n/dev/sda4\n')
+
+    def test_SharedSetup_IgnoresMockSettingsExportedByTheCaller(self):
+        # A setting the stand-ins read, exported in the caller's shell, would change every case (a failed helper delete,
+        #   a slow or failing virtctl, a failing copy or archive check): the shared setup clears them all.
+        inherited = {'SCENARIO': 'api-error', 'MOCK_DELETE_STATUS': '25', 'VIRTCTL_ATTACH_DELAY': '2',
+                     'VIRTCTL_EOF_STATUS': '9', 'VIRTCTL_STAYS_ATTACHED': '1', 'FAIL_SOURCE': '/pagefile.sys',
+                     'ARCHIVE_CHECK': 'reject'}
+        self.assertEqual(set(inherited), set(MOCK_SETTINGS))
+        with patch.dict(os.environ, inherited):
+            case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
+            case.setUp()
+        self.addCleanup(case.doCleanups)
+        self.assertFalse(set(inherited) & set(case.env))
+        result = case.RunRecovery()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        case.AssertDeleted()
+        self.assertEqual(len(list(case.out.glob('guest-fs--crash-info--*.tgz'))), 1)
+
+    def test_WriteStandIn_RunsUnderAnInterpreterPathWithSpaces(self):
+        # A shebang line would split this interpreter path at its space; the launcher passes it as one argument, and the
+        #   stand-in keeps the launcher's process ID (its parent sees it as its own child).
+        spaced = self.root / 'python with spaces'
+        spaced.mkdir()
+        (spaced / 'python3').symlink_to(sys.executable)
+        with patch.object(sys, 'executable', str(spaced / 'python3')):
+            WriteStandIn(self.bin / 'probe', 'import os, sys\nprint(os.getpid(), *sys.argv[1:])\n')
+        launcher = (self.bin / 'probe').read_text()
+        self.assertIn(shlex.quote(str(spaced / 'python3')), launcher)
+        process = subprocess.Popen([str(self.bin / 'probe'), 'one arg', 'two'], stdout=subprocess.PIPE, text=True)
+        (output, _) = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(output.split(maxsplit=1), [str(process.pid), 'one arg two\n'])
 
     def test_Cleanup_RemovesOnlyThisRunsTemporaryArchiveAndKeepsTheStatus(self):
         # Cleanup's fifth argument names this run's temporary archive: only that file is removed, an archive at the
@@ -1400,7 +1444,7 @@ class RecoveryTests(unittest.TestCase):
         source = recovery.read_text()
         for obsolete in ('RecordError', 'extractLog', 'stageErrors', 'extraction.log'):
             self.assertNotIn(obsolete, source)
-        mock = self.bin / 'oc'
+        mock = self.bin / 'oc.py'
         mock.write_text(mock.read_text().replace('args = sys.argv[1:]',
                         'args = sys.argv[1:]\n'
                         'if "delete" in args[:3]:\n'
