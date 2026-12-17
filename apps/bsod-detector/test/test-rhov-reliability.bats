@@ -1020,26 +1020,32 @@ WriteRecoveryMetadata() {
 }
 
 RunRecovery() {
-  run env PATH="$BATS_TMPDIR/mockbin:$PATH" REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" \
+  run env PATH="$BATS_TMPDIR/mockbin:$PATH" KUBECONFIG=/dev/null REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" \
     BSOD_DET__GUEST_FS__CTR_IMG='registry.test/guestfs:fixture@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' \
     OC_LOG="$OC_LOG" \
     MISSING_GUESTFISH="${MISSING_GUESTFISH:-0}" DUMP_CODE="${DUMP_CODE:-10}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" \
     bash "$hostDir/extract--guest-os--crash-info.sh" --metadata "$BATS_TMPDIR/metadata.json"
 }
 
-# WriteWatcherSummary: write the evidence summary of the recovery output as bsod-watcher.sh does after the extractor
-#   (WriteSummary: mode natural-rhov, stage errors in the file it created empty), with the real reliability.py; sets
-#   $status, $output and $summary. The extractor itself writes no summary (its call is commented out, see the host README):
-#   this summary is what reports a missing or invalid artifact of the run.
+# WriteWatcherSummary: write the evidence summary of the recovery output with bsod-watcher.sh's own WriteSummary function.
+#   The watcher does not run: its settings and functions are sourced without its traps and its call of Main, and only
+#   WriteSummary is called, on this run's output directory and target, after the empty stage-error file the watcher creates
+#   first. WriteSummary calls the summary helper (the real reliability.py write-summary) with the watcher's own mode and
+#   file name. Sets $status, $output and $summary. The extractor itself writes no summary (its call is commented out, see
+#   the host README): this summary is what reports a missing or invalid artifact of the run.
 WriteWatcherSummary() {
-  local out="$EVIDENCE_ROOT/fixture-recovery-001"
-  grep -qxF "    [summaryMode]='natural-rhov'    # reliability.py write-summary mode of this passive watcher (fixed)" \
-    "$hostDir/bsod-watcher.sh"
-  grep -qF -- '--namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json' "$hostDir/bsod-watcher.sh"
+  local out="$EVIDENCE_ROOT/fixture-recovery-001" functions="$BATS_TMPDIR/watcher-functions.sh"
+  [ "$(grep -c '^trap Cleanup EXIT$' "$hostDir/bsod-watcher.sh")" -eq 1 ]
+  sed '/^trap Cleanup EXIT$/,$d' "$hostDir/bsod-watcher.sh" > "$functions"
   : > "$out/stage-errors.jsonl"
   summary="$out/evidence-summary.json"
-  run "$REAL_PYTHON" -B "$hostDir/reliability.py" write-summary --out "$out" --stage-errors "$out/stage-errors.jsonl" \
-    --mode natural-rhov --vm fixture-vm --namespace fixture-ns --run-id fixture-recovery-001 --filename evidence-summary.json
+  run env PATH="${REAL_PYTHON%/*}:$PATH" KUBECONFIG=/dev/null bash -c '
+    source "$1"
+    scriptDir="$2"; outDir="$3"; stageErrors="$3/stage-errors.jsonl"; runId=fixture-recovery-001
+    cfgArr[vm]=fixture-vm; cfgArr[ns]=fixture-ns
+    WriteSummary' watcher-summary "$functions" "$hostDir" "$out"
+  # The summary the watcher writes is the documented natural-rhov one (host and app READMEs).
+  [ "$(jq -r .mode "$summary")" = natural-rhov ]
 }
 
 # AssertExtractorWroteNoSummary: the extractor run left no summary or stage-error file in the run directory.
@@ -1060,7 +1066,8 @@ WriteElfMemoryFixture() {
   [ "$status" -eq 0 ]; AssertExtractorWroteNoSummary
   [ -s "$EVIDENCE_ROOT/fixture-recovery-001/guest-fs--crash-info--sda3.tgz" ]
   [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf" ]; [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf.tar.gz" ]
-  # The watcher's summary of that output reports the memory capture missing and the run not ok.
+  # The evidence summary of that output (the watcher's WriteSummary alone) reports the memory capture missing and the run
+  # not ok.
   WriteWatcherSummary
   [ "$status" -eq 1 ]
   [ "$(jq -r .ok "$summary")" = false ]
@@ -1078,8 +1085,8 @@ WriteElfMemoryFixture() {
   [ "$status" -eq 0 ]; AssertExtractorWroteNoSummary
   cmp "$BATS_TMPDIR/vm-memory.elf.before" "$EVIDENCE_ROOT/fixture-recovery-001/vm-memory.elf"
   [ ! -e "$EVIDENCE_ROOT/fixture-recovery-001/bsod-screenshot.png" ]
-  # The watcher's summary validates the existing memory (a valid ELF core, not missing) and reports the absent
-  # screenshot as missing, so the run is not ok without the watcher's capture.
+  # The evidence summary (the watcher's WriteSummary alone) validates the existing memory (a valid ELF core, not missing)
+  # and reports the absent screenshot as missing, so the run is not ok without the watcher's own capture.
   WriteWatcherSummary
   [ "$status" -eq 1 ]; [ "$(jq -r .ok "$summary")" = false ]
   [ "$(jq -c '[.artifacts[] | select(.path == "vm-memory.elf") | [.type, .format]]' "$summary")" = '[["memory","elf"]]' ]
@@ -1128,7 +1135,7 @@ WriteElfMemoryFixture() {
   [ "$(grep -cE 'set-program virt-sh|bash -o pipefail|test -d |tar zc ' "$OC_LOG" || true)" -eq 0 ]
   [ -z "$(find "$EVIDENCE_ROOT/fixture-recovery-001" -name 'guest-fs--crash-info--*' -print -quit)" ]
   [ "$(grep -c '^-n fixture-ns delete pod/libguestfs-tools-fixture-rootdisk --ignore-not-found --timeout=60s --wait=true$' "$OC_LOG")" -eq 1 ]
-  # The watcher's summary fails the run: the extraction archive is missing.
+  # The evidence summary (the watcher's WriteSummary alone) fails the run: the extraction archive is missing.
   WriteWatcherSummary
   [ "$status" -eq 1 ]; [ "$(jq -r .ok "$summary")" = false ]
   jq -e '.missingRequiredArtifactTypes | index("archive") != null' "$summary"
