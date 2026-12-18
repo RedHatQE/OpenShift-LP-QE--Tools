@@ -692,6 +692,7 @@ The `.evtx` files are extracted from the stopped VM's NTFS disk into `guest-fs--
 ```
 Stop VM (virtctl stop)
     ↓
+Run directory still the one preflight approved (outputDirIdentity), checked by the watcher and the extractor
 Reject a pre-existing libguestfs-tools-<pvc> Pod (never adopted or deleted)
 virtctl guestfs --vm <vm> --image <image> <pvc> as a coprocess with owned stdin
 oc wait --for=create (60s), then --for=condition=Ready (180s)
@@ -829,7 +830,7 @@ The pipeline attempts to write the following artifacts under a timestamped direc
 | `evidence-summary.json` | ~3 KB | End | Final pipeline verdict — `ok: true/false`, artifact inventory, stage errors |
 | `watcher.log` | 500 KB–1 MB | Throughout | Full timestamped execution trace |
 
-NTFS partitions are discovered dynamically. The extractor consumes only `--metadata METADATA.json`; `outputDir` comes from that file. Its final summary validator remains commented out pending the Python refactor: no fresh `extraction-summary.json` is produced, and exit zero does not prove that an archive was written. An archive it writes holds the complete set of one partition and passed the read-only archive check before it replaced the final file; a failed or rejected archive never replaces an existing one. The watcher summary (`natural-rhov`) validates the archive directly; archive-only output is the expected shape and loose EVTX files are not required.
+NTFS partitions are discovered dynamically. The extractor consumes only `--metadata METADATA.json`; `outputDir` comes from that file, and the directory must still be the run directory preflight approved (`outputDirIdentity`, its device and inode numbers; see the host README). Its final summary validator remains commented out pending the Python refactor: no fresh `extraction-summary.json` is produced, and exit zero does not prove that an archive was written. An archive it writes holds the complete set of one partition and passed the read-only archive check before it replaced the final file; a failed or rejected archive never replaces an existing one. The watcher summary (`natural-rhov`) validates the archive directly; archive-only output is the expected shape and loose EVTX files are not required.
 
 ---
 

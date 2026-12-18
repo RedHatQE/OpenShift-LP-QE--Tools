@@ -140,14 +140,18 @@ EOF
 # Mock offline extractor: with MOCK_EXTRACT_TERM=ignore it ignores TERM from its start, so only a KILL stops it. It records its
 # arguments, sleeps MOCK_EXTRACT_SLEEP seconds, writes the dummy archive MOCK_EXTRACT_ARCHIVE names into the run directory with
 # `tar zc -C <dir> ./` as the real extractor does (complete: a page file copy and both EVTX logs; partial: no System.evtx;
-# corrupt: not a gzip stream; two: two archives; none), reports its exit status on STDERR and exits with MOCK_EXTRACT_STATUS.
-# The guestfs image it got (BSOD_DET__GUEST_FS__CTR_IMG) goes to MOCK_DIR/extract-image, and the legacy image variables it
-# inherited to MOCK_DIR/extract-legacy.
+# corrupt: not a gzip stream; two: two archives; none), with MOCK_EXTRACT_REPLACE set replaces the run directory at its path by
+# an empty one (as when its mount went away or was replaced), reports its exit status on STDERR and exits with
+# MOCK_EXTRACT_STATUS.
+# The guestfs image it got (BSOD_DET__GUEST_FS__CTR_IMG) goes to MOCK_DIR/extract-image, the run directory identity it got
+# (BSOD_DET__EVIDENCE__RUN_DIR_ID) to MOCK_DIR/extract-run-dir-id, and the legacy image variables it inherited to
+# MOCK_DIR/extract-legacy.
 set -euo pipefail; shopt -s inherit_errexit
 [[ "${MOCK_EXTRACT_TERM:-}" != ignore ]] || trap '' TERM
 typeset tree="${MOCK_DIR}/extract-tree" archive="${MOCK_DIR}/out/guest-fs--crash-info--sda3.tgz"
 printf 'extract %s\n' "$*" >> "${MOCK_DIR}/calls"
 printf '%s\n' "${BSOD_DET__GUEST_FS__CTR_IMG-<unset>}" > "${MOCK_DIR}/extract-image"
+printf '%s\n' "${BSOD_DET__EVIDENCE__RUN_DIR_ID-<unset>}" > "${MOCK_DIR}/extract-run-dir-id"
 printf '%s %s\n' "${BSOD_DET__RECOVERY__IMAGE-<unset>}" "${BSOD_DET__GUESTFS__NTFS_IMAGE-<unset>}" > "${MOCK_DIR}/extract-legacy"
 sleep "${MOCK_EXTRACT_SLEEP:-0}"
 rm -rf "${tree}"; mkdir -p "${tree}/Windows/System32/winevt/Logs"
@@ -161,6 +165,7 @@ case "${MOCK_EXTRACT_ARCHIVE:-complete}" in
   (two) tar zc -C "${tree}/" ./ > "${archive}"; tar zc -C "${tree}/" ./ > "${archive%sda3.tgz}sda2.tgz";;
   (none) ;;
 esac
+[[ -z "${MOCK_EXTRACT_REPLACE:-}" ]] || { mv -T -- "${MOCK_DIR}/out" "${MOCK_DIR}/out.approved"; mkdir -m 0700 -- "${MOCK_DIR}/out"; }
 echo "mock extractor: exiting with status ${MOCK_EXTRACT_STATUS:?}" >&2
 exit "${MOCK_EXTRACT_STATUS}"
 EOF
@@ -290,7 +295,7 @@ EOF
 # Stand-in for preflight-rhov.sh run by a standalone watcher: records its arguments, the BSOD_DET__GUEST_FS__CTR_IMG it
 # inherited and any legacy image variable, then writes synthetic v2 metadata for --out and --run-id whose recoveryImage is
 # MOCK_RECORDED_IMAGE, else --guestfs-image, else that variable, else SYNTHETIC_IMAGE (as preflight resolves it, with its
-# default made synthetic).
+# default made synthetic), and whose outputDirIdentity is that of --out, as preflight records it.
 set -euo pipefail; shopt -s inherit_errexit
 typeset out='' metadata='' run='' image=''
 printf 'preflight-rhov.sh %s\n' "$*" >> "${MOCK_DIR}/calls"
@@ -307,8 +312,9 @@ while (($#)); do
   shift 2
 done
 image="${MOCK_RECORDED_IMAGE:-${image:-${BSOD_DET__GUEST_FS__CTR_IMG:-${SYNTHETIC_IMAGE}}}}"
-jq -n --arg outputDir "$(realpath -m "${out}")" --arg run "${run}" --arg image "${image}" '{schema: 2, runId: $run,
-  outputDir: $outputDir, namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic",
+jq -n --arg outputDir "$(realpath -m "${out}")" --arg run "${run}" --arg image "${image}" \
+  --arg dirId "$(stat -L -c '%d:%i' -- "${out}")" '{schema: 2, runId: $run,
+  outputDir: $outputDir, outputDirIdentity: $dirId, namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic",
   domain: "synthetic-ns_synthetic-vm", node: "synthetic-node", guestPvc: "synthetic-pvc", diskTarget: "vda",
   memoryDumpPvc: "synthetic-memdump-pvc", recoveryImage: $image, recoveryImageContract: "bash+guestfish-v2"}' > "${metadata}"
 EOF
@@ -364,6 +370,7 @@ runId=synthetic-run; outDir="${MOCK_DIR}/out"; metadataFile="${outDir}/recovery-
 runDir="${MOCK_DIR}/rundir"; mkdir -p "${runDir}"
 stageErrors="${outDir}/stage-errors.jsonl"; pipelineLog="${outDir}/watcher.log"
 mkdir -p "${outDir}"; : > "${stageErrors}"; : > "${pipelineLog}"
+metaArr[outputDirIdentity]="$(stat -L -c '%d:%i' -- "${outDir}")"
 : > "${MOCK_DIR}/calls"; : > "${MOCK_DIR}/clock"; : > "${MOCK_DIR}/timeout-calls"
 # Stand-ins for the evidence capture and dump monitor that precede the stop (not under test here), recorded in MOCK_DIR/calls.
 function CaptureCrashEvidence () { printf 'CaptureCrashEvidence %s\n' "$*" >> "${MOCK_DIR}/calls"; true; }
@@ -390,7 +397,7 @@ RunResponse() {
   typeset extractStatus="${1:?}"; (($#)) && shift
   typeset -a envArr=(MOCK_EXTRACT_STATUS="${extractStatus}" MOCK_EXTRACT_ARCHIVE="${extractArchive:-complete}"
     MOCK_EXTRACT_SLEEP="${extractSleep:-0}" MOCK_EXTRACT_TERM="${extractTerm:-}" MOCK_STOP_SECONDS="${stopSeconds:-0}"
-    MOCK_EXTRACT_SECONDS="${extractSeconds:-0}" WATCHER_BASE_FUNCTIONS="${WATCHER_FUNCTIONS}"
+    MOCK_EXTRACT_SECONDS="${extractSeconds:-0}" MOCK_EXTRACT_REPLACE="${extractReplace:-}" WATCHER_BASE_FUNCTIONS="${WATCHER_FUNCTIONS}"
     WATCHER_FUNCTIONS="${BATS_TMPDIR}/response-functions.sh")
   [[ -z "${recoveryTimeout:-}" ]] || envArr+=(BSOD_DET__TIMEOUT__RECOVERY="${recoveryTimeout}")
   [[ -z "${realClock:-}" ]] || envArr+=(MOCK_REAL_CLOCK=1)
@@ -524,8 +531,9 @@ MakeWatcherCopy() {
 }
 
 # RunArm DIR PING_STATUS [VAR=VALUE...]: runs DIR/bsod-watcher.sh on synthetic preflight metadata with the arming mocks first on
-# PATH, no inherited BSOD_DET__ setting besides the given ones, and the bridge stand-in exiting with PING_STATUS. metaImage and
-# metaContract replace the metadata's recoveryImage (default SYNTHETIC_IMAGE) and recoveryImageContract (bash+guestfish-v2),
+# PATH, no inherited BSOD_DET__ setting besides the given ones, and the bridge stand-in exiting with PING_STATUS. The run
+# directory exists, empty, as preflight leaves it. metaImage, metaContract and metaDirId replace the metadata's recoveryImage
+# (default SYNTHETIC_IMAGE), recoveryImageContract (bash+guestfish-v2) and outputDirIdentity (default: the run directory's),
 # and metaDrop names a field to leave out; armArgArr holds extra watcher arguments. A passing ping
 # is followed by the event watch, which the mock ends at once, so the watcher always stops before it arms. Its output is printed
 # so that a failing test shows it.
@@ -535,8 +543,10 @@ RunArm() {
   typeset outDir="${BATS_TMPDIR}/evidence/synthetic-run"
   rm -rf "${MOCK_DIR}/calls" "${MOCK_DIR}/timeout-calls" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/bridge-env" \
     "${MOCK_DIR}/event-watch-pid" "${outDir}"
+  mkdir -p -m 0700 "${outDir}"
   jq -n --arg outputDir "$(realpath -m "${outDir}")" --arg image "${metaImage-${SYNTHETIC_IMAGE}}" \
-    --arg contract "${metaContract:-bash+guestfish-v2}" '{schema: 2, runId: "synthetic-run", outputDir: $outputDir,
+    --arg contract "${metaContract:-bash+guestfish-v2}" --arg dirId "${metaDirId-$(stat -L -c '%d:%i' -- "${outDir}")}" \
+    '{schema: 2, runId: "synthetic-run", outputDir: $outputDir, outputDirIdentity: $dirId,
     namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic", domain: "synthetic-ns_synthetic-vm",
     node: "synthetic-node", guestPvc: "synthetic-pvc", diskTarget: "vda", memoryDumpPvc: "synthetic-memdump-pvc",
     recoveryImage: $image, recoveryImageContract: $contract} | del(.[$ARGS.positional[]])' \
@@ -666,6 +676,52 @@ AssertBridgePing() {
   printf '%s\n' "${output}"
   [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
   [ "$(<"${MOCK_DIR}/extract-image")" = "${SYNTHETIC_IMAGE}" ]
+}
+
+@test 'watcher recovery: the extractor gets the verified run directory identity, and a replaced run directory gets no extraction' {
+  typeset approvedId='' message=''
+  # The identity PrepareRun verified (set by the driver from the run directory it creates) reaches the extractor.
+  RunResponse 0 StopVMAndRecover
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(<"${MOCK_DIR}/extract-run-dir-id")" = "$(stat -L -c '%d:%i' -- "${MOCK_DIR}/out")" ]
+  # The run directory replaced at its path before the stop (as when its mount went away or was replaced): the VM is still
+  #   stopped, but the extractor never runs, and the watcher exits 1 without a stage error, the summary or the extraction
+  #   line in the directory now at that path; the approved directory keeps what it held.
+  rm -rf "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/extract-run-dir-id" "${MOCK_DIR}/out.approved"
+  function ReplaceThenRecover () {
+      mv -T -- "${outDir}" "${outDir}.approved"; mkdir -m 0700 -- "${outDir}"; StopVMAndRecover
+  }
+  export -f ReplaceThenRecover
+  run env MOCK_EXTRACT_STATUS=0 MOCK_EXTRACT_ARCHIVE=complete MOCK_EXTRACT_SLEEP=0 bash "${driver}" recovery ReplaceThenRecover
+  printf '%s\n' "${output}"
+  approvedId="$(stat -L -c '%d:%i' -- "${MOCK_DIR}/out.approved")"
+  message="bsod-watcher: ERROR: run directory ${MOCK_DIR}/out is not the directory preflight approved before the offline"
+  message+=" extraction (identity $(stat -L -c '%d:%i' -- "${MOCK_DIR}/out"), approved ${approvedId}): the extraction does"
+  message+=' not run and the watcher writes nothing more there'
+  grep -qxF -- "${message}" <<<"${output}"
+  grep -q '^status=1 ' "${MOCK_DIR}/result"; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(head -n 1 "${MOCK_DIR}/calls")" = 'virtctl stop synthetic-vm -n synthetic-ns' ]
+  [ "$(grep -c -e '^extract ' -e ' reliability\.py ' "${MOCK_DIR}/calls")" -eq 0 ]; [ ! -e "${MOCK_DIR}/extract-run-dir-id" ]
+  [ ! -e "${MOCK_DIR}/out/stage-errors.jsonl" ]; [ ! -e "${MOCK_DIR}/out/evidence-summary.json" ]
+  if grep -q 'starting the offline extraction' "${MOCK_DIR}/out/watcher.log" 2>/dev/null; then false; fi
+  [ -d "${MOCK_DIR}/out" ]; [ -z "$(ls -A "${MOCK_DIR}/out" | grep -v '^watcher\.log$')" ]
+  [ -e "${MOCK_DIR}/out.approved/stage-errors.jsonl" ]; [ ! -s "${MOCK_DIR}/out.approved/stage-errors.jsonl" ]
+}
+
+@test 'watcher recovery: a run directory replaced during the extraction gets neither the archive check nor the summary' {
+  typeset message=''
+  rm -rf "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/out.approved"
+  # The mock extractor writes a complete archive into the approved directory, then the path reaches an empty one.
+  extractReplace=1 RunResponse 0 StopVMAndRecover
+  message="bsod-watcher: ERROR: run directory ${MOCK_DIR}/out is not the directory preflight approved after the offline"
+  message+=" extraction (identity $(stat -L -c '%d:%i' -- "${MOCK_DIR}/out"), approved"
+  message+=" $(stat -L -c '%d:%i' -- "${MOCK_DIR}/out.approved")): its result (status 0) is neither checked nor recorded there"
+  grep -qxF -- "${message}" <<<"${output}"
+  grep -q '^status=1 ' "${MOCK_DIR}/result"; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(grep -c '^extract ' "${MOCK_DIR}/calls")" -eq 1 ]
+  [ "$(grep -c ' reliability\.py ' "${MOCK_DIR}/calls")" -eq 0 ]
+  [ -d "${MOCK_DIR}/out" ]; [ -z "$(ls -A "${MOCK_DIR}/out")" ]
+  [ -f "${MOCK_DIR}/out.approved/guest-fs--crash-info--sda3.tgz" ]
 }
 
 @test 'watcher recovery: accepted legacy image settings are dropped at startup, so the extractor sees only the recorded image' {
@@ -968,20 +1024,20 @@ AssertRecoveryFailed() {
     esac
     [ "${status}" -eq 1 ]
     grep -qF "bsod-watcher: ERROR: ${message}" <<<"${output}"
-    # Stopped while reading the run: no ping, event watch or other mocked call, no run file written, and the metadata is
-    #   left as it was.
-    [ ! -e "${MOCK_DIR}/calls" ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -e "${outDir}" ]
+    # Stopped while reading the run: no ping, event watch or other mocked call, no run file written in the run directory
+    #   preflight left, and the metadata is left as it was.
+    [ ! -e "${MOCK_DIR}/calls" ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ -d "${outDir}" ]; [ -z "$(ls -A "${outDir}")" ]
   done
   # Refused v1 or contract-less metadata is neither upgraded nor completed in place: the same contract (or none), the same
   #   image and nothing else.
   metaContract=bash+guestfish-v1 RunArm "${dir}" 0
   [ "${status}" -eq 1 ]
   [ "$(jq -c '[.recoveryImageContract, .recoveryImage, length]' "${BATS_TMPDIR}/metadata.json")" = \
-    "$(jq -nc --arg image "${SYNTHETIC_IMAGE}" '["bash+guestfish-v1", $image, 13]')" ]
+    "$(jq -nc --arg image "${SYNTHETIC_IMAGE}" '["bash+guestfish-v1", $image, 14]')" ]
   metaDrop=recoveryImageContract RunArm "${dir}" 0
   [ "${status}" -eq 1 ]
   [ "$(jq -c '[.recoveryImageContract, .recoveryImage, length]' "${BATS_TMPDIR}/metadata.json")" = \
-    "$(jq -nc --arg image "${SYNTHETIC_IMAGE}" '[null, $image, 12]')" ]
+    "$(jq -nc --arg image "${SYNTHETIC_IMAGE}" '[null, $image, 13]')" ]
   # The given image once, or a legacy setting next to the same given image (with a warning), is accepted: the watcher goes
   #   on to ping and the event watch. An empty legacy setting counts as unset.
   for item in "BSOD_DET__GUEST_FS__CTR_IMG=${SYNTHETIC_IMAGE}" "--guestfs-image=${SYNTHETIC_IMAGE}" \
@@ -1004,6 +1060,42 @@ AssertRecoveryFailed() {
     fi
   done
   armArgArr=()
+}
+
+@test 'watcher arming: metadata without the approved run directory identity, or for another directory, stops the watcher first' {
+  typeset dir="${BATS_TMPDIR}/identity/src/scripts/host" outDir="${BATS_TMPDIR}/evidence/synthetic-run" item='' message=''
+  typeset realOut=''
+  MakeWatcherCopy "${dir}" bridge
+  # <metaDrop=field or metaDirId=value>|<error after "bsod-watcher: ERROR: "> (RUN_DIR_ID stands for the run directory's)
+  typeset -a caseArr=(
+    "metaDrop=outputDirIdentity|missing or invalid \`.outputDirIdentity\` in preflight metadata ${BATS_TMPDIR}/metadata.json: it was not written by a preflight that records the identity of the run directory it approved, so it cannot arm this run; start a fresh run, whose preflight-rhov.sh records it (bsod-runner.sh, or bsod-watcher.sh without --metadata)"
+    "metaDirId=|missing or invalid \`.outputDirIdentity\` in preflight metadata ${BATS_TMPDIR}/metadata.json"
+    'metaDirId=run-directory|preflight metadata .outputDirIdentity is not <device>:<inode>: run-directory'
+    'metaDirId=1:2|is not the directory preflight approved when the watcher read its metadata (identity RUN_DIR_ID, approved 1:2): nothing is written there and the watcher does not arm'
+  )
+  for item in "${caseArr[@]}"; do
+    echo "case: ${item%%|*}"
+    message="${item#*|}"; item="${item%%|*}"
+    armArgArr=()
+    case "${item}" in
+      (metaDrop=*) metaDrop="${item#*=}" RunArm "${dir}" 0;;
+      (metaDirId=*) metaDirId="${item#*=}" RunArm "${dir}" 0;;
+    esac
+    realOut="$(realpath -m "${outDir}")"
+    message="${message//RUN_DIR_ID/$(stat -L -c '%d:%i' -- "${outDir}")}"
+    [[ "${item}" != metaDirId=1:2 ]] || message="run directory ${realOut} ${message}"
+    [ "${status}" -eq 1 ]
+    grep -qF "bsod-watcher: ERROR: ${message}" <<<"${output}"
+    # Stopped while reading the run: no ping, event watch or other mocked call and no run file in the run directory.
+    [ ! -e "${MOCK_DIR}/calls" ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ -d "${outDir}" ]; [ -z "$(ls -A "${outDir}")" ]
+  done
+  # The metadata of a run directory that was moved away, with an empty directory now at its path, is refused likewise.
+  armArgArr=()
+  rm -rf "${BATS_TMPDIR}/approved-run"; mkdir -m 0700 "${BATS_TMPDIR}/approved-run"
+  metaDirId="$(stat -L -c '%d:%i' -- "${BATS_TMPDIR}/approved-run")" RunArm "${dir}" 0
+  [ "${status}" -eq 1 ]
+  grep -qF "is not the directory preflight approved when the watcher read its metadata (identity $(stat -L -c '%d:%i' -- "${outDir}"), approved $(stat -L -c '%d:%i' -- "${BATS_TMPDIR}/approved-run")): nothing is written there and the watcher does not arm" <<<"${output}"
+  [ ! -e "${MOCK_DIR}/calls" ]; [ -d "${outDir}" ]; [ -z "$(ls -A "${outDir}")" ]
 }
 
 @test 'watcher startup: legacy, unpinned or conflicting image settings stop a standalone watcher before preflight' {

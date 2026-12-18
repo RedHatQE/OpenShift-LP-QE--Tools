@@ -294,7 +294,7 @@ done
     Die 'BSOD_DET__GUEST_AGENT__BIN is not supported: every guest call uses bridge--host-guest.py; unset it'
 
 phase=tools
-for item in oc virtctl jq python3 sha256sum findmnt timeout realpath sync; do command -v "${item}" 1> /dev/null || Die "required local tool '${item}' is not installed"; done
+for item in oc virtctl jq python3 sha256sum findmnt timeout realpath stat sync; do command -v "${item}" 1> /dev/null || Die "required local tool '${item}' is not installed"; done
 
 phase=config
 for key in ns vm outDir metadataFile runId; do
@@ -406,6 +406,15 @@ cfgArr[outDir]="$(realpath -m "${cfgArr[outDir]}")"; cfgArr[metadataFile]="$(rea
 mkdir -p "${cfgArr[outDir]}"; chmod 0700 "${cfgArr[outDir]}"
 [[ -z "$(find "${cfgArr[outDir]}" -mindepth 1 -maxdepth 1 -print -quit)" ]] || Die "run output is not empty: ${cfgArr[outDir]}"
 typeset probe=''; probe="$(mktemp "${cfgArr[outDir]}/.write-probe.XXXXXX")"; printf 'durability-probe\n' > "${probe}"; sync "${probe}"; rm -f "${probe}"
+# The run directory this preflight approved, by identity rather than by path: its device and inode numbers, as `stat -L -c
+# %d:%i` reports them, recorded as outputDirIdentity. bsod-watcher.sh and the offline extractor write the extraction archive
+# only while the output directory is still this directory. It must be on the evidence filesystem validated above (the
+# device of the evidence root), not on another filesystem mounted at the run directory.
+typeset outDirIdentity='' evidenceDevice=''
+outDirIdentity="$(stat -L -c '%d:%i' -- "${cfgArr[outDir]}")" || Die "cannot read the identity of the run output: ${cfgArr[outDir]}"
+evidenceDevice="$(stat -L -c '%d' -- "${cfgArr[evidenceRoot]}")" || Die "cannot read the device of the evidence root: ${cfgArr[evidenceRoot]}"
+[[ "${outDirIdentity}" =~ ^[0-9]+:[0-9]+$ && "${outDirIdentity%%:*}" == "${evidenceDevice}" ]] ||
+    Die "run output ${cfgArr[outDir]} is not on the validated evidence filesystem (identity ${outDirIdentity}, evidence device ${evidenceDevice})"
 
 phase=vm
 temporaryDir="$(mktemp -d "${TMPDIR:-/tmp}/bsod-preflight.XXXXXX")"
@@ -556,14 +565,14 @@ phase=metadata
 # only the probed image; bsod-watcher.sh refuses it).
 metaArr+=([runId]="${cfgArr[runId]}" [outputDir]="${cfgArr[outDir]}" [namespace]="${cfgArr[ns]}" [vm]="${cfgArr[vm]}"
     [memoryDumpPvc]="${cfgArr[memoryPvc]}" [snapshotClass]="${cfgArr[snapClass]}" [recoveryImage]="${cfgArr[guestFsImage]}"
-    [mountKind]="${cfgArr[evidenceKind]}" [mountId]="${cfgArr[evidenceId]}")
+    [mountKind]="${cfgArr[evidenceKind]}" [mountId]="${cfgArr[evidenceId]}" [outputDirIdentity]="${outDirIdentity}")
 typeset -a metaArgArr=()
 for key in "${!metaArr[@]}"; do metaArgArr+=(--arg "${key}" "${metaArr[${key}]}"); done
 typeset armedEpoch=''; armedEpoch="$(date -u +%s)"
 typeset temporary="${cfgArr[metadataFile]}.tmp"
 jq -ne "${metaArgArr[@]}" --argjson armedEpoch "${armedEpoch}" --argjson inventory "${inventory}" \
   --argjson evidenceMount "${evidenceMount}" \
-  '$ARGS.named | {schema:2,runId,outputDir,namespace,vm,launcherPod,domain,node,
+  '$ARGS.named | {schema:2,runId,outputDir,outputDirIdentity,namespace,vm,launcherPod,domain,node,
     guestPvc,diskName,diskTarget,memoryDumpPvc,snapshotClass,storageClass,storageProvisioner,
     storageSize,volumeMode,recoveryImage,recoveryImageContract:"bash+guestfish-v2",
     armedEpoch,preCrashInventory:.inventory,

@@ -166,7 +166,7 @@ function ParseArgs () {
 }
 function ValidateTools () {
     typeset tool=''
-    for tool in oc virtctl jq python3 setsid timeout; do
+    for tool in oc virtctl jq python3 setsid stat timeout; do
         command -v "${tool}" >/dev/null || Die "required local tool '${tool}' is not installed"
     done
     [[ -r "${bridgeScript}" ]] || Die "required helper missing: ${bridgeScript} (the watcher reaches the guest only through it)"
@@ -227,8 +227,10 @@ function ReadMetadata () {
     # the watcher relies on must be non-empty single-line strings; .guestPvc (checked before recovery) is kept only if it is one;
     # .node is informational only and read as is. jq prints `ok`, one line per field and .guestPvc, the .node lines and `end`, or
     # why the metadata is invalid. Values are shaped as `$(jq -r ...)` returns them (NUL bytes dropped, trailing newlines removed).
-    # recoveryImageContract precedes recoveryImage, so metadata without a contract is reported as such (see the case below).
-    typeset -a keyArr=(runId outputDir namespace vm launcherPod domain diskTarget memoryDumpPvc recoveryImageContract recoveryImage)
+    # recoveryImageContract precedes recoveryImage, and both precede outputDirIdentity, so metadata without a contract is
+    # reported as such (see the case below).
+    typeset -a keyArr=(runId outputDir namespace vm launcherPod domain diskTarget memoryDumpPvc recoveryImageContract recoveryImage
+        outputDirIdentity)
     typeset -a lineArr=()
     typeset output='' key=''
     typeset -i i=0
@@ -249,6 +251,8 @@ function ReadMetadata () {
       ('documents '*) Die "preflight metadata ${metadataFile} must hold exactly one JSON document (found ${lineArr[0]#documents })";;
       ('field recoveryImageContract')
         Die "missing or invalid \`.recoveryImageContract\` in preflight metadata ${metadataFile}: it was not written by a preflight that records the guestfs image of the offline extraction (recoveryImageContract bash+guestfish-v2), so it cannot arm this run; ${freshRunHint}";;
+      ('field outputDirIdentity')
+        Die "missing or invalid \`.outputDirIdentity\` in preflight metadata ${metadataFile}: it was not written by a preflight that records the identity of the run directory it approved, so it cannot arm this run; start a fresh run, whose preflight-rhov.sh records it (bsod-runner.sh, or bsod-watcher.sh without --metadata)";;
       ('field '*) Die "missing or invalid \`.${lineArr[0]#field }\` in preflight metadata ${metadataFile}";;
       (*) Die "cannot read preflight metadata ${metadataFile} as JSON";;
     esac
@@ -292,6 +296,17 @@ function CheckRecordedImage () {
         Die "BSOD_DET__GUEST_FS__CTR_IMG ${BSOD_DET__GUEST_FS__CTR_IMG} differs from the guestfs image preflight probed: ${metaArr[recoveryImage]}; unset it, or run preflight with it"
     true
 }
+# CheckRunDirIdentity WHEN CONSEQUENCE: the run directory is still the one preflight approved: `stat -L` reports for outDir
+# the device and inode numbers preflight recorded as outputDirIdentity once it had validated the evidence filesystem and
+# created the directory, so a directory that the same path reaches after the mount went away or was replaced is refused
+# when its numbers differ. Otherwise Die, which writes nothing into that directory; WHEN and CONSEQUENCE complete the message.
+function CheckRunDirIdentity () {
+    typeset when="${1:?}" consequence="${2:?}" approvedId="${metaArr[outputDirIdentity]:-}" dirId=''
+    [[ "${approvedId}" =~ ^[0-9]+:[0-9]+$ ]] || Die "preflight metadata .outputDirIdentity is not <device>:<inode>: ${approvedId:-<none>}"
+    dirId="$(stat -L -c '%d:%i' -- "${outDir}")" || dirId=''
+    [[ "${dirId}" == "${approvedId}" ]] ||
+        Die "run directory ${outDir} is not the directory preflight approved ${when} (identity ${dirId:-<none>}, approved ${approvedId}): ${consequence}"
+}
 function PrepareRun () {
     if [[ -n "${cfgArr[metadata]}" ]]; then
         metadataFile="${cfgArr[metadata]}"; runId="${cfgArr[runId]}"
@@ -306,6 +321,8 @@ function PrepareRun () {
         CheckRecordedImage
     fi
     [[ "${metaArr[namespace]}" == "${cfgArr[ns]}" && "${metaArr[vm]}" == "${cfgArr[vm]}" ]] || Die 'metadata target does not match watcher target'
+    # The identity StopVMAndRecover checks again and hands to the extractor is verified here, before any run file is written.
+    CheckRunDirIdentity 'when the watcher read its metadata' 'nothing is written there and the watcher does not arm'
     # Target of bridge--host-guest.py. It derives the domain <ns>_<vm>, which is what preflight-rhov.sh records as .domain.
     export BSOD_DET__NS="${cfgArr[ns]}" BSOD_DET__VM__NAME="${cfgArr[vm]}" BSOD_DET__POD__NAME="${metaArr[launcherPod]}"
     mkdir -p "${outDir}"; chmod 0700 "${outDir}"
@@ -659,17 +676,26 @@ function StopVMAndRecover () {
         ((pause <= 0)) || sleep "${pause}"
     done
     ((SECONDS <= deadline)) || Fatal stop 'VM stop and recovery readiness confirmed only after the 120s deadline'
+    # The extraction writes only into the run directory preflight approved: checked again now, with the VM stopped, and
+    # refused without the extraction, a stage error or the summary, which would all be written to the directory now at that
+    # path. The extractor checks the identity verified in PrepareRun again before its first write and before it publishes
+    # the archive.
+    CheckRunDirIdentity 'before the offline extraction' 'the extraction does not run and the watcher writes nothing more there'
     Log "VM stopped, virt-launcher pod gone, guest PVC ${metaArr[guestPvc]} Bound; starting the offline extraction"
     [[ -x "${recoveryBin}" ]] || Fatal recovery "recovery script missing: ${recoveryBin}"
-    # The extractor runs `virtctl guestfs` with exactly the image preflight probed (checked in PrepareRun). The watcher adds
-    # it to the environment only now, after its last bridge call; the remaining steps ignore it.
+    # The extractor runs `virtctl guestfs` with exactly the image preflight probed (checked in PrepareRun), and writes only into
+    # the run directory whose identity PrepareRun verified. The watcher adds both to the environment only now, after its last
+    # bridge call; the remaining steps ignore them.
     export BSOD_DET__GUEST_FS__CTR_IMG="${metaArr[recoveryImage]}"
+    export BSOD_DET__EVIDENCE__RUN_DIR_ID="${metaArr[outputDirIdentity]}"
     # Bounded, so a hung extraction cannot hold the run. Its exit status alone proves nothing (it can return 0
     # without an archive, or with an empty or partial one), so only a complete archive written by this run counts.
     : > "${runDir}/extraction-start"
     started="${SECONDS}"
     RunTimed "${cfgArr[recoveryTimeout]}" "${recoveryBin}" --metadata "${metadataFile}" >>"${pipelineLog}" 2>&1 ||
         extractStatus=$?
+    # The result is recorded, and the archive checked, only in the approved run directory.
+    CheckRunDirIdentity 'after the offline extraction' "its result (status ${extractStatus}) is neither checked nor recorded there"
     if ((extractStatus)); then
         # A failure is recorded with its status and duration; the extractor's output is in watcher.log. Neither shows that
         # the deadline stopped it: RunTimed returns 124 (TERM) or 137 (KILL, 5s later) at the deadline, but the extractor

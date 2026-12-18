@@ -24,7 +24,7 @@ done
 }
 
 typeset tool=''
-for tool in oc jq virtctl python3 timeout; do
+for tool in oc jq virtctl python3 timeout stat; do
     command -v "${tool}" 1> /dev/null || {
         : "Required tool missing: ${tool}"
         false
@@ -122,16 +122,47 @@ else
     ctrImgCheck='the metadata records no image preflight validated for the extraction'
 fi
 : "Guestfs image: ${ctrImg} (from ${ctrImgFrom}; ${ctrImgCheck})"
+# The run directory preflight approved, by identity rather than by path: the device and inode numbers (`stat -L -c %d:%i`)
+# that preflight recorded as .outputDirIdentity once it had validated the evidence filesystem and created the directory.
+# bsod-watcher.sh verifies them when it reads the metadata and passes them as BSOD_DET__EVIDENCE__RUN_DIR_ID, which must then
+# be the same; run on its own, the extractor checks the metadata's record itself. The output directory must be that
+# directory (also through an alias) before the first write, when the temporary archive is opened, before it is checked and
+# before it is published or rejected, so no archive byte goes to another directory that the same path reaches after the
+# approved mount went away or was replaced (one with other device and inode numbers). Metadata without the identity is
+# refused: it cannot show which directory preflight approved.
+typeset approvedDirId='' givenDirId="${BSOD_DET__EVIDENCE__RUN_DIR_ID:-}"
+approvedDirId="$(jq -r '.outputDirIdentity | strings' "${metadataFile}")"
+[[ "${approvedDirId}" =~ ^[0-9]+:[0-9]+$ ]] || {
+    : "Metadata must record the identity of the run directory preflight approved (.outputDirIdentity, <device>:<inode>): ${approvedDirId:-<none>}; without it the extractor cannot tell which directory may receive the archive"
+    false
+}
+[ -z "${givenDirId}" ] || [ "${givenDirId}" = "${approvedDirId}" ] || {
+    : "BSOD_DET__EVIDENCE__RUN_DIR_ID ${givenDirId} (the run directory bsod-watcher.sh verified) differs from the metadata .outputDirIdentity ${approvedDirId}; unset it to extract on its own."
+    false
+}
 # The read-only archive check that bsod-watcher.sh also applies; an archive replaces the final one only if it passes.
 typeset archiveCheck="${scrDir}/reliability.py"
 [ -r "${archiveCheck}" ] || {
     : "Missing the read-only archive check: ${archiveCheck}"
     false
 }
-mkdir -p "${outDir}" || {
-    : "Cannot create output directory: ${outDir}"
-    false
+
+# CheckRunDir DIR APPROVED_ID: DIR is the run directory preflight approved, `stat -L` reporting APPROVED_ID for it; otherwise
+# it says so and returns 1. A missing directory is refused rather than created: a new directory is never the approved one.
+function CheckRunDir () {
+    typeset dir="${1:?}"; (($#)) && shift
+    typeset approvedId="${1:?}"; (($#)) && shift
+    typeset dirId=''
+
+    dirId="$(stat -L -c '%d:%i' -- "${dir}")" || dirId=''
+    [ "${dirId}" = "${approvedId}" ] || {
+        : "Output directory ${dir} is not the run directory preflight approved (identity ${dirId:-<none>}, approved ${approvedId}); nothing is written there."
+        return 1
+    }
+
+    true
 }
+CheckRunDir "${outDir}" "${approvedDirId}"
 
 function FindNTFS () {
     typeset podName="${1:?}"; (($#)) && shift
@@ -257,7 +288,7 @@ typeset -A fileArr=(
     [/Windows/System32/winevt/Logs/Application.evtx]=''
 )
 typeset ntfsPart='' checkResult=''
-typeset -i copiedCount=0 archiveStatus=0 checkStatus=0 renameStatus=0
+typeset -i copiedCount=0 archiveStatus=0 checkStatus=0 renameStatus=0 archiveFd=0
 # A failed discovery, or one that lists no NTFS partition, stops the extractor here with that status; the EXIT cleanup
 # deletes the helper. The guest disk is only read, so the extraction can be run again.
 ntfsList="$(FindNTFS "${hlprPod}" "${helperPodCtr}")"
@@ -330,18 +361,36 @@ while IFS= read -r ntfsPart; do
     # replaces it only once the read-only archive check accepts it: a failed or rejected archive never replaces or
     # truncates an existing one. The temporary name does not match guest-fs--crash-info--*.tgz. archiveTmp names it only
     # until it is renamed or removed, so the EXIT cleanup removes nothing else.
+    CheckRunDir "${outDir}" "${approvedDirId}"
     archiveTmp="$(mktemp "${outDir}/.guest-fs--crash-info--${ntfsPart##*/}.tgz.XXXXXX")"
+    # The archive is written through a descriptor opened before the first byte, to a file on the approved filesystem, in the
+    # directory checked again once the file was open: it stays bound to that file whatever the path reaches afterwards.
+    exec {archiveFd}> "${archiveTmp}"
+    { [ "$(stat -L -c '%d' -- "/dev/fd/${archiveFd}")" = "${approvedDirId%%:*}" ] &&
+        CheckRunDir "${outDir}" "${approvedDirId}"; } || {
+        exec {archiveFd}>&-
+        rm -f -- "${archiveTmp}"; archiveTmp=''
+        : "The temporary archive of ${ntfsPart} is not on the run directory preflight approved; nothing was written to it and no archive was replaced."
+        exit 1
+    }
     archiveStatus=0
     oc -n "${ns}" exec "Pod/${hlprPod}" \
         -c "${helperPodCtr}" \
         -- \
         tar zc -C "${podTmp}/" ./ \
-        1> "${archiveTmp}" ||
+        1>&"${archiveFd}" ||
     archiveStatus=$?
+    exec {archiveFd}>&-
     ((! archiveStatus)) || {
         rm -f -- "${archiveTmp}"; archiveTmp=''
         : "The archive of ${ntfsPart} failed with status ${archiveStatus}; no archive was replaced."
         exit "${archiveStatus}"
+    }
+    # The check and the rename find the archive by path, so the directory is checked again first.
+    CheckRunDir "${outDir}" "${approvedDirId}" || {
+        rm -f -- "${archiveTmp}"; archiveTmp=''
+        : "The archive of ${ntfsPart} is not checked, its run directory is no longer the approved one; no archive was replaced."
+        exit 1
     }
     # --foreground keeps the check in this process group, so an interrupt or the watcher's TERM also reaches it.
     checkStatus=0
@@ -351,6 +400,13 @@ while IFS= read -r ntfsPart; do
     )" ||
     checkStatus=$?
     printf '%s\n' "${checkResult}" 1>&2
+    # Whatever the verdict, it counts only for the file in the run directory preflight approved: checked again before the
+    # archive is published or rejected, so a directory replaced during the check stops the extractor.
+    CheckRunDir "${outDir}" "${approvedDirId}" || {
+        rm -f -- "${archiveTmp}"; archiveTmp=''
+        : "The archive of ${ntfsPart} is neither published nor rejected, its run directory is no longer the approved one; no archive was replaced."
+        exit 1
+    }
     ((checkStatus)) || {
         renameStatus=0
         mv -fT -- "${archiveTmp}" "${outDir}/guest-fs--crash-info--${ntfsPart##*/}.tgz" || renameStatus=$?

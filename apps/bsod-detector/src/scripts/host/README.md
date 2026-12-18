@@ -59,6 +59,16 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
   upgrades nor completes it and asks for a fresh run (`bsod-runner.sh`, or the watcher without `--metadata`).
   The watcher adds the image to the environment only right before the extractor call, after its last bridge call (an
   image the operator exported is inherited as usual, and the bridge reads only its target variables).
+- The run directory is checked by identity, not only by path: preflight records `outputDirIdentity`, the device and inode
+  numbers of the run directory it approved on the validated evidence filesystem. Metadata without it cannot arm a run
+  (start a fresh run). `stat -L` of the run directory must report that identity right after the watcher reads the
+  metadata (before any run file), again with the VM stopped before the extraction, and once the extraction returns. A
+  mismatch, as when the evidence mount went away or was replaced and the same path now reaches other storage, stops the
+  watcher with an error on stderr and status 1, without a stage error, the summary or anything else written into the
+  directory now at that path from then on; before the extraction, the extractor does not run (the VM is already
+  stopped and is not restarted). The watcher passes the identity it verified to the extractor as
+  `BSOD_DET__EVIDENCE__RUN_DIR_ID`, next to the image. The crash-time captures before the VM stop (domain XML,
+  screenshot, memory dump, host signals) are not checked this way.
 - The extraction is bounded by `BSOD_DET__TIMEOUT__RECOVERY` (default 3600 s). A failed or timed-out extraction, or one
   that returns success without exactly one new `guest-fs--crash-info--<partition>.tgz` that passes the read-only archive
   check (`reliability.py validate-artifact --type archive`), is recorded as a `recovery` stage error, so the summary and
@@ -146,7 +156,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `args`, `tools`, `config` | Known flags (unknown ones and a non-empty `BSOD_DET__GUEST_AGENT__BIN` are refused); required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; guestfs image digest pin and one image only; legacy image settings (see Legacy image settings); `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
 | `local-inputs` | Watcher helpers in this directory (see Prerequisites); input discovery (above), including `guestfs-image.json` when no image is given; `virtctl memory-dump` support | None |
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs` and is not the root filesystem (its mount target is not `/`), is a network filesystem for kind `network`, and has at least the free-space floor available | None |
-| `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
+| `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable, and on the evidence directory's device (the validated filesystem, not another one mounted at `RUN_DIR`) | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file, and keeps its identity (`stat -L -c %d:%i`, device and inode) for the metadata |
 | `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
 | `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; the memory-dump PVC's access modes do not include `ReadOnlyMany` (KubeVirt refuses a memory dump to such a claim; access modes that are not a list of names fail too); its reported capacity (`.status.capacity.storage`, existing or newly created) is at least 1.5 × the running VMI's memory (`.spec.domain.resources.requests.memory`, else `.spec.domain.memory.guest`; a VMI with neither fails; the VM template is not read for it), read as an exact Kubernetes quantity; a missing, unreadable or smaller capacity fails (nothing is resized, replaced or deleted); snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump 1.5 × the running VMI's memory, rounded up) and waits up to 120 s for it to bind |
 | `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then `get`, `create` and `delete` on `virtualmachineexports.export.kubevirt.io` (see VirtualMachineExport permissions), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
@@ -243,7 +253,9 @@ execution-policy override, so a guest policy that blocks the validator stops the
 by `guest crash-setting validation failed (passive run: the guest execution policy applies, nothing is bypassed; a refusal shows above)`,
 and it is not retried. That suffix is added to every failed validation, so the cause is the preceding output.
 
-**Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `namespace`, `vm`, `launcherPod`, `domain`, `node`,
+**Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `outputDirIdentity` (the run directory's device and inode
+numbers, `<device>:<inode>` as `stat -L -c %d:%i` reports them; the watcher and the extractor write the extraction archive
+only while the output directory still has them), `namespace`, `vm`, `launcherPod`, `domain`, `node`,
 `guestPvc`, `diskName`, `diskTarget`, `memoryDumpPvc`, `snapshotClass`, `storageClass`, `storageProvisioner`, `storageSize`,
 `volumeMode`, `recoveryImage` (the guestfs image), `recoveryImageContract` (`bash+guestfish-v2`; `v1` metadata recorded only
 a probed image, so `bsod-watcher.sh` refuses it for arming and the extractor never uses its `recoveryImage`), `armedEpoch`,
@@ -297,13 +309,38 @@ that preflight would have made.
 Run it as an executable, as the watcher does; it is not a sourceable shell library.
 The output directory comes only from metadata `.outputDir`; there is no extractor `--out` option (watcher and preflight keep theirs).
 The extractor preserves the provided path spelling and accepts existing directory aliases and arbitrary directory names.
+The directory must exist and be the run directory preflight approved (see Run directory identity below); a missing output
+directory is not created.
 Metadata `.runId` is read independently of the output directory name. Existing extraction artifacts do not trigger a stale-output rejection.
-The extractor needs only `runId`, `outputDir`, `namespace`, `vm` and `guestPvc` metadata fields; it reads
+The extractor needs only `runId`, `outputDir`, `outputDirIdentity`, `namespace`, `vm` and `guestPvc` metadata fields; it reads
 `recoveryImageContract` and `recoveryImage`, when present, only to compare the selected image with the recorded one.
 JSON/parser/checksum generation is removed. Existing outputs are not parsed, validated or rewritten; the parser placeholder comment does not perform conversion.
-It does not revalidate evidence-mount identity or preflight-only storage fields; of the image fields it only compares its
-selection with a `bash+guestfish-v2` `recoveryImage` (above).
-Preflight's persistent-storage validation is unchanged; extraction no longer checks whether that mount changed afterwards.
+It does not revalidate preflight-only storage fields (the `evidenceMount` record, storage class or size); of the image
+fields it only compares its selection with a `bash+guestfish-v2` `recoveryImage` (above).
+
+**Run directory identity**: preflight records the identity of the run directory it approved (`outputDirIdentity`, device
+and inode numbers). The extractor requires it as `<device>:<inode>` in the metadata; a non-empty
+`BSOD_DET__EVIDENCE__RUN_DIR_ID` (the watcher sets it to the identity it verified) must equal it. Otherwise it stops
+before any file or cluster change. `stat -L` of the output directory (also through an alias) must report that identity
+before the helper starts, again right before the temporary archive is created, once the temporary archive is open (the
+open file must also be on the approved device), once the archive is written (before the read-only check) and once the
+check returns (before the archive is renamed into place or rejected). The archive is written through that open
+descriptor, so its bytes stay in the file checked then. A mismatch stops the extractor with status 1 and publishes no
+archive; at the start, before any cluster call. No archive byte goes to a directory with other device and inode numbers
+that the path reaches instead of the approved one; an empty temporary file opened there is removed. A run directory
+replaced while the archive was written or checked can keep this run's hidden temporary file in the approved directory,
+which the path no longer reaches.
+
+Limits: the identity is a pair of numbers seen by this host. A remount that gives the same storage another device number
+is refused too. Another filesystem that reuses the same device number and has a directory with the same inode number at
+that path (a restored copy of the same export, for example) is not told apart. The rename is GNU `mv`, which copies if
+the two paths reach different filesystems within the one `rename` call. The extractor's trace and the watcher's own log
+lines still reach `watcher.log` by path.
+
+Compatibility: run on its own, the extractor needs metadata from a preflight that records `outputDirIdentity`; older or
+hand-written metadata without it is refused, and a missing output directory is no longer created. After a refusal,
+restore the original mount (the same filesystem, so the same device number) and run the extractor again; starting the
+stopped VM again for a new preflight can let Windows reuse the page file that holds the crash data.
 Extraction inherits stdout/stderr (captured in `watcher.log` when called by the watcher); it creates no `extraction.log` or stage-error entries. The final summary invocation is commented out pending the Python refactor; pre-existing summary and stage-error files are not revalidated or modified.
 `trap 'Cleanup "$?" "${guestfsPid}" "${guestfsStdIn}" "${hlprPod}" "${archiveTmp}"' EXIT` is the only cleanup; no custom
 INT/TERM trap is added. Cleanup first removes this run's temporary archive (`archiveTmp`, set only while that file
@@ -319,7 +356,9 @@ is 0, cleanup takes the clean-exit order and the reap lasts until virtctl exits 
 upstream's 500s Pending limit).
 
 **Responsibilities**:
-- Validate output path and preflight metadata integrity
+- Validate preflight metadata integrity, and that the output directory is the run directory preflight approved
+  (`outputDirIdentity`) before any write, before the temporary archive is created and written, before it is checked and
+  before it is published or rejected
 - Require the metadata target VM's printable status to be **Stopped**: `oc get vm` and the jq check run as one pipeline under `pipefail`, so a failed read stops the extractor before the helper starts, even when it printed a Stopped VM first (with the read's status, or jq's when the check fails too); the VM JSON goes only to jq, not to the trace. Empty/malformed responses and non-Stopped statuses block extraction too; no VMI absence or namespace-wide PVC scan is performed. This point-in-time status check is not an exclusive PVC lock.
 - Reject a pre-existing `libguestfs-tools-<pvc>` Pod with one `oc get` before starting virtctl; it is never adopted or
   deleted.
@@ -368,6 +407,7 @@ guest-fs--crash-info--<partition>.tgz  (archive members: MEMORY.DMP, Windows/Sys
 |---|---|
 | `BSOD_DET__GUEST_FS__CTR_IMG` | Digest-pinned `virtctl guestfs` image (set by `bsod-watcher.sh` to the recorded image) when `--guestfs-image` is not given; unset or empty uses the pinned default of `src/data/guestfs-image.json`. Either must equal the image `bash+guestfish-v2` metadata recorded |
 | `BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__GUESTFS__NTFS_IMAGE` | Deprecated, never select an image: accepted only next to the same `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG`, otherwise refused (see Legacy image settings) |
+| `BSOD_DET__EVIDENCE__RUN_DIR_ID` | Set by `bsod-watcher.sh` to the run directory identity it verified (`<device>:<inode>`); when non-empty, it must equal the metadata's `outputDirIdentity`. Unset or empty, the extractor checks the output directory against the metadata's record alone |
 
 ---
 
@@ -519,18 +559,19 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 | Function | Purpose |
 |----------|---------|
 | `FindNTFS()` | Read filesystem discovery from the required helper pod/container |
+| `CheckRunDir()` | Return 1, saying why, unless `stat -L` reports the approved identity for the given output directory |
 | `Cleanup()` | EXIT-only: remove this run's temporary archive, close virtctl stdin, reap it, delete `hlprPod` if virtctl ran when cleanup began |
 
 #### Extraction Flow
 
 1. Select the guestfs image (`--guestfs-image`, else `BSOD_DET__GUEST_FS__CTR_IMG`, else the pinned default; legacy variables
    checked), read the five required metadata fields, check the selection against a `bash+guestfish-v2` recorded image, name
-   the image, and create the shared output directory.
+   the image, read the run directory identity and require the output directory to be that directory (it is not created).
 2. Read the target VM and require its printableStatus Stopped in one `pipefail` pipeline (a failed read stops the
    extractor).
 3. Reject a pre-existing helper, start the `virtctl guestfs` coprocess, then wait for its Pod to exist and be Ready.
 4. Discover the NTFS partitions in a checked assignment (a failed discovery, or none listed, stops the extractor with
-   that status). Probe each NTFS partition and copy the requested files independently into that partition's own helper directory. Archive only a complete set, into a private temporary file, and rename it over `guest-fs--crash-info--<partition>.tgz` only if the read-only archive check accepts it; otherwise try the next partition.
+   that status). Probe each NTFS partition and copy the requested files independently into that partition's own helper directory. Archive only a complete set, into a private temporary file, and rename it over `guest-fs--crash-info--<partition>.tgz` only if the read-only archive check accepts it; otherwise try the next partition. The output directory's identity is checked again before the temporary file is created, once it is open, before the check and once the check returns.
 5. Leave only `# Python Code to parse MEMORY.DMP` as a placeholder; no parser, JSON or checksum generation is performed.
 6. Skip the commented final summary validator; the EXIT trap runs the cleanup once, only when Bash executes it (not after a SIGKILL, including the watcher's `--kill-after`, or the rare TERM that ends Bash without its EXIT trap). Native errors remain visible, but zero does not prove that an archive was written.
 

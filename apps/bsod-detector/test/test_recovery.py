@@ -26,18 +26,26 @@ dfltImg = 'quay.io/kubevirt/libguestfs-tools@sha256:409132560f8effdad2640c8cb978
 fixtureImg = 'registry.test/guestfs:fixture@sha256:' + 'f' * 64
 
 
+def DirIdentity(path):
+    '''The identity preflight records for a run directory (.outputDirIdentity): `stat -L -c %d:%i`, device and inode.'''
+    status = os.stat(path)
+    return f'{status.st_dev}:{status.st_ino}'
+
+
 def WatcherDispatchCommand(watcherDir=hostDir):
     '''
     Return a bash script that runs the extractor exactly as bsod-watcher.sh StopVMAndRecover does: its RunTimed helper,
-    the extractor path, the export of the recorded guestfs image and the bounded call are taken verbatim from the shipped
-    watcher, with the default extraction bound. The script reads scriptDir, metadataFile and pipelineLog from $1-$3 and
-    takes metaArr[recoveryImage] from the metadata's .recoveryImage, as the watcher's ReadMetadata does.
+    the extractor path, the exports of the recorded guestfs image and of the verified run directory identity, and the
+    bounded call are taken verbatim from the shipped watcher, with the default extraction bound. The script reads
+    scriptDir, metadataFile and pipelineLog from $1-$3 and takes metaArr[recoveryImage] and metaArr[outputDirIdentity]
+    from the metadata's .recoveryImage and .outputDirIdentity, as the watcher's ReadMetadata does.
     '''
     watcher = (watcherDir / 'bsod-watcher.sh').read_text()
     lines = {
         'runTimed': r'^(function RunTimed \(\) \{ .* \})$',
         'recoveryBin': r'^ *typeset recoveryBin="(\$\{scriptDir\}/extract--guest-os--crash-info\.sh)"$',
         'imageExport': r'^ *(export BSOD_DET__GUEST_FS__CTR_IMG="\$\{metaArr\[recoveryImage\]\}")$',
+        'dirIdExport': r'^ *(export BSOD_DET__EVIDENCE__RUN_DIR_ID="\$\{metaArr\[outputDirIdentity\]\}")$',
         'dispatch': r'^ *(RunTimed "\$\{cfgArr\[recoveryTimeout\]\}" "\$\{recoveryBin\}"'
                     r' --metadata "\$\{metadataFile\}" >>"\$\{pipelineLog\}" 2>&1) \|\|$',
         'recoveryTimeout': r'^ *\[recoveryTimeout\]="\$\{BSOD_DET__TIMEOUT__RECOVERY:-([1-9][0-9]*)\}"',
@@ -54,7 +62,8 @@ def WatcherDispatchCommand(watcherDir=hostDir):
             f'{found["runTimed"]}\n'
             f'typeset recoveryBin="{found["recoveryBin"]}"\n'
             'typeset -A metaArr=(); metaArr[recoveryImage]="$(jq -er .recoveryImage "${metadataFile}")"\n'
-            f'{found["imageExport"]}\n' + found['dispatch'] + '\n')
+            'metaArr[outputDirIdentity]="$(jq -er .outputDirIdentity "${metadataFile}")"\n'
+            f'{found["imageExport"]}\n{found["dirIdExport"]}\n' + found['dispatch'] + '\n')
 
 mockOC = r'''
 import json, os, signal, subprocess, sys, time
@@ -199,6 +208,12 @@ elif args[0] == 'exec':
     elif command[:2] == ['test', '-d']:
         if scenario == 'helper-test-error':
             sys.exit(34)
+        if scenario == 'replace-run-dir':
+            # The run directory is replaced at its path (as when its mount went away or was replaced) once the helper
+            #   staged a partition's files, just before the extractor creates the temporary archive.
+            runDir = Path(os.environ['MOCK_RUN_DIR'])
+            runDir.rename(runDir.with_name(runDir.name + '.approved'))
+            runDir.mkdir(mode=0o700)
         destination = root / 'helper-fs' / command[2].lstrip('/')
         sys.exit(0 if destination.is_dir() else 1)
     elif command[0] == 'tar':
@@ -215,7 +230,13 @@ elif args[0] == 'exec':
         translated = list(command)
         index = translated.index('-C') + 1
         translated[index] = str(root / 'helper-fs' / translated[index].lstrip('/'))
-        sys.exit(subprocess.run(translated).returncode)
+        archived = subprocess.run(translated).returncode
+        if scenario == 'replace-run-dir-after-tar':
+            # The run directory is replaced at its path once the archive was written into the temporary file.
+            runDir = Path(os.environ['MOCK_RUN_DIR'])
+            runDir.rename(runDir.with_name(runDir.name + '.approved'))
+            runDir.mkdir(mode=0o700)
+        sys.exit(archived)
     else:
         sys.exit(92)
 elif args[0] == 'cp':
@@ -397,7 +418,7 @@ def WriteStandIn(path, body):
 # Variables the stand-ins read to change their behavior; the shared setup clears any a caller's shell exported, and
 #   the tests that need one set it themselves.
 MOCK_SETTINGS = ('SCENARIO', 'MOCK_DELETE_STATUS', 'VIRTCTL_ATTACH_DELAY', 'VIRTCTL_EOF_STATUS', 'VIRTCTL_STAYS_ATTACHED',
-                 'FAIL_SOURCE', 'ARCHIVE_CHECK')
+                 'FAIL_SOURCE', 'ARCHIVE_CHECK', 'MOCK_RUN_DIR')
 
 
 def WriteRecordingPython(binDir):
@@ -484,7 +505,7 @@ class RecoveryTests(unittest.TestCase):
                      'print(json.dumps({"filesystems": [{"target": os.environ["MOCK_ROOT"], '
                      '"source": "server:/evidence", "fstype": "xfs", "maj:min": "0:99"}]}))\n')
         self.metadata = {
-            'schema': 2, 'runId': self.out.name, 'outputDir': str(self.out),
+            'schema': 2, 'runId': self.out.name, 'outputDir': str(self.out), 'outputDirIdentity': DirIdentity(self.out),
             'namespace': 'fixture-ns', 'vm': 'fixture-vm', 'guestPvc': 'rootdisk',
             'snapshotClass': 'snapshot', 'storageClass': 'storage', 'storageSize': '32Gi',
             'volumeMode': 'Block', 'recoveryImage': fixtureImg,
@@ -514,6 +535,7 @@ class RecoveryTests(unittest.TestCase):
                         BSOD_DET__GUEST_FS__CTR_IMG=fixtureImg)
         self.env.pop('BSOD_DET__RECOVERY__IMAGE', None)
         self.env.pop('BSOD_DET__GUESTFS__NTFS_IMAGE', None)
+        self.env.pop('BSOD_DET__EVIDENCE__RUN_DIR_ID', None)
         for name in MOCK_SETTINGS:
             self.env.pop(name, None)
 
@@ -703,7 +725,7 @@ class RecoveryTests(unittest.TestCase):
         source = recovery.read_text()
         self.assertNotRegex(source, r'\bDie\b')
         messages = re.findall(r'(?:^|\{)[ \t]*: ([\'"])(.*?)\1', source, re.MULTILINE)
-        self.assertEqual(len(messages), 19)
+        self.assertEqual(len(messages), 24)
         for quote, message in messages:
             with self.subTest(message=message):
                 self.assertTrue(message[0].isupper())
@@ -855,33 +877,151 @@ class RecoveryTests(unittest.TestCase):
                 before = {path.name: path.read_bytes() for path in case.out.iterdir()}
                 result = case.RunRecovery()
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn('Cannot create output directory:' if scenario == 'file' else
+                self.assertIn('is not the run directory preflight approved' if scenario == 'file' else
                               'Missing `.outputDir` in metadata.', result.stderr)
                 self.assertFalse(case.Calls())
                 self.assertEqual({path.name: path.read_bytes() for path in case.out.iterdir()}, before)
 
-    def test_Extractor_CreatesMissingOutputDirectoryLiterally(self):
-        target = self.root / 'new output' / 'nested'
-        self.metadata['outputDir'] = str(target) + '/.'
+    def AssertRefusedBeforeAnyCall(self, result, message):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertEqual((self.Calls(), self.VirtctlArgv()), ([], []))
+
+    def test_Extractor_RefusesOutputThatIsNotTheApprovedRunDirectory(self):
+        # The output directory must be the run directory preflight approved (.outputDirIdentity), and the same as the one
+        #   bsod-watcher.sh verified when it passes BSOD_DET__EVIDENCE__RUN_DIR_ID: a missing directory is not created, and
+        #   a directory reached by the same path that is not the approved one (a mount that went away or was replaced)
+        #   gets nothing. Each case stops before any oc or virtctl call.
+        approved = DirIdentity(self.out)
+        refusal = 'is not the run directory preflight approved (identity {}, approved {}); nothing is written there.'
+        for scenario in ('missing', 'replaced', 'other-directory', 'watcher-differs'):
+            with self.subTest(scenario=scenario):
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                other = case.root / 'other directory'
+                other.mkdir()
+                if scenario == 'missing':
+                    target = case.root / 'new output' / 'nested'
+                    case.metadata['outputDir'] = str(target) + '/.'
+                    message = f'Output directory {target}/. ' + refusal.format('<none>', case.metadata['outputDirIdentity'])
+                elif scenario == 'replaced':
+                    case.out.rename(case.root / 'approved run')
+                    case.out.mkdir()
+                    message = refusal.format(DirIdentity(case.out), case.metadata['outputDirIdentity'])
+                elif scenario == 'other-directory':
+                    case.metadata['outputDir'] = str(other)
+                    message = refusal.format(DirIdentity(other), case.metadata['outputDirIdentity'])
+                else:
+                    case.env['BSOD_DET__EVIDENCE__RUN_DIR_ID'] = DirIdentity(other)
+                    message = (f'BSOD_DET__EVIDENCE__RUN_DIR_ID {DirIdentity(other)} (the run directory bsod-watcher.sh '
+                               f"verified) differs from the metadata .outputDirIdentity {case.metadata['outputDirIdentity']}; "
+                               'unset it to extract on its own.')
+                case.AssertRefusedBeforeAnyCall(case.RunRecovery(), message)
+                self.assertFalse((case.root / 'new output').exists())
+                self.assertEqual(list(other.iterdir()), [])
+                if scenario == 'replaced':
+                    self.assertEqual(list(case.out.iterdir()), [])
+        # Metadata that does not record the identity, or not as <device>:<inode>, cannot show which directory preflight
+        #   approved.
+        for value in ('drop', None, '', 42, 'run-001', '12', '1:2:3', ':5', '7:', f' {approved}', f'{approved}\n1:2'):
+            with self.subTest(outputDirIdentity=value):
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                if value == 'drop':
+                    del case.metadata['outputDirIdentity']
+                else:
+                    case.metadata['outputDirIdentity'] = value
+                # The trace quotes a value with a newline as $'...', so only the message before it is matched then.
+                shown = (value if isinstance(value, str) and value not in ('', 'drop') else '<none>').split('\n')[0]
+                before = {path.name: path.read_bytes() for path in case.out.iterdir()}
+                case.AssertRefusedBeforeAnyCall(case.RunRecovery(), 'Metadata must record the identity of the run directory '
+                                                f'preflight approved (.outputDirIdentity, <device>:<inode>): {shown}')
+                self.assertEqual({path.name: path.read_bytes() for path in case.out.iterdir()}, before)
+        # The identity the watcher verified, equal to the record, extracts as before.
+        self.env['BSOD_DET__EVIDENCE__RUN_DIR_ID'] = approved
         result = self.RunRecovery()
-        self.assertTrue(target.is_dir(), result.stderr)
-        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
-        self.assertTrue(self.VirtctlArgv())
-        self.assertTrue(list(target.glob('guest-fs--crash-info--*.tgz')))
-        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.out / 'guest-fs--crash-info--sda3.tgz').is_file())
         self.AssertDeleted()
 
-    def test_Extractor_OutputCreationFailurePrecedesApiCalls(self):
-        target = self.root / 'denied output'
-        self.metadata['outputDir'] = str(target)
-        mock = self.bin / 'mkdir'
-        mock.write_text('#!/usr/bin/env bash\nprintf "mock permission denied\\n" 1>&2\nexit 73\n')
-        mock.chmod(0o755)
-        result = self.RunRecovery()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn('mock permission denied', result.stderr)
-        self.assertFalse(target.exists())
-        self.assertFalse(self.Calls())
+    def test_Extractor_RunDirectoryReplacedDuringExtractionGetsNoArchive(self):
+        # The run directory is replaced at its path while the extractor runs (inert stand-ins rename it and create an
+        #   empty one in its place): before the temporary archive is created, between its creation and its opening, once
+        #   the archive was written, and during the read-only check, whether the check then accepts the archive or rejects
+        #   the missing file. Or the opened temporary file is reported on another filesystem. Each time the extractor
+        #   stops with status 1, writes no archive byte to the directory now at that path, publishes and rejects nothing
+        #   and deletes its helper.
+        realMktemp = shutil.which('mktemp')
+        realStat = shutil.which('stat')
+        replace = ('runDir = Path(os.environ["MOCK_RUN_DIR"])\n'
+                   'runDir.rename(runDir.with_name(runDir.name + ".approved"))\n'
+                   'runDir.mkdir(mode=0o700)\n')
+        temporaryRefused = ('The temporary archive of /dev/sda3 is not on the run directory preflight approved; nothing was '
+                            'written to it and no archive was replaced.')
+        verdictRefused = ('The archive of /dev/sda3 is neither published nor rejected, its run directory is no longer the '
+                          'approved one; no archive was replaced.')
+        for scenario in ('before-create', 'after-create', 'after-tar', 'check-accepts', 'check-rejects', 'other-filesystem'):
+            with self.subTest(scenario=scenario):
+                case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                case.env['MOCK_RUN_DIR'] = str(case.out)
+                approvedDir = case.root / (case.out.name + '.approved')
+                if scenario == 'after-create':
+                    WriteStandIn(case.bin / 'mktemp', 'import os, subprocess, sys\nfrom pathlib import Path\n'
+                                 f'made = subprocess.run([{realMktemp!r}, *sys.argv[1:]], check=True, text=True, '
+                                 'capture_output=True).stdout\n' + replace + 'print(made, end="")\n')
+                elif scenario in ('check-accepts', 'check-rejects'):
+                    # Replaced after the real check accepted the archive, or before it runs, so that it rejects the
+                    #   missing file; only around the read-only check.
+                    after = scenario == 'check-accepts'
+                    WriteStandIn(case.bin / 'python3', 'import os, subprocess, sys\nfrom pathlib import Path\n'
+                                 'isCheck = "validate-artifact" in sys.argv\n'
+                                 f'if isCheck and not {after}:\n' + ''.join(f'    {line}\n' for line in replace.splitlines())
+                                 + 'check = subprocess.run([sys.executable, *sys.argv[1:]], text=True, capture_output=True)\n'
+                                 f'if isCheck and {after} and check.returncode == 0:\n'
+                                 + ''.join(f'    {line}\n' for line in replace.splitlines())
+                                 + 'print(check.stdout, end="")\nsys.exit(check.returncode)\n')
+                elif scenario == 'other-filesystem':
+                    WriteStandIn(case.bin / 'stat', 'import os, sys\n'
+                                 'if any(arg.startswith("/dev/fd/") for arg in sys.argv[1:]):\n'
+                                 '    print("999999")\n    sys.exit(0)\n'
+                                 f'os.execv({realStat!r}, [{realStat!r}, *sys.argv[1:]])\n')
+                result = case.RunRecovery({'before-create': 'replace-run-dir',
+                                           'after-tar': 'replace-run-dir-after-tar'}.get(scenario, ''))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                commands = [call[call.index('--') + 1:][0] for call in case.Calls() if call[0] == 'exec']
+                self.assertEqual('tar' in commands, scenario in ('after-tar', 'check-accepts', 'check-rejects'))
+                self.assertNotIn('failed the read-only check, not kept', result.stderr)
+                # Nothing was written to the directory at the path: the empty replacement, or the run directory itself.
+                self.assertEqual([path.name for path in case.out.iterdir()],
+                                 ['vm-memory.elf'] if scenario == 'other-filesystem' else [])
+                for directory in (case.out, approvedDir):
+                    self.assertFalse(list(directory.glob('guest-fs--crash-info--*')), directory)
+                if scenario == 'before-create':
+                    # Stopped by the check before the temporary archive is created, not by a later one.
+                    self.assertIn(f'Output directory {case.out} is not the run directory preflight approved', result.stderr)
+                    self.assertNotIn('The temporary archive of', result.stderr)
+                    self.assertFalse(list(approvedDir.glob('.guest-fs--crash-info--*')))
+                elif scenario == 'after-create':
+                    # mktemp created an empty file in the approved directory; the file opened at the path was removed.
+                    self.assertIn(temporaryRefused, result.stderr)
+                    leftover, = approvedDir.glob('.guest-fs--crash-info--sda3.tgz.*')
+                    self.assertEqual(leftover.stat().st_size, 0)
+                elif scenario in ('after-tar', 'check-accepts', 'check-rejects'):
+                    # The written temporary archive stays hidden in the approved directory, which the path no longer
+                    #   reaches; nothing was renamed or rejected.
+                    self.assertIn('The archive of /dev/sda3 is not checked, its run directory is no longer the approved '
+                                  'one; no archive was replaced.' if scenario == 'after-tar' else verdictRefused,
+                                  result.stderr)
+                    leftover, = approvedDir.glob('.guest-fs--crash-info--sda3.tgz.*')
+                    self.assertGreater(leftover.stat().st_size, 0)
+                else:
+                    self.assertIn(temporaryRefused, result.stderr)
+                    self.assertFalse(approvedDir.exists())
+                case.AssertDeleted()
 
     def test_Extractor_StoppedTargetAllowsExtractionWithoutVmiQuery(self):
         result = self.RunRecovery()
@@ -1072,13 +1212,14 @@ class RecoveryTests(unittest.TestCase):
         #   a slow or failing virtctl, a failing copy or archive check): the shared setup clears them all.
         inherited = {'SCENARIO': 'api-error', 'MOCK_DELETE_STATUS': '25', 'VIRTCTL_ATTACH_DELAY': '2',
                      'VIRTCTL_EOF_STATUS': '9', 'VIRTCTL_STAYS_ATTACHED': '1', 'FAIL_SOURCE': '/pagefile.sys',
-                     'ARCHIVE_CHECK': 'reject'}
+                     'ARCHIVE_CHECK': 'reject', 'MOCK_RUN_DIR': '/nonexistent/run-directory'}
         self.assertEqual(set(inherited), set(MOCK_SETTINGS))
-        with patch.dict(os.environ, inherited):
+        # Nor does a run directory identity a watcher shell exported reach the extractor.
+        with patch.dict(os.environ, dict(inherited, BSOD_DET__EVIDENCE__RUN_DIR_ID='1:2')):
             case = RecoveryTests('test_Extractor_SuccessFollowsRecoveryContract')
             case.setUp()
         self.addCleanup(case.doCleanups)
-        self.assertFalse(set(inherited) & set(case.env))
+        self.assertFalse((set(inherited) | {'BSOD_DET__EVIDENCE__RUN_DIR_ID'}) & set(case.env))
         result = case.RunRecovery()
         self.assertEqual(result.returncode, 0, result.stderr)
         case.AssertDeleted()
@@ -1368,7 +1509,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_Extractor_RequiresOnlyConsumedMetadataFields(self):
         self.metadata = {key: self.metadata[key] for key in
-                         ('runId', 'outputDir', 'namespace', 'vm', 'guestPvc')}
+                         ('runId', 'outputDir', 'outputDirIdentity', 'namespace', 'vm', 'guestPvc')}
         self.marker.unlink()
         (self.bin / 'findmnt').unlink()
         result = self.RunRecovery()

@@ -50,7 +50,7 @@ from pathlib import Path
 hostDir = Path(__file__).resolve().parents[1] / 'src' / 'scripts' / 'host'
 extractorName = 'extract--guest-os--crash-info.sh'
 preflightName = 'preflight-rhov.sh'
-requiredTools = ('oc', 'virtctl', 'jq', 'python3', 'sha256sum', 'findmnt', 'timeout', 'realpath', 'sync')
+requiredTools = ('oc', 'virtctl', 'jq', 'python3', 'sha256sum', 'findmnt', 'timeout', 'realpath', 'stat', 'sync')
 realCommands = ('bash', 'dirname')
 guestConfigError = ('preflight-rhov: ERROR: [local-inputs] '
                     'required file not found under guest/host/bsod-pipeline/data: validate-crash-settings.ps1')

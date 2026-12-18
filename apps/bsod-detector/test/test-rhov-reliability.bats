@@ -237,6 +237,8 @@ RunPreflight() {
   [ "$(jq -r .evidenceMount.id "$metadata")" = fixture-evidence-pvc ]
   [ "$(jq -r .runId "$metadata")" = fixture-run-001 ]
   [ "$(jq -r .outputDir "$metadata")" = "$(realpath "$EVIDENCE_ROOT/fixture-run-001")" ]
+  # The run directory it approved, by device and inode: what the watcher and the extractor check before writing there.
+  [ "$(jq -r .outputDirIdentity "$metadata")" = "$(stat -L -c '%d:%i' -- "$EVIDENCE_ROOT/fixture-run-001")" ]
   [ "$(jq -r .namespace "$metadata")" = fixture-ns ]
   [ "$(jq -r .vm "$metadata")" = fixture-vm ]
   [ "$(jq -r .launcherPod "$metadata")" = virt-launcher-fixture-vm-current ]
@@ -738,6 +740,31 @@ AssertProbedAndRecorded() {
   [ "$status" -eq 0 ]; [ "$(stat -c %a "$EVIDENCE_ROOT/fixture-run-001")" = 700 ]
 }
 
+@test 'preflight records the run directory identity only when the directory is on the validated evidence filesystem' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  # A stat stand-in reports another device for the evidence root, as if the run directory were another filesystem
+  #   mounted below it; every other call runs the real stat.
+  local realStat=''; realStat="$(command -v stat)"
+  cat > "$BATS_TMPDIR/mockbin/stat" <<SEOF
+#!/usr/bin/env bash
+if [[ -n "\${STAT_OTHER_DEVICE:-}" && "\${!#}" == "\${STAT_OTHER_DEVICE}" && " \$* " == *' -c %d '* ]]; then echo 999999; exit 0; fi
+exec '$realStat' "\$@"
+SEOF
+  chmod +x "$BATS_TMPDIR/mockbin/stat"
+  preflightEnvArr=(STAT_OTHER_DEVICE="$(realpath "$EVIDENCE_ROOT")")
+  RunPreflight
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"[run-output] run output $(realpath "$EVIDENCE_ROOT")/fixture-run-001 is not on the validated evidence filesystem (identity $(stat -L -c '%d:%i' -- "$EVIDENCE_ROOT/fixture-run-001"), evidence device 999999)"* ]]
+  # Stopped before the cluster: no oc call and no metadata.
+  [ ! -e "$OC_LOG" ]; [ ! -e "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]
+  # On the evidence root's own device, the identity is recorded.
+  ResetPreflightRun; preflightEnvArr=(); RunPreflight
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .outputDirIdentity "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json")" = \
+    "$(stat -L -c '%d:%i' -- "$EVIDENCE_ROOT/fixture-run-001")" ]
+}
+
 @test 'preflight rejects missing guest validation inputs' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
@@ -1038,8 +1065,8 @@ WriteRecoveryMetadata() {
   local runId=fixture-recovery-001 out="$EVIDENCE_ROOT/fixture-recovery-001"
   mkdir -p "$out"
   echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"
-  jq -n --arg run "$runId" --arg out "$out" --arg target "$EVIDENCE_ROOT" \
-    '{schema:2,runId:$run,outputDir:$out,namespace:"fixture-ns",vm:"fixture-vm",guestPvc:"fixture-rootdisk",
+  jq -n --arg run "$runId" --arg out "$out" --arg target "$EVIDENCE_ROOT" --arg dirId "$(stat -L -c '%d:%i' -- "$out")" \
+    '{schema:2,runId:$run,outputDir:$out,outputDirIdentity:$dirId,namespace:"fixture-ns",vm:"fixture-vm",guestPvc:"fixture-rootdisk",
       snapshotClass:"fixture-snapshot-class",storageClass:"fixture-storage-class",storageSize:"32Gi",volumeMode:"Block",
       recoveryImage:"registry.test/guestfs:fixture@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
       recoveryImageContract:"bash+guestfish-v2",armedEpoch:100,preCrashInventory:[],
