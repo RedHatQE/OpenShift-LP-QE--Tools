@@ -532,11 +532,11 @@ MakeWatcherCopy() {
 
 # RunArm DIR PING_STATUS [VAR=VALUE...]: runs DIR/bsod-watcher.sh on synthetic preflight metadata with the arming mocks first on
 # PATH, no inherited BSOD_DET__ setting besides the given ones, and the bridge stand-in exiting with PING_STATUS. The run
-# directory exists, empty, as preflight leaves it. metaImage, metaContract and metaDirId replace the metadata's recoveryImage
-# (default SYNTHETIC_IMAGE), recoveryImageContract (bash+guestfish-v2) and outputDirIdentity (default: the run directory's),
-# and metaDrop names a field to leave out; armArgArr holds extra watcher arguments. A passing ping
-# is followed by the event watch, which the mock ends at once, so the watcher always stops before it arms. Its output is printed
-# so that a failing test shows it.
+# directory exists, empty, as preflight leaves it. metaImage, metaContract, metaDirId and metaGuestPvc replace the metadata's
+# recoveryImage (default SYNTHETIC_IMAGE), recoveryImageContract (bash+guestfish-v2), outputDirIdentity (default: the run
+# directory's) and guestPvc (synthetic-pvc), and metaDrop names a field to leave out; armArgArr holds extra watcher
+# arguments. A passing ping is followed by the event watch, which the mock ends at once, so the watcher always stops
+# before it arms. Its output is printed so that a failing test shows it.
 RunArm() {
   typeset dir="${1:?}"; (($#)) && shift
   typeset pingStatus="${1:?}"; (($#)) && shift
@@ -546,9 +546,9 @@ RunArm() {
   mkdir -p -m 0700 "${outDir}"
   jq -n --arg outputDir "$(realpath -m "${outDir}")" --arg image "${metaImage-${SYNTHETIC_IMAGE}}" \
     --arg contract "${metaContract:-bash+guestfish-v2}" --arg dirId "${metaDirId-$(stat -L -c '%d:%i' -- "${outDir}")}" \
-    '{schema: 2, runId: "synthetic-run", outputDir: $outputDir, outputDirIdentity: $dirId,
-    namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic", domain: "synthetic-ns_synthetic-vm",
-    node: "synthetic-node", guestPvc: "synthetic-pvc", diskTarget: "vda", memoryDumpPvc: "synthetic-memdump-pvc",
+    --arg guestPvc "${metaGuestPvc-synthetic-pvc}" '{schema: 2, runId: "synthetic-run", outputDir: $outputDir,
+    outputDirIdentity: $dirId, namespace: "synthetic-ns", vm: "synthetic-vm", launcherPod: "virt-launcher-synthetic",
+    domain: "synthetic-ns_synthetic-vm", node: "synthetic-node", guestPvc: $guestPvc, diskTarget: "vda", memoryDumpPvc: "synthetic-memdump-pvc",
     recoveryImage: $image, recoveryImageContract: $contract} | del(.[$ARGS.positional[]])' \
     --args ${metaDrop:+"${metaDrop}"} > "${BATS_TMPDIR}/metadata.json"
   unset "${!BSOD_DET__@}"
@@ -1096,6 +1096,29 @@ AssertRecoveryFailed() {
   [ "${status}" -eq 1 ]
   grep -qF "is not the directory preflight approved when the watcher read its metadata (identity $(stat -L -c '%d:%i' -- "${outDir}"), approved $(stat -L -c '%d:%i' -- "${BATS_TMPDIR}/approved-run")): nothing is written there and the watcher does not arm" <<<"${output}"
   [ ! -e "${MOCK_DIR}/calls" ]; [ -d "${outDir}" ]; [ -z "$(ls -A "${outDir}")" ]
+}
+
+@test 'watcher arming: metadata without a valid guest PVC stops the watcher before arming, so the VM is never stopped' {
+  typeset dir="${BATS_TMPDIR}/guest-pvc/src/scripts/host" outDir="${BATS_TMPDIR}/evidence/synthetic-run" item=''
+  typeset message="missing or invalid \`.guestPvc\` in preflight metadata ${BATS_TMPDIR}/metadata.json: the offline extraction needs the guest PVC, so this run cannot arm"
+  MakeWatcherCopy "${dir}" bridge
+  # Left out, empty, or not one line: the offline extraction could not name its PVC, so nothing runs (no ping, event
+  #   watch, VM stop or run file) instead of the watcher stopping the VM and failing afterwards.
+  for item in drop empty two-lines; do
+    echo "case: ${item}"
+    armArgArr=()
+    case "${item}" in
+      (drop) metaDrop=guestPvc RunArm "${dir}" 0;;
+      (empty) metaGuestPvc='' RunArm "${dir}" 0;;
+      (two-lines) metaGuestPvc=$'synthetic-pvc\nother-pvc' RunArm "${dir}" 0;;
+    esac
+    [ "${status}" -eq 1 ]
+    grep -qF "bsod-watcher: ERROR: ${message}" <<<"${output}"
+    [ ! -e "${MOCK_DIR}/calls" ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ -d "${outDir}" ]; [ -z "$(ls -A "${outDir}")" ]
+  done
+  # The recorded guest PVC (the RunArm default) arms as before: the watcher reaches its ping and event watch.
+  RunArm "${dir}" 0
+  AssertStoppedBeforeArming 'event watcher exited before arming'
 }
 
 @test 'watcher startup: legacy, unpinned or conflicting image settings stop a standalone watcher before preflight' {

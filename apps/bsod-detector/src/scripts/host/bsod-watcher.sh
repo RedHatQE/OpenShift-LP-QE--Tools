@@ -224,7 +224,7 @@ function ValidateConfig () {
 # ==== Phase: preflight ====
 function ReadMetadata () {
     # Reads the preflight metadata, which must hold exactly one JSON document, in one jq run whose exit status is checked. Fields
-    # the watcher relies on must be non-empty single-line strings; .guestPvc (checked before recovery) is kept only if it is one;
+    # the watcher relies on must be non-empty single-line strings; .guestPvc is kept only if it is one (PrepareRun refuses it otherwise);
     # .node is informational only and read as is. jq prints `ok`, one line per field and .guestPvc, the .node lines and `end`, or
     # why the metadata is invalid. Values are shaped as `$(jq -r ...)` returns them (NUL bytes dropped, trailing newlines removed).
     # recoveryImageContract precedes recoveryImage, and both precede outputDirIdentity, so metadata without a contract is
@@ -321,6 +321,10 @@ function PrepareRun () {
         CheckRecordedImage
     fi
     [[ "${metaArr[namespace]}" == "${cfgArr[ns]}" && "${metaArr[vm]}" == "${cfgArr[vm]}" ]] || Die 'metadata target does not match watcher target'
+    # The offline extraction needs the guest PVC: metadata without it is refused here, before arming, rather than after the
+    # VM stop. StopVMAndRecover still checks that the PVC is Bound and not being deleted.
+    [[ -n "${metaArr[guestPvc]:-}" ]] ||
+        Die "missing or invalid \`.guestPvc\` in preflight metadata ${metadataFile}: the offline extraction needs the guest PVC, so this run cannot arm"
     # The identity StopVMAndRecover checks again and hands to the extractor is verified here, before any run file is written.
     CheckRunDirIdentity 'when the watcher read its metadata' 'nothing is written there and the watcher does not arm'
     # Target of bridge--host-guest.py. It derives the domain <ns>_<vm>, which is what preflight-rhov.sh records as .domain.

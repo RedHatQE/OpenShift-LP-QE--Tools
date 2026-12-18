@@ -449,11 +449,13 @@ typeset vmMemory=''
 vmMemory="$(jq -r '.spec.domain.resources.requests.memory // .spec.domain.memory.guest // empty' "${vmiFile}")" || true
 [[ -n "${vmMemory}" ]] || Die 'cannot determine VM memory from the running VMI (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'
 # KubeVirt requires memory-dump PVC capacity >= VMI memory × ~1.5 (ELF headers + filesystem overhead).
-# numfmt converts "16Gi" or "16384Mi" to bytes; a 50% overhead factor covers dump and FS metadata.
-# LC_ALL=C: numfmt reads and writes the decimal point of the locale, which Kubernetes quantities do not follow.
-typeset -i vmMemoryBytes=0; vmMemoryBytes="$(LC_ALL=C numfmt --from=iec-i "${vmMemory}" 2>/dev/null || LC_ALL=C numfmt --from=iec "${vmMemory}" 2>/dev/null)" || Die "cannot parse VM memory value: ${vmMemory}"
+# The VMI memory is read exactly as a Kubernetes quantity, with the same QuantityBytes as the PVC capacity it is compared
+# with (decimal suffixes are powers of 1000: 2G is 2000000000 bytes, 2Gi 2147483648; a fraction of a byte is rounded
+# down); a 50% overhead factor covers dump and FS metadata, rounded up.
+typeset -i vmMemoryBytes=0; vmMemoryBytes="$(QuantityBytes "${vmMemory}")" ||
+    Die "cannot parse VM memory value: ${vmMemory} (not a Kubernetes quantity preflight can read exactly)"
 typeset -i memDumpMinBytes=$(( (vmMemoryBytes * 3 + 1) / 2 ))   # ceil(1.5 × vmMemoryBytes)
-# A zero, negative or overflowed value (numfmt can print numbers bash cannot hold) would let any capacity pass.
+# A zero, negative or overflowed value (1.5 × a memory of 2^63/3 bytes or more wraps) would let any capacity pass.
 ((vmMemoryBytes > 0 && memDumpMinBytes > vmMemoryBytes)) ||
     Die "VM memory ${vmMemory} (read as ${vmMemoryBytes} bytes) is zero or too large to derive the memory-dump PVC minimum"
 # Request size of a new memory-dump PVC: --to=iec-i already appends the "i" of the binary suffix and rounds up.

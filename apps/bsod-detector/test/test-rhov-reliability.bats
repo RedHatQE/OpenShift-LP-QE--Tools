@@ -530,9 +530,9 @@ AssertNoPvcChange() {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   typeset memory='' vmiJson="$BATS_TMPDIR/vmi.json"
-  # Zero, and values whose byte count or minimum does not fit in shell arithmetic: numfmt prints 2^63 for 8Ei, and for
-  # 6Ei and 4Ei 1.5 x the memory wraps (to a positive value below the memory for 6Ei).
-  for memory in 0 8Ei 6Ei 4Ei; do
+  # Zero, and values whose minimum does not fit in shell arithmetic: for 6Ei and 4Ei 1.5 x the memory wraps (to a
+  # positive value below the memory for 6Ei). 8Ei, 2^63 bytes, is not even read (see the malformed requests below).
+  for memory in 0 6Ei 4Ei; do
     ResetPreflightRun "$BATS_TMPDIR/memory-new.json"
     jq --arg memory "$memory" '.spec.domain.resources.requests.memory = $memory' "$fixtures/vmi-running.json" > "$vmiJson"
     preflightEnvArr=(VMI_JSON="$vmiJson" MEMORY_PVC_JSON="$BATS_TMPDIR/memory-new.json"); RunPreflight
@@ -546,7 +546,7 @@ AssertNoPvcChange() {
 @test 'preflight takes the memory-dump minimum from the running VMI, not the VM template' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
-  typeset vmJson="$BATS_TMPDIR/vm.json" vmiJson="$BATS_TMPDIR/vmi.json"
+  typeset vmJson="$BATS_TMPDIR/vm.json" vmiJson="$BATS_TMPDIR/vmi.json" item='' capacity=''
   typeset below="capacity 23Gi (24696061952 bytes) is below the required ${MEMORY_DUMP_MIN_BYTES} bytes"
   # The template was lowered to 8Gi but the running VMI still has 16Gi (an edit that waits for a restart): the minimum
   # stays 24Gi, so a 23Gi PVC is refused although 1.5 x 8Gi = 12Gi would pass it.
@@ -564,6 +564,25 @@ AssertNoPvcChange() {
   RunPreflight
   AssertStoppedInStorage
   [[ "$output" == *"preflight-rhov: ERROR: [storage] memory-dump PVC fixture-memory ${below}"* ]]
+  # The VMI memory is a Kubernetes quantity like the capacity: a decimal 2G (or 2e9) is 2000000000 bytes, so the minimum is
+  # 3000000000 bytes, which a 3G claim meets and 2999999999 bytes do not; a binary 2Gi needs 3221225472 bytes. An odd
+  # byte count rounds 1.5 x up: 1000000001 bytes need 1500000002.
+  # <request>|<capacity>|<required bytes, empty when the claim passes>
+  for item in '2G|3G|' '2e9|3G|' '2G|2999999999|3000000000' '2Gi|3G|3221225472' '2Gi|3Gi|' \
+      '1000000001|1500000001|1500000002' '1000000001|1500000002|'; do
+    jq --arg memory "${item%%|*}" '.spec.domain.resources.requests.memory = $memory' "$fixtures/vmi-running.json" > "$vmiJson"
+    capacity="${item#*|}"; capacity="${capacity%%|*}"
+    ResetPreflightRun; ServeMemoryPvcCapacity "$(jq -nc --arg capacity "$capacity" '{storage: $capacity}')"
+    preflightEnvArr+=(VMI_JSON="$vmiJson"); RunPreflight
+    if [[ -z "${item##*|}" ]]; then
+      [ "$status" -eq 0 ] || { echo "case $item: refused (status $status)" >&2; false; }
+      [ -s "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]; AssertNoPvcChange
+    else
+      AssertStoppedInStorage || { echo "case $item: not stopped in the storage phase (status $status)" >&2; false; }
+      [[ "$output" == *"memory-dump PVC fixture-memory capacity ${capacity} ("*" bytes) is below the required ${item##*|} bytes"* ]] ||
+        { echo "case $item: unexpected output" >&2; false; }
+    fi
+  done
   # A VMI without either field: refused before the memory-dump PVC is read, even though the template names 16Gi.
   jq 'del(.spec.domain)' "$fixtures/vmi-running.json" > "$vmiJson"
   ResetPreflightRun; preflightEnvArr=(VMI_JSON="$vmiJson"); RunPreflight
@@ -572,9 +591,9 @@ AssertNoPvcChange() {
   [ "$(grep -c '^get pvc fixture-memory' "$OC_LOG" || true)" -eq 0 ]; AssertNoPvcChange
   # A malformed VMI memory request is refused the same way (no fallback to .spec.domain.memory.guest or the template):
   # <request JSON>|<error after "preflight-rhov: ERROR: [storage] ">
-  typeset item=''
   for item in '"lots"|cannot parse VM memory value: lots' '"16Gix"|cannot parse VM memory value: 16Gix' \
-      '{"value":"16Gi"}|cannot parse VM memory value: {' '""|cannot determine VM memory from the running VMI'; do
+      '{"value":"16Gi"}|cannot parse VM memory value: {' '""|cannot determine VM memory from the running VMI' \
+      '"8Ei"|cannot parse VM memory value: 8Ei (not a Kubernetes quantity preflight can read exactly)'; do
     jq --argjson memory "${item%%|*}" '.spec.domain.resources.requests.memory = $memory | .spec.domain.memory.guest = "16Gi"' \
       "$fixtures/vmi-running.json" > "$vmiJson"
     ResetPreflightRun; preflightEnvArr=(VMI_JSON="$vmiJson"); RunPreflight
