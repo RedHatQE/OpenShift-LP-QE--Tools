@@ -1,5 +1,7 @@
-baseURL: "https://edttjredhat.github.io"                    # Jekyll: site.url
-mainPath: "/RHP-Wiki"                                       # Jekyll: site.baseurl
+# Note: `site.url` and `site.baseurl` are supplied automatically by GitHub Pages
+#       from this repository's Pages settings. Do not hard-code them here - doing
+#       so would repoint every self-referencing link on the site if the repository
+#       or its Pages configuration ever moves.
 
 # Exclude directories from Jekyll processing.
 exclude:
