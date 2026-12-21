@@ -73,6 +73,17 @@ runs only when called by name. Unlike that script, it installs no detector. Its 
 pip, network or cluster) in [`../test-pytest-setup.bats`](../test-pytest-setup.bats), which `../run-tests.sh` runs, and
 its text in `test--setup.py`.
 
+Optionally, once the setup script has created `.venv`, update pip in that virtualenv from the repository root:
+
+```bash
+apps/bsod-detector/test/Pytest/.venv/bin/python -m pip install --upgrade pip
+apps/bsod-detector/test/Pytest/.venv/bin/python -m pip --version
+```
+
+The first command updates pip from your configured package index inside `apps/bsod-detector/test/Pytest/.venv` only;
+the system Python and any other environment keep their pip (pip also uses its usual user cache and temporary files),
+and the setup script itself never upgrades pip. The second shows the pip version that virtualenv now uses.
+
 ## Run
 
 From the repository root (the script changes into this directory and sets `PYTHONDONTWRITEBYTECODE=1`):
