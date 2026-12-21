@@ -36,11 +36,18 @@ if [[ "${1:-}" == --request-timeout=* ]]; then shift; else printf 'oc-no-request
 printf 'oc %s\n' "$*" >> "$CALL_LOG"
 [[ "${1:-}" == -n ]] && shift 2
 case "$1 ${2:-}" in
-  'get vm') cat "$FIXTURE_DIR/vm-manual.json" ;;
+  'get vm') cat "${VM_JSON:-$FIXTURE_DIR/vm-manual.json}" ;;
   'get vm/'*) [[ -z "${VM_STATUS_EXIT:-}" ]] || exit "$VM_STATUS_EXIT"; printf '%s' "${VM_STATUS:-Stopped}" ;;
-  'get vmi'|'get vmi/'*) [[ -z "${VMI_HANG:-}" ]] || exec sleep 60; cat "$FIXTURE_DIR/vmi-running.json" ;;
+  'get vmi') cat "${VMI_JSON:-$FIXTURE_DIR/vmi-running.json}" ;;
+  # VMI_HANG hangs only the runner's pre-crash copy (get vmi/<vm>), not the identity read before it.
+  'get vmi/'*) [[ -z "${VMI_HANG:-}" ]] || exec sleep 60; cat "${VMI_JSON:-$FIXTURE_DIR/vmi-running.json}" ;;
   'get pod')
-    if [[ "$*" == *'kubevirt.io/vm='* ]]; then cat "$FIXTURE_DIR/pods-running.json"; else printf '%s' "${PROBE_PHASE:-Succeeded}"; fi ;;
+    if [[ "$*" == *'kubevirt.io/vm='* ]]; then cat "$FIXTURE_DIR/pods-running.json"
+    elif [[ "${*: -2}" == '-o json' ]]; then
+      # One Pod by name (the runner's identity gate): the PodList item of that name, else NotFound.
+      jq -e --arg name "$3" '.items[] | select(.metadata.name == $name)' "${PODS_JSON:-$FIXTURE_DIR/pods-running.json}" ||
+        { echo "Error from server (NotFound): pods \"$3\" not found" >&2; exit 1; }
+    else printf '%s' "${PROBE_PHASE:-Succeeded}"; fi ;;
   'get pvc')
     case "$3" in
       fixture-memory) cat "$FIXTURE_DIR/pvc-memory-dump.json" ;;
@@ -153,7 +160,7 @@ sleep "${PREFLIGHT_SLEEP:-0}"
 status="${PREFLIGHT_STATUS:-0}"
 ((status == 0)) || exit "$status"
 if [[ -n "${METADATA_RAW:-}" ]]; then printf '%s\n' "$METADATA_RAW" > "$metadata"; exit 0; fi
-jq -n --arg run "$run" '{runId:$run,launcherPod:"launcher-pod",domain:"fixture-ns_fixture-vm"}' > "$metadata"
+jq -n --arg run "$run" '{runId:$run,launcherPod:"virt-launcher-fixture-vm-current",domain:"fixture-ns_fixture-vm"}' > "$metadata"
 EOF
   cat > "$stubHost/bsod-watcher.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -462,16 +469,21 @@ AssertNoSideEffects() {
   grep -qxF "watcher $commonArgs --ready-file $outDir/watcher-ready" "$callLog"
   grep -qxF 'preflight-image <unset>' "$callLog"; grep -qxF 'watcher-image <unset>' "$callLog"
   grep -qxF 'watcher-env armedTimeout=3600' "$callLog"
-  # The watcher inherits the launcher Pod and domain preflight recorded.
-  grep -qxF 'watcher-target pod=launcher-pod domain=fixture-ns_fixture-vm' "$callLog"
+  # The watcher inherits the launcher Pod and domain preflight recorded, once the identity gate verified them: the VM,
+  #   its VMI and the named launcher Pod are read before the domain patch.
+  grep -qxF 'watcher-target pod=virt-launcher-fixture-vm-current domain=fixture-ns_fixture-vm' "$callLog"
   grep -qxF "oc-patch-tail '' fixture-ns_fixture-vm" "$callLog"
   [ -s "$outDir/pre-bsod-domain.xml" ]; [ -s "$outDir/vmi-spec.json" ]
-  [ "$(LineOf 'preflight ')" -lt "$(LineOf 'bash -o pipefail -xc')" ]
+  [ "$(LineOf 'preflight ')" -lt "$(LineOf 'oc -n fixture-ns get vm fixture-vm -o json')" ]
+  [ "$(LineOf 'oc -n fixture-ns get vm fixture-vm -o json')" -lt "$(LineOf 'oc -n fixture-ns get vmi fixture-vm -o json')" ]
+  [ "$(LineOf 'oc -n fixture-ns get vmi fixture-vm -o json')" -lt \
+    "$(LineOf 'oc -n fixture-ns get pod virt-launcher-fixture-vm-current -o json')" ]
+  [ "$(LineOf 'oc -n fixture-ns get pod virt-launcher-fixture-vm-current -o json')" -lt "$(LineOf 'bash -o pipefail -xc')" ]
   [ "$(LineOf 'bash -o pipefail -xc')" -lt "$(LineOf 'watcher ')" ]
   grep -qxF 'oc -n fixture-ns get vm/fixture-vm -o jsonpath={.status.printableStatus}' "$callLog"
-  # The runner sends no guest command of its own: its only cluster calls are the domain patch, the two pre-crash copies
-  #   and the final VM status.
-  [ "$(grep -c '^oc ' "$callLog")" -eq 4 ]
+  # The runner sends no guest command of its own: its only cluster calls are the three identity reads, the domain patch,
+  #   the two pre-crash copies and the final VM status.
+  [ "$(grep -c '^oc ' "$callLog")" -eq 7 ]
   RefuteCall '^virtctl |^oc .*(delete|patch|start|stop)|^oc-no-request-timeout |^unexpected |^skopeo '
 }
 
@@ -745,6 +757,58 @@ AssertNoDigestTraced() {
     RunRunner "$stubRunner" --mode watch
     [ "$status" -eq 1 ]; [[ "$output" == *'preflight metadata does not name the launcher Pod and domain'* ]]
     RefuteCall '^oc |^watcher '
+  done
+}
+
+@test 'the pre-arm identity gate stops the run before any exec when the launcher Pod or domain is not the selected VM' {
+  MakeStubTree
+  typeset item='' file='' message=''
+  # The selected VM is fixture-ns/fixture-vm. Each case changes one fact (a stand-in reply or the recorded metadata) and
+  #   must stop the run with that error, after preflight and before the domain patch, the domain copy and the watcher:
+  #   <case>|<error after "bsod-runner: ERROR: ">
+  typeset -a caseArr=(
+    "domain|preflight metadata names the domain 'other-ns_other-vm', not fixture-ns_fixture-vm of the selected VM; the domain was not patched and the watcher not started"
+    "pod-missing|launcher Pod 'virt-launcher-other' from the preflight metadata is not the Running virt-launcher Pod of VMI fixture-ns/fixture-vm"
+    "pod-other-owner|launcher Pod 'virt-launcher-fixture-vm-current' from the preflight metadata is not the Running virt-launcher Pod of VMI fixture-ns/fixture-vm"
+    "pod-not-controller|launcher Pod 'virt-launcher-fixture-vm-current' from the preflight metadata is not the Running virt-launcher Pod of VMI fixture-ns/fixture-vm"
+    "pod-no-owner|launcher Pod 'virt-launcher-fixture-vm-current' from the preflight metadata is not the Running virt-launcher Pod of VMI fixture-ns/fixture-vm"
+    "pod-not-running|launcher Pod 'virt-launcher-fixture-vm-current' from the preflight metadata is not the Running virt-launcher Pod of VMI fixture-ns/fixture-vm"
+    "vmi-other-owner|cannot verify that a Running VMI fixture-ns/fixture-vm is controlled by VirtualMachine fixture-ns/fixture-vm"
+    "vmi-not-running|cannot verify that a Running VMI fixture-ns/fixture-vm is controlled by VirtualMachine fixture-ns/fixture-vm"
+    "vmi-not-controller|cannot verify that a Running VMI fixture-ns/fixture-vm is controlled by VirtualMachine fixture-ns/fixture-vm"
+    "vm-no-uid|cannot verify the identity of VirtualMachine fixture-ns/fixture-vm; the domain was not patched and the watcher not started"
+    "vm-unreadable|cannot verify the identity of VirtualMachine fixture-ns/fixture-vm; the domain was not patched and the watcher not started"
+  )
+  for item in "${caseArr[@]}"; do
+    echo "case: ${item%%|*}"
+    message="${item#*|}"; file="$BATS_TMPDIR/identity.json"
+    ResetRun
+    case "${item%%|*}" in
+      (domain) runEnvArr=(METADATA_RAW='{"launcherPod":"virt-launcher-fixture-vm-current","domain":"other-ns_other-vm"}') ;;
+      (pod-missing) runEnvArr=(METADATA_RAW='{"launcherPod":"virt-launcher-other","domain":"fixture-ns_fixture-vm"}') ;;
+      (pod-other-owner)
+        jq '.items[0].metadata.ownerReferences[0].uid = "44444444-4444-4444-8444-444444444444"' "$fixtures/pods-running.json" > "$file"
+        runEnvArr=(PODS_JSON="$file") ;;
+      (pod-not-controller)
+        jq '.items[0].metadata.ownerReferences[0].controller = false' "$fixtures/pods-running.json" > "$file"
+        runEnvArr=(PODS_JSON="$file") ;;
+      (pod-no-owner) jq '.items[0].metadata |= del(.ownerReferences)' "$fixtures/pods-running.json" > "$file"; runEnvArr=(PODS_JSON="$file") ;;
+      (pod-not-running) jq '.items[0].status.phase = "Succeeded"' "$fixtures/pods-running.json" > "$file"; runEnvArr=(PODS_JSON="$file") ;;
+      (vmi-other-owner)
+        jq '.metadata.ownerReferences[0].uid = "55555555-5555-4555-8555-555555555555"' "$fixtures/vmi-running.json" > "$file"
+        runEnvArr=(VMI_JSON="$file") ;;
+      (vmi-not-running) jq '.status.phase = "Succeeded"' "$fixtures/vmi-running.json" > "$file"; runEnvArr=(VMI_JSON="$file") ;;
+      (vmi-not-controller)
+        jq '.metadata.ownerReferences[0].controller = false' "$fixtures/vmi-running.json" > "$file"; runEnvArr=(VMI_JSON="$file") ;;
+      (vm-no-uid) jq 'del(.metadata.uid)' "$fixtures/vm-manual.json" > "$file"; runEnvArr=(VM_JSON="$file") ;;
+      (vm-unreadable) printf 'not json\n' > "$file"; runEnvArr=(VM_JSON="$file") ;;
+    esac
+    RunRunner "$stubRunner" --mode watch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"bsod-runner: ERROR: ${message}"* ]]
+    grep -q '^preflight ' "$callLog"
+    RefuteCall ' exec |^oc-patch-tail |^watcher '
+    [ ! -e "$evidenceRoot/$(RunId)/pre-bsod-domain.xml" ]
   done
 }
 

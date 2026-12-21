@@ -215,6 +215,29 @@ typeset launcherTsv='' pod='' dom=''
 launcherTsv="$(jq -er '[.launcherPod, .domain] | select(all(type == "string" and . != "")) | @tsv' "${metadataFile}")" ||
     Die "preflight metadata does not name the launcher Pod and domain: ${metadataFile}"
 IFS=$'\t' read -r pod dom 0<<< "${launcherTsv}"
+# Identity gate before the first exec: the launcher Pod and domain come from the metadata file, so they are checked
+# against what the cluster reports for the selected VM, ${ns}/${vm}. The VirtualMachine's UID must control the Running
+# VMI of that name, whose UID must control the named Pod, Running; the domain must be <ns>_<vm>, the name KubeVirt gives
+# it. A failed read, a missing object or any mismatch stops the run before the domain patch, the domain copy and the
+# watcher. This checks the target of those execs; it does not change them. Exec is addressed by Pod name, so a Pod
+# replaced under that name after this check is not excluded.
+typeset vmUid='' vmiUid=''
+[ "${dom}" = "${ns}_${vm}" ] ||
+    Die "preflight metadata names the domain '${dom}', not ${ns}_${vm} of the selected VM; the domain was not patched and the watcher not started"
+vmUid="$(Oc 30 get vm "${vm}" -o json | jq -er --arg vm "${vm}" '
+    select(.kind == "VirtualMachine" and .metadata.name == $vm) | .metadata.uid | strings | select(length > 0)')" ||
+    Die "cannot verify the identity of VirtualMachine ${ns}/${vm}; the domain was not patched and the watcher not started"
+vmiUid="$(Oc 30 get vmi "${vm}" -o json | jq -er --arg vm "${vm}" --arg owner "${vmUid}" '
+    select(.kind == "VirtualMachineInstance" and .metadata.name == $vm and .status.phase == "Running"
+        and ([.metadata.ownerReferences[]? | select(.controller == true and .kind == "VirtualMachine"
+            and .name == $vm and .uid == $owner)] | length == 1))
+    | .metadata.uid | strings | select(length > 0)')" ||
+    Die "cannot verify that a Running VMI ${ns}/${vm} is controlled by VirtualMachine ${ns}/${vm} (uid ${vmUid}); the domain was not patched and the watcher not started"
+Oc 30 get pod "${pod}" -o json | jq -e --arg pod "${pod}" --arg vm "${vm}" --arg owner "${vmiUid}" '
+    select(.kind == "Pod" and .metadata.name == $pod and .status.phase == "Running"
+        and ([.metadata.ownerReferences[]? | select(.controller == true and .kind == "VirtualMachineInstance"
+            and .name == $vm and .uid == $owner)] | length == 1))' 1> /dev/null ||
+    Die "launcher Pod '${pod}' from the preflight metadata is not the Running virt-launcher Pod of VMI ${ns}/${vm} (uid ${vmiUid}); the domain was not patched and the watcher not started"
 # The watcher inherits the launcher Pod and domain preflight recorded; its bridge accepts the domain only as <ns>_<vm>,
 # which is what preflight records.
 export BSOD_DET__POD__NAME="${pod}" BSOD_DET__DOMAIN__NAME="${dom}"
