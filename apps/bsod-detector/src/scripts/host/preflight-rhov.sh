@@ -85,7 +85,9 @@ function RunTimed () {
     timeout --signal=TERM --kill-after=5 "${seconds}" "$@"
 }
 # Prints the size in bytes of Kubernetes quantity $1 (such as a PVC's .status.capacity.storage), rounded down to a whole
-# byte so that a capacity is never overstated. Accepted forms are those of Kubernetes: an optional '+', digits with an
+# byte so that a capacity is never overstated; with `up` as $2, a remaining fraction of a byte rounds up instead, so that a
+# requirement is never understated (an empty $2 means `down`; any other $2 returns 1). Accepted forms are those of
+# Kubernetes: an optional '+', digits with an
 # optional fraction ('5.', '.5' and '1.5' included), then no suffix, a binary suffix (Ki Mi Gi Ti Pi Ei: 1024^1..1024^6),
 # a decimal suffix (n u m k M G T P E: 1000^-3..1000^6) or a decimal exponent (e or E with a signed integer). Returns 1
 # without output for any other text, a negative value included, and for a value it cannot compute exactly in 64-bit shell
@@ -93,9 +95,11 @@ function RunTimed () {
 # than 4 digits, a fraction of more than 18 digits before a binary suffix, or 2^63 bytes or more.
 function QuantityBytes () {
     typeset quantity="${1?}"; (($#)) && shift
+    typeset rounding="${1:-down}"; (($#)) && shift
     typeset intPart='' fracPart='' suffix='' expSign='' digits=''
     # 10^18 < 2^63: the largest power of ten, and the most digits, that shell integers hold exactly.
-    typeset -i maxPow10=18 exp10=0 exp2=0 scale=1 quotient=0 remainder=0 fraction=0 i=0
+    typeset -i maxPow10=18 exp10=0 exp2=0 scale=1 quotient=0 remainder=0 fraction=0 i=0 up=0 bytes=0
+    case "${rounding}" in (down) ;; (up) up=1;; (*) return 1;; esac
     [[ "${quantity}" =~ ^[+]?([0-9]*)([.]([0-9]*))?(Ki|Mi|Gi|Ti|Pi|Ei|[numkMGTPE]|[eE]([-+]?)0*([0-9]{1,4}))?$ ]] || return 1
     intPart="${BASH_REMATCH[1]}" fracPart="${BASH_REMATCH[3]}" suffix="${BASH_REMATCH[4]}" expSign="${BASH_REMATCH[5]}"
     [[ -n "${intPart}${fracPart}" ]] || return 1
@@ -114,8 +118,8 @@ function QuantityBytes () {
     exp10=$((exp10 - ${#fracPart}))
     [[ -n "${digits}" ]] || { echo 0; return 0; }
     ((${#digits} <= maxPow10)) || return 1
-    # At most 18 digits divided by more than 10^18: below one byte.
-    if ((exp2 == 0 && exp10 < -maxPow10)); then echo 0; return 0; fi
+    # At most 18 digits divided by more than 10^18: more than zero and below one byte.
+    if ((exp2 == 0 && exp10 < -maxPow10)); then echo "${up}"; return 0; fi
     ((exp10 >= -maxPow10 && exp10 <= maxPow10)) || return 1
     for ((i = 0; i < (exp10 < 0 ? -exp10 : exp10); i++)); do scale=$((scale * 10)); done
     if ((exp2 > 0)); then
@@ -127,11 +131,18 @@ function QuantityBytes () {
             remainder=$((remainder * 2)) fraction=$((fraction * 2))
             ((remainder < scale)) || { remainder=$((remainder - scale)); fraction=$((fraction + 1)); }
         done
-        echo "$(((quotient << exp2) + (fraction << (exp2 - i))))"
+        bytes=$(((quotient << exp2) + (fraction << (exp2 - i))))
+        # A remainder left after exp2 steps is a fraction of a byte; rounding it up must not pass 2^63 - 1.
+        if ((up && remainder > 0)); then ((bytes < 0x7fffffffffffffff)) || return 1; bytes=$((bytes + 1)); fi
+        echo "${bytes}"
     elif ((exp10 >= 0)); then
         ((10#${digits} <= 0x7fffffffffffffff / scale)) || return 1
         echo "$((10#${digits} * scale))"
-    else echo "$((10#${digits} / scale))"
+    else
+        # Below 10^18, so rounding up cannot pass 2^63 - 1.
+        bytes=$((10#${digits} / scale))
+        if ((up && 10#${digits} % scale > 0)); then bytes=$((bytes + 1)); fi
+        echo "${bytes}"
     fi
     true
 }
@@ -450,14 +461,16 @@ vmMemory="$(jq -r '.spec.domain.resources.requests.memory // .spec.domain.memory
 [[ -n "${vmMemory}" ]] || Die 'cannot determine VM memory from the running VMI (need .spec.domain.resources.requests.memory or .spec.domain.memory.guest)'
 # KubeVirt requires memory-dump PVC capacity >= VMI memory × ~1.5 (ELF headers + filesystem overhead).
 # The VMI memory is read exactly as a Kubernetes quantity, with the same QuantityBytes as the PVC capacity it is compared
-# with (decimal suffixes are powers of 1000: 2G is 2000000000 bytes, 2Gi 2147483648; a fraction of a byte is rounded
-# down); a 50% overhead factor covers dump and FS metadata, rounded up.
-typeset -i vmMemoryBytes=0; vmMemoryBytes="$(QuantityBytes "${vmMemory}")" ||
+# with (decimal suffixes are powers of 1000: 2G is 2000000000 bytes, 2Gi 2147483648); a 50% overhead factor covers dump
+# and FS metadata, rounded up. A fraction of a byte rounds the memory up (`up`), so a fractional memory never understates
+# the minimum (it can overstate it by one byte); the capacity it is compared with is rounded down.
+typeset -i vmMemoryBytes=0; vmMemoryBytes="$(QuantityBytes "${vmMemory}" up)" ||
     Die "cannot parse VM memory value: ${vmMemory} (not a Kubernetes quantity preflight can read exactly)"
-typeset -i memDumpMinBytes=$(( (vmMemoryBytes * 3 + 1) / 2 ))   # ceil(1.5 × vmMemoryBytes)
-# A zero, negative or overflowed value (1.5 × a memory of 2^63/3 bytes or more wraps) would let any capacity pass.
-((vmMemoryBytes > 0 && memDumpMinBytes > vmMemoryBytes)) ||
+# Checked before the arithmetic: a zero memory, or one for which 3 × memory + 1 would pass 2^63 - 1, would let any
+# capacity pass.
+((vmMemoryBytes > 0 && vmMemoryBytes <= (0x7fffffffffffffff - 1) / 3)) ||
     Die "VM memory ${vmMemory} (read as ${vmMemoryBytes} bytes) is zero or too large to derive the memory-dump PVC minimum"
+typeset -i memDumpMinBytes=$(( (vmMemoryBytes * 3 + 1) / 2 ))   # ceil(1.5 × vmMemoryBytes)
 # Request size of a new memory-dump PVC: --to=iec-i already appends the "i" of the binary suffix and rounds up.
 typeset memDumpMinSize=''
 memDumpMinSize="$(LC_ALL=C numfmt --to=iec-i --suffix='' "${memDumpMinBytes}")" || Die "cannot format the memory-dump PVC minimum of ${memDumpMinBytes} bytes"
