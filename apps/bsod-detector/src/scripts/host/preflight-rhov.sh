@@ -463,13 +463,17 @@ vmMemory="$(jq -r '.spec.domain.resources.requests.memory // .spec.domain.memory
 # The VMI memory is read exactly as a Kubernetes quantity, with the same QuantityBytes as the PVC capacity it is compared
 # with (decimal suffixes are powers of 1000: 2G is 2000000000 bytes, 2Gi 2147483648); a 50% overhead factor covers dump
 # and FS metadata, rounded up. A fraction of a byte rounds the memory up (`up`), so a fractional memory never understates
-# the minimum (it can overstate it by one byte); the capacity it is compared with is rounded down.
-typeset -i vmMemoryBytes=0; vmMemoryBytes="$(QuantityBytes "${vmMemory}" up)" ||
+# the minimum (it can overstate it by one byte); the capacity it is compared with is rounded down. The memory's whole
+# bytes (rounded down) must be positive, so a memory below one byte is refused as zero.
+typeset -i vmMemoryBytes=0 vmMemoryWholeBytes=0
+vmMemoryBytes="$(QuantityBytes "${vmMemory}" up)" ||
+    Die "cannot parse VM memory value: ${vmMemory} (not a Kubernetes quantity preflight can read exactly)"
+vmMemoryWholeBytes="$(QuantityBytes "${vmMemory}")" ||
     Die "cannot parse VM memory value: ${vmMemory} (not a Kubernetes quantity preflight can read exactly)"
 # Checked before the arithmetic: a zero memory, or one for which 3 × memory + 1 would pass 2^63 - 1, would let any
-# capacity pass.
-((vmMemoryBytes > 0 && vmMemoryBytes <= (0x7fffffffffffffff - 1) / 3)) ||
-    Die "VM memory ${vmMemory} (read as ${vmMemoryBytes} bytes) is zero or too large to derive the memory-dump PVC minimum"
+# capacity pass; a positive memory below one byte (no whole byte) is refused with the zero memory.
+((vmMemoryWholeBytes > 0 && vmMemoryBytes <= (0x7fffffffffffffff - 1) / 3)) ||
+    Die "VM memory ${vmMemory} (read as ${vmMemoryWholeBytes} bytes) is zero or too large to derive the memory-dump PVC minimum"
 typeset -i memDumpMinBytes=$(( (vmMemoryBytes * 3 + 1) / 2 ))   # ceil(1.5 × vmMemoryBytes)
 # Request size of a new memory-dump PVC: --to=iec-i already appends the "i" of the binary suffix and rounds up.
 typeset memDumpMinSize=''

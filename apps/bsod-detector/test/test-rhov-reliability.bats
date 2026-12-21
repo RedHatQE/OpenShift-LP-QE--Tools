@@ -555,15 +555,18 @@ AssertNoPvcChange() {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   typeset memory='' vmiJson="$BATS_TMPDIR/vmi.json"
-  # Zero, and values for which 3 x memory + 1 would pass 2^63 - 1 (refused before that arithmetic): 6Ei, 4Ei and
-  # 3074457345618258.61k (3074457345618258610 bytes, just above the limit of 3074457345618258602). 8Ei, 2^63 bytes, is not
-  # even read (see the malformed requests below).
-  for memory in 0 6Ei 4Ei 3074457345618258.61k; do
+  # Zero, a positive memory below one byte (no whole byte, although it rounds up to one for the minimum), and values for
+  # which 3 x memory + 1 would pass 2^63 - 1 (refused before that arithmetic): 6Ei, 4Ei and 3074457345618258.61k
+  # (3074457345618258610 bytes, just above the limit of 3074457345618258602). 8Ei, 2^63 bytes, is not even read (see the
+  # malformed requests below).
+  for memory in 0 1m 999m .5 1e-30 6Ei 4Ei 3074457345618258.61k; do
     ResetPreflightRun "$BATS_TMPDIR/memory-new.json"
     jq --arg memory "$memory" '.spec.domain.resources.requests.memory = $memory' "$fixtures/vmi-running.json" > "$vmiJson"
     preflightEnvArr=(VMI_JSON="$vmiJson" MEMORY_PVC_JSON="$BATS_TMPDIR/memory-new.json"); RunPreflight
     AssertStoppedInStorage
     [[ "$output" == *"preflight-rhov: ERROR: [storage] VM memory $memory (read as "*" bytes) is zero or too large to derive the memory-dump PVC minimum"* ]]
+    # Zero and the memories below one byte are read as no whole byte.
+    case "$memory" in (0|1m|999m|.5|1e-30) [[ "$output" == *"VM memory $memory (read as 0 bytes)"* ]];; esac
     [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$BATS_TMPDIR/memory-new.json" ]
     [ "$(grep -c '^get pvc fixture-memory' "$OC_LOG" || true)" -eq 0 ]
   done
@@ -594,7 +597,6 @@ AssertNoPvcChange() {
   # 3000000000 bytes, which a 3G claim meets and 2999999999 bytes do not; a binary 2Gi needs 3221225472 bytes. An odd
   # byte count rounds 1.5 x up: 1000000001 bytes need 1500000002. A fractional memory is rounded up first, so it never
   # understates the minimum: 2000000000500m (2000000000.5 bytes) needs 3000000002, not the 3000000000 of its whole bytes.
-  # A positive memory below one byte (1m) reads as 1 byte and needs 2, as Kubernetes rounds it up.
   # The capacity is still rounded down: 3000000000500m counts as 3000000000 bytes, 2999999999999m as 2999999999. The
   # memory just below the largest whose minimum is computed (3 x memory + 1 below 2^63; plain digits stop at 18) gets it
   # without wrapping: 3074457345618258.6k is 3074457345618258600 bytes.
@@ -602,7 +604,7 @@ AssertNoPvcChange() {
   for item in '2G|3G|' '2e9|3G|' '2G|2999999999|3000000000' '2Gi|3G|3221225472' '2Gi|3Gi|' \
       '1000000001|1500000001|1500000002' '1000000001|1500000002|' \
       '2000000000500m|3000000000|3000000002' '2000000000500m|3000000001|3000000002' '2000000000500m|3000000002|' \
-      '1m|1|2' '2G|3000000000500m|' '2G|2999999999999m|3000000000' '3074457345618258.6k|24Gi|4611686018427387900'; do
+      '2G|3000000000500m|' '2G|2999999999999m|3000000000' '3074457345618258.6k|24Gi|4611686018427387900'; do
     jq --arg memory "${item%%|*}" '.spec.domain.resources.requests.memory = $memory' "$fixtures/vmi-running.json" > "$vmiJson"
     capacity="${item#*|}"; capacity="${capacity%%|*}"
     ResetPreflightRun; ServeMemoryPvcCapacity "$(jq -nc --arg capacity "$capacity" '{storage: $capacity}')"
