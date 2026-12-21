@@ -896,55 +896,110 @@ Each directory's README documents its files:
 | `src/spec/` | [Spec README](src/spec/README.md): templates for one disposable test VM, rendered with `envsubst` and applied by an operator; no script applies them |
 | `test/Pytest/` | [Pytest README](test/Pytest/README.md): the offline pytest suite, `fxtBSODdet` (guide in `docs/`) and the opt-in live watch in two terminals |
 
+The tracked files, as `LC_ALL=C.UTF-8 tree -a --dirsfirst --noreport apps/bsod-detector` lists them in a `git archive`
+export of the repository (no local or ignored files), with its non-breaking indentation spaces made plain; the
+comments are added by hand:
+
 ```text
-apps/bsod-detector/
-├── README.md (this file)
-├── .AI_README.md                              # Agent notes for this tool
-├── .AI_HISTORY.md                             # Significant changes and decisions
-├── src/
-│   ├── scripts/
-│   │   ├── bsod-pipeline/
+apps/bsod-detector
+├── src
+│   ├── data                                      # Shared JSON data: codes, policy, events, image, signals
+│   │   ├── README.md                             # Each data file and the scripts that read it
+│   │   ├── bugcheck-codes.json                   # Bug-check codes (reference data, not read at run time)
+│   │   ├── crash-control.json                    # Guest crash-dump policy, checked read-only by preflight
+│   │   ├── event-sources.json                    # Event log entries (reference data, not read at run time)
+│   │   ├── guestfs-image.json                    # Pinned default guestfs image (preflight probe, extraction)
+│   │   └── host-signals.json                     # Kernel-log patterns and Hyper-V enlightenments
+│   ├── scripts
+│   │   ├── bsod-pipeline
 │   │   │   ├── README.md
-│   │   │   └── bsod-runner.sh                 # Pipeline entry point
-│   │   ├── host/
+│   │   │   └── bsod-runner.sh                    # Pipeline entry point (passive watch)
+│   │   ├── guest
 │   │   │   ├── README.md
-│   │   │   ├── bsod-watcher.sh                # Watcher run by bsod-runner.sh
-│   │   │   ├── bridge--host-guest.py          # QGA bridge used by bsod-watcher.sh and preflight-rhov.sh
-│   │   │   ├── preflight-rhov.sh              # Pre-run validation
-│   │   │   ├── extract--guest-os--crash-info.sh       # Offline NTFS extraction
-│   │   │   ├── reliability.py                 # Artifact validation + summary
-│   │   │   └── collect-host-signals.sh        # KVM/Hyper-V signal parser
-│   │   └── guest/
+│   │   │   ├── configure--OS.ps1                 # Golden-image crash settings and page file (run by hand)
+│   │   │   └── validate-crash-settings.ps1       # Read-only check run by preflight-rhov.sh
+│   │   └── host
 │   │       ├── README.md
-│   │       ├── configure--OS.ps1              # Golden-image crash settings and page file (run by hand)
-│   │       └── validate-crash-settings.ps1    # Read-only check run by preflight-rhov.sh
-│   ├── spec/
-│   │   ├── README.md                          # Applying the templates (envsubst, order, S3 Secret, startup)
-│   │   ├── namespace.yaml                     # Namespace with Pod Security labels
-│   │   ├── source-dv.yaml                     # Golden image import from S3 (CDI DataVolume)
-│   │   ├── dv.yaml                            # VM root disk: CSI clone of the source (CDI DataVolume)
-│   │   └── vm-spec.yaml                       # Disposable test VM (KubeVirt VirtualMachine, runStrategy Manual)
-│   └── data/
-│       ├── README.md                          # Each data file and the scripts that read it
-│       ├── crash-control.json                 # CrashControl registry values
-│       ├── bugcheck-codes.json                # Windows bugcheck code database
-│       ├── event-sources.json                 # EventLog source definitions (reference data)
-│       ├── guestfs-image.json                 # Pinned default guestfs image (probe + offline extraction)
-│       └── host-signals.json                  # Host signal definitions
-└── test/
-    ├── run-tests.sh                           # Offline unittest and Bats suites
-    ├── test-*.bats, test-helper.bash          # Bats suites and their helper
-    ├── test_*.py                              # Python unit tests; shared samples in fixtures/
-    ├── bsod_fixture/libs/                     # Pytest fixture libraries (offline suite and live watch)
-    └── Pytest/
-        ├── README.md                          # Offline pytest suite; opt-in live watch in two terminals
-        ├── setup--fxt--BSODdet.sh.0           # Optional checkout-local .venv with requirements--pytest.txt
-        ├── run-tests--pytest.sh               # Offline pytest suite runner
-        ├── conftest.py                        # Offline suite: fixture registration and guards; never collects live/
-        ├── fixtures/BSODdet.py                # Opt-in fxtBSODdet fixture
-        ├── docs/guide--BSODdet.md             # Fixture guide
-        └── live/                              # Opt-in live passive watch, never collected offline
-            └── conftest.py                    # Live watch only: fxtBSODdet and its command-line options
+│   │       ├── bridge--host-guest.py             # QGA bridge for preflight and the watcher
+│   │       ├── bsod-watcher.sh                   # Watcher run by bsod-runner.sh
+│   │       ├── collect-host-signals.sh           # Host-signal parser (reads host-signals.json), run by the watcher
+│   │       ├── extract--guest-os--crash-info.sh  # Offline NTFS extraction
+│   │       ├── preflight-rhov.sh                 # Pre-run validation; writes the metadata
+│   │       └── reliability.py                    # Crash decision, artifact checks, summary
+│   └── spec                                      # Disposable test VM templates (envsubst)
+│       ├── README.md                             # Applying the templates: order, S3 Secret, startup
+│       ├── dv.yaml                               # VM root disk: CSI clone of the source
+│       ├── namespace.yaml                        # Namespace with Pod Security labels
+│       ├── source-dv.yaml                        # Golden image import from S3
+│       └── vm-spec.yaml                          # Test VM (runStrategy Manual)
+├── test
+│   ├── Pytest                                    # Offline pytest suite and opt-in live watch
+│   │   ├── docs
+│   │   │   └── guide--BSODdet.md                 # fxtBSODdet guide
+│   │   ├── fixtures
+│   │   │   ├── BSODdet.py                        # Opt-in fxtBSODdet fixture
+│   │   │   └── __init__.py
+│   │   ├── live                                  # Opt-in live passive watch, never collected offline
+│   │   │   ├── conftest.py                       # Live watch only: fxtBSODdet and its command-line options
+│   │   │   ├── pytest--live.ini                  # Live-only pytest configuration, used only via -c
+│   │   │   └── watch--BSODdet.py                 # The one live test: Watch() of the authorized VM (operator opt-in)
+│   │   ├── test--unit
+│   │   │   └── fixtures
+│   │   │       └── test_BSODdet.py               # Offline unit test of fxtBSODdet (inert process stand-in)
+│   │   ├── README.md                             # Suite README: setup, selection, live watch
+│   │   ├── conftest.py                           # Fixture registration and guards
+│   │   ├── pytest--offline.ini                   # Offline suite configuration
+│   │   ├── requirements--pytest.txt              # Test-only dependency (pytest)
+│   │   ├── run-tests--pytest.sh                  # Offline pytest suite runner
+│   │   ├── setup--fxt--BSODdet.sh.0              # Optional checkout-local .venv
+│   │   ├── test--artifacts.py                    # Offline test modules (test--<area>.py)
+│   │   ├── test--decisions.py
+│   │   ├── test--evidence-summary.py
+│   │   ├── test--extraction.py
+│   │   ├── test--guest-configuration.py
+│   │   ├── test--isolation.py
+│   │   ├── test--live-watch.py
+│   │   ├── test--removed-paths.py
+│   │   └── test--setup.py
+│   ├── bsod_fixture                              # Fixture libraries for the pytest suites
+│   │   ├── libs
+│   │   │   ├── __init__.py
+│   │   │   ├── artifacts.py
+│   │   │   ├── components.py
+│   │   │   └── isolation.py
+│   │   └── __init__.py
+│   ├── fixtures                                  # Synthetic cluster and domain samples shared by all three suites
+│   │   ├── domain-rootdisk.fixture
+│   │   ├── domstats-missing.json
+│   │   ├── domstats-no-progress.json
+│   │   ├── domstats-progress.json
+│   │   ├── pods-running.json
+│   │   ├── pvc-evidence.json
+│   │   ├── pvc-memory-dump.json
+│   │   ├── pvc-rootdisk.json
+│   │   ├── storageclass.json
+│   │   ├── vm-always.json
+│   │   ├── vm-manual.json
+│   │   ├── vmi-running.json
+│   │   └── volumesnapshotclass.json
+│   ├── run-tests.sh                              # Offline unittest and Bats suites (not the pytest suite)
+│   ├── test-bsod-runner.bats                     # Bats suites (test-*.bats)
+│   ├── test-bsod-watcher.bats
+│   ├── test-cross-references.bats
+│   ├── test-helper.bash                          # Shared Bats helper
+│   ├── test-host-signals.bats
+│   ├── test-json-validation.bats
+│   ├── test-pytest-setup.bats
+│   ├── test-rhov-reliability.bats
+│   ├── test_extractor_contract.py                # Python unittest modules (test_*.py)
+│   ├── test_guestfs_lifecycle.py
+│   ├── test_recovery.py
+│   ├── test_recursive_mapping.py
+│   └── test_reliability.py
+├── .AI_HISTORY.md                                # Significant changes and decisions
+├── .AI_README.md                                 # Agent notes for this tool
+├── .gitignore                                    # Build artifacts, runtime output, the pytest .venv
+└── README.md                                     # (this file)
 ```
 
 ---
