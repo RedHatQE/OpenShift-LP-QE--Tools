@@ -321,10 +321,15 @@ function PrepareRun () {
         CheckRecordedImage
     fi
     [[ "${metaArr[namespace]}" == "${cfgArr[ns]}" && "${metaArr[vm]}" == "${cfgArr[vm]}" ]] || Die 'metadata target does not match watcher target'
-    # The offline extraction needs the guest PVC: metadata without it is refused here, before arming, rather than after the
-    # VM stop. StopVMAndRecover still checks that the PVC is Bound and not being deleted.
+    # The offline extraction needs the guest PVC: metadata without it, or with a name preflight-rhov.sh would refuse, is refused
+    # here, before arming, rather than after the VM stop. The pattern is exactly preflight's ValidName (a Kubernetes DNS label,
+    # no length limit), so given metadata meets the same name rule as the metadata preflight writes. The refused name is shown
+    # shell-quoted, so control characters in given metadata reach the terminal and logs escaped. StopVMAndRecover still
+    # checks that the PVC is Bound and not being deleted.
     [[ -n "${metaArr[guestPvc]:-}" ]] ||
         Die "missing or invalid \`.guestPvc\` in preflight metadata ${metadataFile}: the offline extraction needs the guest PVC, so this run cannot arm"
+    [[ "${metaArr[guestPvc]}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] ||
+        Die "invalid \`.guestPvc\` in preflight metadata ${metadataFile}: guest-PVC ${metaArr[guestPvc]@Q} is not a valid Kubernetes DNS label (as preflight-rhov.sh requires), so this run cannot arm"
     # The identity StopVMAndRecover checks again and hands to the extractor is verified here, before any run file is written.
     CheckRunDirIdentity 'when the watcher read its metadata' 'nothing is written there and the watcher does not arm'
     # Target of bridge--host-guest.py. It derives the domain <ns>_<vm>, which is what preflight-rhov.sh records as .domain.

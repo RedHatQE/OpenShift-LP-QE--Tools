@@ -54,8 +54,9 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
   sees it. Right after reading the metadata (with `--metadata`, before any run file, cluster or guest call; a standalone
   watcher reads the metadata its own preflight wrote into the new run directory), it refuses metadata whose
   `recoveryImageContract` is missing or not `bash+guestfish-v2`, whose `recoveryImage` is missing or not digest-pinned,
-  or whose `guestPvc` is not a non-empty one-line string (the offline extraction needs it, so the run is refused before
-  arming and the VM is never stopped for a run that cannot recover), and a `--guestfs-image` or
+  or whose `guestPvc` is not a non-empty one-line string matching preflight's `ValidName` pattern (lowercase
+  alphanumerics and `-`, alphanumeric at both ends, no length limit), which the offline extraction needs, so the run
+  is refused before arming and the VM is never stopped for a run that cannot recover, and a `--guestfs-image` or
   `BSOD_DET__GUEST_FS__CTR_IMG` that differs from it. Metadata of an earlier preflight (`v1`)
   cannot arm a run: its `recoveryImage` was only probed, never validated for the extraction, so the watcher neither
   upgrades nor completes it and asks for a fresh run (`bsod-runner.sh`, or the watcher without `--metadata`).

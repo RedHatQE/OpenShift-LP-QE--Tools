@@ -1121,6 +1121,40 @@ AssertRecoveryFailed() {
   AssertStoppedBeforeArming 'event watcher exited before arming'
 }
 
+@test 'watcher arming: a guest PVC name preflight-rhov.sh would refuse stops the watcher before arming; names it accepts still arm' {
+  typeset dir="${BATS_TMPDIR}/guest-pvc-name/src/scripts/host" outDir="${BATS_TMPDIR}/evidence/synthetic-run" name='' pattern=''
+  typeset long=''; long="a$(printf 'b%.0s' {1..68})c"
+  MakeWatcherCopy "${dir}" bridge
+  # The name rule is preflight's ValidName, read from preflight-rhov.sh itself: the watcher's guard uses that exact pattern, and
+  #   each case below is classified by it, so the watcher refuses the names preflight refuses and adds no length or other rule.
+  pattern="$(sed -nE 's/^ *\[\[ "\$\{value\}" =~ (.+) \]\] \|\| Die "\$\{label\} .* is not a valid Kubernetes DNS label"$/\1/p' \
+    "${REPO_ROOT}/src/scripts/host/preflight-rhov.sh")"
+  [ "${pattern}" = '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$' ]
+  [ "$(grep -cF "[[ \"\${metaArr[guestPvc]}\" =~ ${pattern} ]] ||" "${REPO_ROOT}/src/scripts/host/bsod-watcher.sh")" -eq 1 ]
+  # Benign malformed names, as in hand-written metadata: nothing runs (no ping, event watch, VM stop or run file) and no
+  #   readiness is published, instead of the watcher stopping the VM and failing at the guest PVC probe afterwards. The
+  #   message shows the name shell-quoted, so the tab arrives escaped.
+  for name in Bad_Name Synthetic-PVC -synthetic synthetic- synthetic.pvc 'synthetic pvc' synthetic/pvc $'synthetic\tpvc'; do
+    echo "refused: ${name}"
+    [[ ! "${name}" =~ ${pattern} ]]
+    armArgArr=()
+    metaGuestPvc="${name}" RunArm "${dir}" 0
+    [ "${status}" -eq 1 ]
+    grep -qxF "bsod-watcher: ERROR: invalid \`.guestPvc\` in preflight metadata ${BATS_TMPDIR}/metadata.json: guest-PVC ${name@Q} is not a valid Kubernetes DNS label (as preflight-rhov.sh requires), so this run cannot arm" <<<"${output}"
+    [ ! -e "${MOCK_DIR}/calls" ]; [ ! -e "${MOCK_DIR}/timeout-calls" ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+    [ -d "${outDir}" ]; [ -z "$(ls -A "${outDir}")" ]
+  done
+  # Names preflight accepts, one of them longer than 63 characters (preflight sets no length limit), arm as before: the watcher
+  #   reaches its ping and event watch.
+  for name in synthetic-pvc a 0 pvc-0-a "${long}"; do
+    echo "accepted: ${name}"
+    [[ "${name}" =~ ${pattern} ]]
+    armArgArr=()
+    metaGuestPvc="${name}" RunArm "${dir}" 0
+    AssertStoppedBeforeArming 'event watcher exited before arming'
+  done
+}
+
 @test 'watcher startup: legacy, unpinned or conflicting image settings stop a standalone watcher before preflight' {
   typeset dir="${BATS_TMPDIR}/standalone/src/scripts/host" item='' other=''
   other="registry.test/other@sha256:$(printf '8%.0s' {1..64})"
