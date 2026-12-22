@@ -799,8 +799,8 @@ bsod-pipeline/bsod-runner.sh [--mode watch]
   ├── host/bsod-watcher.sh --metadata recovery-metadata.json (background)
   │               ├── Arm: ping via bridge--host-guest.py, Panicked event watch, publish watcher-ready
   │               ├── Ping every 5s → crash decision (reliability.py)
-  │               ├── Capture domain-bsod.xml, screenshot, vm-memory.elf.tar.gz, host signals
-  │               ├── Dump progress monitor (disk write quiescence)
+  │               ├── Capture domain-bsod.xml, screenshot, vm-memory.elf.tar.gz, host signals (disk writes sampled, logged only)
+  │               ├── Fresh post-capture disk-write quiet window (--idle-samples within --quiesce-wait), else a best-effort stop
   │               ├── Stop the VM (never restarted)
   │               ├── extract--guest-os--crash-info.sh (metadata-only offline NTFS archive, recorded guestfs image)
   │               └── evidence-summary.json

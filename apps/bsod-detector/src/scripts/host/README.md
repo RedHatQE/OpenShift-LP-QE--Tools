@@ -45,9 +45,33 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
   or after it ends the watch as expired, without capture or a VM stop, also when the crash began shortly before the
   deadline (the watcher cannot tell when it began), and logs `capture decision completed after the armed deadline`.
 - Captures `domain-bsod.xml`, a screenshot, the KubeVirt memory dump (downloaded with `--port-forward` through a
-  VirtualMachineExport it creates and then deletes by name and UID) and host signals, monitors dump write progress, stops the
-  VM and runs `extract--guest-os--crash-info.sh --metadata` with `BSOD_DET__GUEST_FS__CTR_IMG` set to the metadata's
-  `recoveryImage`, the guestfs image preflight probed. It never restarts the VM.
+  VirtualMachineExport it creates and then deletes by name and UID) and host signals, samples the dump write progress (next
+  point), stops the VM and runs `extract--guest-os--crash-info.sh --metadata` with `BSOD_DET__GUEST_FS__CTR_IMG` set to the
+  metadata's `recoveryImage`, the guestfs image preflight probed. It never restarts the VM.
+- Dump write progress: the guest disk's write counter (`virsh domstats --block` for the recorded disk target, evaluated by
+  `reliability.py progress-step`) is sampled every `--interval` seconds. During the screenshot, memory dump and host-signal
+  captures, a background sampler only logs it (`[during capture, informational only]`): what it sees, a quiet result (even
+  `complete`) or statistics that stay unavailable for five samples in a row (after which it stops), is never carried
+  forward, because writes can resume while the capture runs (a memory export can outlast an idle window). Once the capture
+  returns, the watcher stops that sampler and waits until it has exited: a domstats read in progress finishes first and is
+  not evaluated. It then requires a fresh window in a separate state file: a new baseline, then `--idle-samples` (default
+  3) consecutive valid samples without write progress. Write progress starts the count again, and an unavailable or invalid
+  sample (a regressed counter included) discards the window, so the next valid sample is a fresh baseline. When the window
+  is not confirmed (the deadline below passes, or the statistics stay unavailable for five samples in a row), the watcher
+  records `dump-completion` stage errors, which fail the summary, and still stops the VM, best effort; a terminated
+  virt-launcher pod is then logged as expected instead of recorded as a statistics failure, but the window stays
+  unconfirmed. A confirmed window shows only that no writes were seen during it: writes between its last sample and the
+  stop are not observed, so it does not prove that Windows finished writing the dump, and the later archive check does not
+  either.
+- Dump write progress timing: `--quiesce-wait` (default 900 s) is the nominal budget, counted from the end of the capture;
+  the wait for the sampler counts against it. Only a window sample that completes before that deadline counts, and no
+  window request or pause starts after it. The VM stop is requested right after a confirmed window, so it comes at least
+  `--idle-samples` × `--interval` seconds (15 s by default) after the capture. Past the budget, requests still running end
+  by bounded process teardown: each window request (domstats read, evaluation, pod-phase read) gets only the time left,
+  and each request of the capture sampler at most `--quiesce-wait` seconds (and its own 30 s or 20 s), so the one in
+  progress at the handoff ends by the deadline too; `timeout(1)` sends TERM at the end of that time and KILL 5 s later,
+  and the watcher's clock counts whole seconds. So the best-effort path starts at most about `--quiesce-wait` + 6 s after
+  the capture. At exit, the cleanup waits for the sampler's request in progress within the same bounds.
 - At startup, before preflight or any run file, it refuses an unpinned `--guestfs-image` or `BSOD_DET__GUEST_FS__CTR_IMG`,
   the two set to different images, and a legacy image setting that is not accepted (see
   [Legacy image settings](#legacy-image-settings)); an accepted one is dropped, so neither its preflight nor the extractor
@@ -498,9 +522,11 @@ including a failed preflight and the armed deadline.
   ├─ bsod-watcher.sh (background)
   │    ├─ Ping via bridge--host-guest.py every 5s
   │    ├─ Capture decision after QGA miss threshold plus domain/VMI/pod evidence, or current KubeVirt Panicked event
+  │    ├─ StartDumpMonitor: disk-write baseline, then a background sampler during the captures (informational only)
   │    ├─ CaptureScreenshot, CaptureMemory (→ vm-memory.elf.tar.gz)
   │    ├─ CaptureHostSignals
-  │    ├─ WaitForDumpMonitor (non-fatal on failure)
+  │    ├─ WaitForDumpMonitor: stop the sampler, then a fresh window of --idle-samples idle samples within --quiesce-wait
+  │    │    (not confirmed: dump-completion stage error, and the VM is still stopped, best effort)
   │    ├─ StopVMAndRecover: stop the VM; within 120s confirm Stopped, launcher Pod gone, guest PVC Bound
   │    ├─ extract--guest-os--crash-info.sh
   │    │    ├─ Require target VM printableStatus Stopped

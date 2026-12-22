@@ -5,7 +5,8 @@ umask 077
 #   preflight  Run preflight-rhov.sh into a new run directory, or accept the metadata it already wrote (--metadata, --run-id).
 #   arm        Ping the guest through bridge--host-guest.py, start the pvpanic event watch and publish --ready-file.
 #   watch      Ping the guest through the bridge; after missed pings reliability.py decides whether the evidence shows a crash.
-#   respond    Capture evidence, wait for the dump, stop the VM and run the offline extractor.
+#   respond    Capture evidence while sampling the dump writes, require a fresh quiet window after the capture (else stop
+#              best effort), stop the VM and run the offline extractor.
 #   expired    No capture decision completed before the armed timeout: record it, write the summary and exit 1 (no VM stop).
 # The VM is never restarted. Options: see ParseArgs (--help prints a short usage). Environment names and defaults: see cfgArr below.
 
@@ -23,8 +24,8 @@ typeset -A cfgArr=(
     [summaryMode]='natural-rhov'    # reliability.py write-summary mode of this passive watcher (fixed)
     [interval]=5                    # --interval: seconds between bridge pings and dump progress samples
     [miss]=2                        # --miss: missed pings before the crash decision
-    [quiesceWait]=900               # --quiesce-wait: seconds to wait for crash dump writes to quiesce
-    [idleSamples]=3                 # --idle-samples: idle disk samples that count as quiesced
+    [quiesceWait]=900               # --quiesce-wait: seconds after the evidence capture to confirm that dump writes quiesced
+    [idleSamples]=3                 # --idle-samples: consecutive idle disk samples, after a fresh baseline, that count as quiesced
     # Preflight inputs, used only when preflight runs here (no --metadata). Unset ones are not forwarded, so preflight-rhov.sh
     # applies its own default (named in parentheses).
     [evidenceMount]=''              # --evidence-mount, else BSOD_DET__EVIDENCE__MOUNT, else --out; always forwarded
@@ -64,9 +65,10 @@ typeset stageErrors=''              # ${outDir}/stage-errors.jsonl
 typeset pipelineLog=''              # ${outDir}/watcher.log
 typeset runDir=''                   # Private temporary directory, removed on exit.
 typeset pvpanicFile=''              # Output of the pvpanic event watch.
-typeset progressFile=''             # State of the dump progress monitor.
+typeset progressFile=''             # State of the dump progress sampler of the evidence capture.
+typeset confirmFile=''              # State of the post-capture quiet window (see ConfirmDumpQuiescence).
 typeset pvpanicPid=''               # Event watch (process group leader).
-typeset progressPid=''              # Background dump progress monitor.
+typeset progressPid=''              # Background dump progress sampler (see MonitorDumpProgress).
 typeset -i isMemoryAssociated=0     # A KubeVirt memory dump is associated with the VM; removed on exit.
 typeset createdExport=''            # VirtualMachineExport this run created, and the UID the API server assigned to it:
 typeset createdExportUid=''         # the only export the run ever deletes (see DeleteCreatedExport).
@@ -88,6 +90,9 @@ function WriteSummary () {
         --namespace "${cfgArr[ns]}" --run-id "${runId}" --filename evidence-summary.json
 }
 function StopProgressMonitor () {
+    # Stops the background dump progress sampler, if any, and waits until it has exited. MonitorDumpProgress acts on the TERM
+    # once its current command has returned (a pause ends at once), so a request in progress ends first, within its own bound
+    # (at most --quiesce-wait, plus RunTimed's 5s grace), and nothing the sampler started is left running.
     [[ -n "${progressPid}" ]] || return 0
     kill "${progressPid}" 2>/dev/null || true; wait "${progressPid}" 2>/dev/null || true; progressPid=''
 }
@@ -112,13 +117,16 @@ function Cleanup () {
         wait "${downloadPid}" 2>/dev/null || true
         downloadPid=''
     fi
-    StopProgressMonitor
+    # The dump progress sampler is asked to stop now but waited for only after the cluster cleanup, so that its domstats read
+    # in progress cannot delay that cleanup; it has exited before its state in runDir is removed.
+    [[ -z "${progressPid}" ]] || kill "${progressPid}" 2>/dev/null || true
     StopEventWatch
     DeleteCreatedExport 1>&2
     if ((isMemoryAssociated)) && [[ -n "${cfgArr[vm]}" && -n "${cfgArr[ns]}" ]]; then
         RunTimed 60 virtctl memory-dump remove "${cfgArr[vm]}" -n "${cfgArr[ns]}" >/dev/null 2>&1 || true
         isMemoryAssociated=0
     fi
+    StopProgressMonitor
     [[ -z "${runDir}" ]] || rm -rf "${runDir}"
     [[ -z "${outDir}" ]] || rm -f "${outDir}/.domain-bsod.xml.tmp"
     true
@@ -340,6 +348,7 @@ function PrepareRun () {
     runDir="$(mktemp -d "${TMPDIR:-/tmp}/bsod-watcher.XXXXXX")"
     pvpanicFile="${runDir}/pvpanic.current"
     progressFile="${runDir}/dump-progress.json"
+    confirmFile="${runDir}/dump-confirm.json"
 }
 
 # ==== Phase: arm ====
@@ -408,8 +417,18 @@ function Watch () {
 
 # ==== Phase: respond (evidence capture) ====
 function IsPodTerminated () {
+    # IsPodTerminated PHASE_REF [DEADLINE]: the virt-launcher pod phase goes to PHASE_REF (Unknown when unreadable); true when
+    # the pod has terminated. With DEADLINE (a SECONDS value), the read ends by it too, and no time left gives Unknown.
     typeset -n phaseRef="${1:?}"
-    phaseRef="$(oc --request-timeout=30s get pod "${metaArr[launcherPod]}" -n "${cfgArr[ns]}" -o jsonpath='{.status.phase}' 2>/dev/null || echo 'Unknown')"
+    typeset podDeadline="${2:-}" podSeconds=''
+    if [[ -z "${podDeadline}" ]]; then
+        phaseRef="$(oc --request-timeout=30s get pod "${metaArr[launcherPod]}" -n "${cfgArr[ns]}" -o jsonpath='{.status.phase}' 2>/dev/null || echo 'Unknown')"
+    elif podSeconds="$(BoundedSeconds "${podDeadline}" 30)"; then
+        phaseRef="$(RunTimed "${podSeconds}" oc --request-timeout="${podSeconds}s" get pod "${metaArr[launcherPod]}" -n "${cfgArr[ns]}" \
+            -o jsonpath='{.status.phase}' 2>/dev/null || echo 'Unknown')"
+    else
+        phaseRef='Unknown'
+    fi
     [[ "${phaseRef}" == Failed || "${phaseRef}" == Succeeded ]]
 }
 function CaptureDomainXml () {
@@ -589,55 +608,150 @@ function CaptureCrashEvidence () {
 }
 
 # ==== Phase: respond (crash dump progress monitor) ====
+# The guest disk's write counter is sampled at the --interval cadence in two phases, each with its own reliability.py state file
+# in runDir. During the evidence capture a background sampler (MonitorDumpProgress) only logs: what it sees, a quiet result or
+# failing statistics, is informational and never carried forward, because writes can resume while the capture runs (a memory
+# export can outlast an idle window). Once the capture has returned, WaitForDumpMonitor stops that sampler and waits until it has
+# exited, so that no sample begun before then can count and no two samplers ever run at once; ConfirmDumpQuiescence then requires
+# a fresh window, a new baseline followed by --idle-samples consecutive valid samples without write progress, within --quiesce-wait
+# seconds of the end of the capture. Only that window confirms the quiescence, right before StopVMAndRecover requests the stop.
+# Otherwise the VM is still stopped, best effort, after a dump-completion stage error. A confirmed window shows only that no
+# writes were seen during it: writes between its last sample and the stop are not observed, and it does not prove that Windows
+# completed the dump.
+# Budget and teardown: --quiesce-wait is the nominal budget; only a window sample that completes before it counts. Requests
+# still running then end by bounded teardown: each is limited to the time left (the capture sampler's requests to
+# --quiesce-wait as well), and RunTimed kills one that ignores the TERM 5s later; SECONDS counts whole seconds.
+
+# BoundedSeconds DEADLINE CAP: prints CAP, or the seconds left before DEADLINE (a SECONDS value) when fewer; with an empty
+# DEADLINE, CAP. Returns 1, printing nothing, when no time is left.
+function BoundedSeconds () {
+    typeset boundDeadline="${1?}"
+    typeset -i boundCap="${2:?}" boundLeft=0
+    [[ -n "${boundDeadline}" ]] || { echo "${boundCap}"; return 0; }
+    boundLeft=$((boundDeadline - SECONDS))
+    ((boundLeft > 0)) || return 1
+    echo "$((boundLeft < boundCap ? boundLeft : boundCap))"
+}
 function ProgressSample () {
-    # Returns 0 when writes have quiesced, 1 while still in progress, 2 when statistics are unavailable.
-    typeset raw='' decision=''
-    raw="$(oc --request-timeout=30s exec -n "${cfgArr[ns]}" "${metaArr[launcherPod]}" -- virsh domstats --block "${metaArr[domain]}" \
-        2>>"${pipelineLog}")" || return 2
-    decision="$(printf '%s\n' "${raw}" | RunTimed 20 python3 "${scriptDir}/reliability.py" progress-step --device "${metaArr[diskTarget]}" \
-        --state "${progressFile}" --idle-samples "${cfgArr[idleSamples]}")" || return 2
-    Log "dump progress: $(jq -r '"\(.status) (\(.reason), writes=\(.writeBytes))"' <<<"${decision}")"
+    # ProgressSample STATE LABEL [DEADLINE] [STOP_FLAG] [LIMIT]: one disk sample, advanced in the reliability.py state file STATE
+    # and logged with LABEL. Returns 0 when that state machine reports --idle-samples consecutive idle samples (complete), 1 while
+    # it waits, and 2 when the statistics or their evaluation are unavailable, or no time is left before DEADLINE (a SECONDS
+    # value). The domstats read is bounded by 30s and the evaluation by 20s, or by LIMIT seconds or the time left before
+    # DEADLINE when less. When the variable STOP_FLAG names is not 0 once the read has returned, the evaluation is skipped (2).
+    typeset state="${1:?}" label="${2:?}" deadline="${3:-}" stopFlag="${4:-}" limit="${5:-}" raw='' decision='' seconds=''
+    typeset -i readCap=30 evalCap=20
+    if [[ -n "${limit}" ]]; then ((readCap <= limit)) || readCap=${limit}; ((evalCap <= limit)) || evalCap=${limit}; fi
+    seconds="$(BoundedSeconds "${deadline}" "${readCap}")" || return 2
+    raw="$(RunTimed "${seconds}" oc --request-timeout="${seconds}s" exec -n "${cfgArr[ns]}" "${metaArr[launcherPod]}" -- \
+        virsh domstats --block "${metaArr[domain]}" 2>>"${pipelineLog}")" || return 2
+    [[ -z "${stopFlag}" ]] || ((${!stopFlag} == 0)) || return 2
+    seconds="$(BoundedSeconds "${deadline}" "${evalCap}")" || return 2
+    decision="$(printf '%s\n' "${raw}" | RunTimed "${seconds}" python3 "${scriptDir}/reliability.py" progress-step \
+        --device "${metaArr[diskTarget]}" --state "${state}" --idle-samples "${cfgArr[idleSamples]}")" || return 2
+    Log "dump progress: $(jq -r '"\(.status) (\(.reason), writes=\(.writeBytes))"' <<<"${decision}") [${label}]"
     [[ "$(jq -r .status <<<"${decision}")" == complete ]]
 }
 function MonitorDumpProgress () {
-    typeset -i deadline=$((SECONDS + cfgArr[quiesceWait]))
-    typeset -i sampleStatus=0 statFailures=0 maxStatFailures=5
-    typeset podPhase=''
-    while ((SECONDS < deadline)); do
-        if ProgressSample; then return 0; else sampleStatus=$?; fi
+    # The background sampler of the evidence capture (StartDumpMonitor starts it once the baseline is taken). It samples at the
+    # --interval cadence and only logs; a complete result is informational. It stops once asked to with TERM (WaitForDumpMonitor,
+    # Fatal or Cleanup), once the watcher process is gone, or after maxStatFailures consecutive unavailable samples (logged; the
+    # post-capture window still decides). Each of its requests is bounded by --quiesce-wait as well, so one in progress when
+    # the capture returns ends by the window's deadline (plus RunTimed's 5s grace). Bash runs the TERM trap once the current
+    # command has returned: a domstats read in progress finishes and is not evaluated (an evaluation in progress finishes); the
+    # trap also ends a pause at once. So nothing the sampler started outlives it.
+    typeset -i sampleStatus=0 statFailures=0 maxStatFailures=5 isStopRequested=0 pausePid=0
+    trap 'isStopRequested=1; ((pausePid == 0)) || kill "${pausePid}" 2>/dev/null || true' TERM
+    while ((! isStopRequested)) && kill -0 "$$" 2>/dev/null; do
+        if ProgressSample "${progressFile}" 'during capture, informational only' '' isStopRequested "${cfgArr[quiesceWait]}"; then
+            sampleStatus=0
+        else
+            sampleStatus=$?
+        fi
+        ((! isStopRequested)) || break
         if ((sampleStatus != 2)); then
             statFailures=0
         elif ((++statFailures < maxStatFailures)); then
             Log "dump progress: virsh domstats transient failure (${statFailures}/${maxStatFailures}), retrying..."
         else
-            if IsPodTerminated podPhase; then Log "dump progress: virt-launcher pod is ${podPhase} — dump monitor skipped (expected)"
-            else RecordError dump-completion 'disk statistics or progress evaluation failed/timed out'; fi
-            return 1
+            Log "WARN: dump progress: disk statistics unavailable for ${maxStatFailures} samples in a row during the evidence capture; sampling stops until the post-capture window"
+            break
         fi
-        sleep "${cfgArr[interval]}"
+        sleep "${cfgArr[interval]}" & pausePid=$!
+        ((isStopRequested)) || wait "${pausePid}" || true
+        ((! isStopRequested)) || kill "${pausePid}" 2>/dev/null || true
+        wait "${pausePid}" 2>/dev/null || true; pausePid=0
     done
-    if [[ "$(jq -r '.observedProgress // false' "${progressFile}" 2>/dev/null || echo false)" == true ]]; then
-        RecordError dump-completion 'write progress did not quiesce before the wall-clock deadline'
-    else
-        RecordError dump-completion 'no write progress was observed before the wall-clock deadline'
-    fi
-    return 1
+    return 0
 }
 function StartDumpMonitor () {
     typeset -i sampleStatus=0
-    if ProgressSample; then RecordError dump-completion 'unexpected completed state at baseline'; return 1; else sampleStatus=$?; fi
+    if ProgressSample "${progressFile}" 'capture baseline'; then
+        RecordError dump-completion 'unexpected completed state at baseline'; return 1
+    else
+        sampleStatus=$?
+    fi
     ((sampleStatus == 1)) || { RecordError dump-completion 'cannot establish bounded pre-capture disk-write baseline'; return 1; }
     [[ -f "${progressFile}" ]] || { RecordError dump-completion 'cannot establish pre-capture disk-write baseline'; return 1; }
     MonitorDumpProgress & progressPid=$!
 }
-function WaitForDumpMonitor () {
-    typeset -i monitorStatus=0
-    wait "${progressPid}" || monitorStatus=$?
-    progressPid=''
-    if ((monitorStatus != 0)); then
-        Log 'WARN: dump progress monitor did not confirm completion — proceeding (captured artifact may still be valid)'
-        RecordError dump-completion 'dump progress monitor failed; recovery will validate artifact integrity'
+function ConfirmDumpQuiescence () {
+    # ConfirmDumpQuiescence DEADLINE: the post-capture window. Samples at the --interval cadence into confirmFile, from a fresh
+    # baseline, until --idle-samples consecutive valid samples show no write progress (returns 0). Write progress starts the count
+    # again; an unavailable or invalid sample (a regressed write counter included) discards the state, so the next valid sample is
+    # a fresh baseline. Returns 1, with the reason recorded, when DEADLINE (a SECONDS value) passes first, or when the statistics
+    # stay unavailable for maxStatFailures consecutive samples (a terminated virt-launcher pod is logged as expected instead of
+    # recorded). Every request and pause is limited to the time left before DEADLINE (RunTimed gives a request that ignores
+    # the TERM 5s more), and a sample that completes at or after DEADLINE never counts.
+    typeset -i deadline="${1:?}" sampleStatus=0 statFailures=0 maxStatFailures=5 pause=0
+    typeset podPhase=''
+    rm -f "${confirmFile:?}"
+    Log "dump progress: post-capture window: a fresh baseline, then ${cfgArr[idleSamples]} consecutive idle samples, within $((deadline > SECONDS ? deadline - SECONDS : 0))s"
+    while ((SECONDS < deadline)); do
+        if ProgressSample "${confirmFile}" 'post-capture window' "${deadline}"; then
+            ((SECONDS >= deadline)) || return 0
+            Log 'dump progress: the last sample of the post-capture window completed at or after its deadline and does not count'
+            break
+        else
+            sampleStatus=$?
+        fi
+        if ((sampleStatus == 1)); then
+            statFailures=0
+        elif ((SECONDS < deadline)); then
+            rm -f "${confirmFile}"
+            if ((++statFailures >= maxStatFailures)); then
+                if IsPodTerminated podPhase "${deadline}"; then
+                    Log "dump progress: virt-launcher pod is ${podPhase} — post-capture window skipped (expected)"
+                else
+                    RecordError dump-completion 'disk statistics or progress evaluation failed/timed out after the evidence capture'
+                fi
+                return 1
+            fi
+            Log "dump progress: virsh domstats transient failure (${statFailures}/${maxStatFailures}); the post-capture window starts again"
+        fi
+        pause=$((deadline - SECONDS)); ((pause <= cfgArr[interval])) || pause=${cfgArr[interval]}
+        ((pause <= 0)) || sleep "${pause}"
+    done
+    if [[ "$(jq -r '.observedProgress // false' "${confirmFile}" 2>/dev/null || echo false)" == true ]]; then
+        RecordError dump-completion "write progress did not quiesce within ${cfgArr[quiesceWait]}s after the evidence capture"
+    else
+        RecordError dump-completion "no window of ${cfgArr[idleSamples]} consecutive idle samples within ${cfgArr[quiesceWait]}s after the evidence capture"
     fi
+    return 1
+}
+function WaitForDumpMonitor () {
+    # Runs once the evidence capture has returned, right before StopVMAndRecover: stops the capture's sampler and waits until it
+    # has exited (its request in progress, if any, counts against the deadline and ends by it, plus RunTimed's 5s grace), then
+    # requires the post-capture window within --quiesce-wait seconds of the end of the capture, whatever the sampler saw.
+    # Unconfirmed, the stop is best effort: logged, recorded, and the respond phase goes on.
+    typeset -i deadline=$((SECONDS + cfgArr[quiesceWait]))
+    StopProgressMonitor
+    if ConfirmDumpQuiescence "${deadline}"; then
+        Log "dump progress: post-capture window confirmed (${cfgArr[idleSamples]} consecutive idle samples); requesting the VM stop next"
+        return 0
+    fi
+    Log 'WARN: dump write quiescence after the evidence capture is not confirmed — stopping the VM best effort (the page file may be incomplete)'
+    RecordError dump-completion 'dump write quiescence after the evidence capture is not confirmed; the VM is stopped best effort'
+    true
 }
 
 # ==== Phase: respond (stop and recovery) ====

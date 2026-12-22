@@ -9,6 +9,9 @@
 # and the real 1 s pause of Arm: without bridge--host-guest.py next to it the watcher stops before any command; with it, the
 # arming ping runs the bridge on the target of synthetic preflight metadata and the watcher stops before it arms. They use copies
 # of the watcher next to an inert file at the bridge's path, and the shipped watcher next to the real bridge.
+# The dump write progress tests run the watcher's own capture-time sampler, its stop at the handoff and the post-capture quiet
+# window before the stop, with a mocked `oc` and a stand-in that runs the real reliability.py progress-step on scripted write
+# counters; one of them stops the sampler on the real clock.
 
 load test-helper
 
@@ -51,13 +54,14 @@ teardown() {
 }
 
 # MakeMocks: every command the tested functions run, each recorded in order in MOCK_DIR/calls; anything unexpected is also recorded
-# in MOCK_DIR/unexpected and fails. MOCK_BIN holds the shared timeout(1) shim and summary writer; MOCK_BIN/recovery holds the `oc`
-# and `virtctl` of the stop and recovery, MOCK_BIN/export those of the memory dump export, MOCK_BIN/watch those of the watch
+# in MOCK_DIR/unexpected and fails. MOCK_BIN holds the shared timeout(1) shim, summary writer and progress-step stand-in;
+# MOCK_BIN/recovery holds the `oc` and `virtctl` of the stop and recovery, MOCK_BIN/dump those of the dump progress tests (in
+# front of the recovery ones), MOCK_BIN/export those of the memory dump export, MOCK_BIN/watch those of the watch
 # loop, MOCK_BIN/arm the bridge stand-in and the `python3`, `oc` and `virtctl` of the arming tests, and MOCK_BIN/real the `oc`
 # and `virtctl` of the shipped watcher's arming test. Only the driver, RunCli and RunArm put them first on PATH; the driver points the watcher's script directory at
 # MOCK_DIR/host for the extractor and reliability.py.
 MakeMocks() {
-  mkdir -p "${MOCK_BIN}/recovery" "${MOCK_BIN}/export" "${MOCK_BIN}/watch" "${MOCK_BIN}/arm" "${MOCK_BIN}/real" \
+  mkdir -p "${MOCK_BIN}/recovery" "${MOCK_BIN}/dump" "${MOCK_BIN}/export" "${MOCK_BIN}/watch" "${MOCK_BIN}/arm" "${MOCK_BIN}/real" \
     "${MOCK_DIR}/host"
   cat > "${MOCK_BIN}/timeout" <<'EOF'
 #!/usr/bin/env bash
@@ -69,8 +73,9 @@ EOF
   cat > "${MOCK_BIN}/python3" <<'EOF'
 #!/usr/bin/env bash
 # Mock python3: the evidence summary writer is only recorded; the read-only archive check of a dummy archive runs the real
-# reliability.py (linked into MOCK_DIR/host). For the watch loop, the bridge ping (MOCK_DIR/host/bridge--host-guest.py, never
-# created) always misses and the crash decision prints MOCK_DECISION. Anything else is unexpected.
+# reliability.py (linked into MOCK_DIR/host), and a dump progress step the progress-step stand-in. For the watch loop, the
+# bridge ping (MOCK_DIR/host/bridge--host-guest.py, never created) always misses and the crash decision prints MOCK_DECISION.
+# Anything else is unexpected.
 set -euo pipefail; shopt -s inherit_errexit
 printf 'python3 %s\n' "$*" >> "${MOCK_DIR}/calls"
 [[ "$#" -ne 2 || "${1} ${2}" != "${MOCK_DIR}/host/bridge--host-guest.py ping" ]] || exit 1
@@ -78,6 +83,7 @@ printf 'python3 %s\n' "$*" >> "${MOCK_DIR}/calls"
 case "${2:-} ${3:-} ${4:-} ${5:-}" in
   ('write-summary '*) ;;
   ("validate-artifact --type archive --path") exec "${REAL_PYTHON}" -B "$@";;
+  ('progress-step --device vda --state') exec "${MOCK_BIN}/progress-step" "$@";;
   ('decision '*) printf '%s\n' "${MOCK_DECISION:?}";;
   (*) printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97;;
 esac
@@ -104,6 +110,74 @@ set -euo pipefail; shopt -s inherit_errexit
 printf 'virtctl %s\n' "$*" >> "${MOCK_DIR}/calls"
 [[ "$*" == 'stop synthetic-vm -n synthetic-ns' ]] || { printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97; }
 true
+EOF
+  cp "${MOCK_BIN}/recovery/virtctl" "${MOCK_BIN}/dump/virtctl"
+  cat > "${MOCK_BIN}/dump/oc" <<'EOF'
+#!/usr/bin/env bash
+# Mock oc of the dump progress tests: the domstats read in the launcher pod prints statistics of vda (the progress-step stand-in
+# sets the write counter). The next line of MOCK_DIR/domstats-script (popped in order; without it every read succeeds) can make
+# it fail (`fail`) or, `hold`, create MOCK_DIR/held-domstats and wait (at most 20 s) until MOCK_DIR/handoff exists. The launcher
+# pod phase is MOCK_POD_PHASE (default Running). Both are recorded in MOCK_DIR/calls; anything else goes to the stop and
+# recovery mock.
+set -euo pipefail; shopt -s inherit_errexit
+typeset line=''
+typeset -i tries=0
+case "$*" in
+  ('--request-timeout='*'s exec -n synthetic-ns virt-launcher-synthetic -- virsh domstats --block synthetic-ns_synthetic-vm')
+    printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
+    if [[ -s "${MOCK_DIR}/domstats-script" ]]; then
+      line="$(head -n 1 "${MOCK_DIR}/domstats-script")"; sed -i 1d "${MOCK_DIR}/domstats-script"
+    fi
+    [[ "${line}" != fail ]] || { echo 'error: synthetic domstats failure' >&2; exit 1; }
+    if [[ "${line}" == hold ]]; then
+      : > "${MOCK_DIR}/held-domstats"
+      while [[ ! -e "${MOCK_DIR}/handoff" ]] && ((tries++ < 400)); do "${REAL_SLEEP}" 0.05; done
+    fi
+    printf 'block.count=1\nblock.0.name=vda\nblock.0.wr.bytes=0\n';;
+  ('--request-timeout='*'s get pod virt-launcher-synthetic -n synthetic-ns -o jsonpath={.status.phase}')
+    printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"; printf '%s' "${MOCK_POD_PHASE:-Running}";;
+  (*) exec "${MOCK_BIN}/recovery/oc" "$@";;
+esac
+true
+EOF
+  cat > "${MOCK_BIN}/progress-step" <<'EOF'
+#!/usr/bin/env bash
+# progress-step stand-in, run by the python3 mock for `python3 <reliability.py> progress-step --device vda --state FILE
+# --idle-samples N`: it requires the domstats of vda on STDIN, takes the next line of the script MOCK_DIR/samples-<FILE name>
+# (once the script is used up, its last counter repeats) and runs the real reliability.py progress-step on it: a number is the
+# write counter of vda, `unavailable` gives statistics without vda. A second word on the line acts on that step: `hold` first
+# creates MOCK_DIR/held-<FILE name> and waits (at most 20 s) until MOCK_DIR/handoff exists; `stop` sends TERM to MOCK_STOP_PID
+# once the step has run; `+N` writes N to MOCK_DIR/sample-seconds, the fake seconds the layer of RunDump takes the whole sample
+# to have lasted. Each step is recorded in MOCK_DIR/calls as `progress-step <FILE name> <counter> <status> <reason>`;
+# MOCK_DIR/done-<FILE name> is created once the script's last line has run. Output and exit status are reliability.py's.
+set -euo pipefail; shopt -s inherit_errexit
+typeset reliability="${1:?}" state="${6:?}" name='' script='' line='' value='' action='' domstats='' result=''
+typeset -i stepStatus=0 tries=0 isLast=0
+name="${state##*/}"; script="${MOCK_DIR}/samples-${name}"
+[[ "$(cat)" == *'block.0.name=vda'* ]] ||
+  { printf 'progress-step %s: no domstats of vda on STDIN\n' "${name}" >> "${MOCK_DIR}/unexpected"; exit 97; }
+if [[ -s "${script}" ]]; then
+  line="$(head -n 1 "${script}")"; sed -i 1d "${script}"; printf '%s\n' "${line%% *}" > "${MOCK_DIR}/last-${name}"
+  [[ -s "${script}" ]] || isLast=1
+elif [[ -s "${MOCK_DIR}/last-${name}" ]]; then
+  line="$(<"${MOCK_DIR}/last-${name}")"
+else
+  printf 'progress-step %s: no script\n' "${name}" >> "${MOCK_DIR}/unexpected"; exit 97
+fi
+read -r value action <<<"${line}"
+if [[ "${action}" == hold ]]; then
+  : > "${MOCK_DIR}/held-${name}"
+  while [[ ! -e "${MOCK_DIR}/handoff" ]] && ((tries++ < 400)); do "${REAL_SLEEP}" 0.05; done
+fi
+if [[ "${value}" == unavailable ]]; then domstats=$'block.count=0\n'
+else printf -v domstats 'block.count=1\nblock.0.name=vda\nblock.0.wr.bytes=%s\n' "${value}"; fi
+result="$(printf '%s' "${domstats}" | "${REAL_PYTHON}" -B "${reliability}" "${@:2}")" || stepStatus=$?
+printf 'progress-step %s %s %s\n' "${name}" "${value}" "$(jq -r '"\(.status) \(.reason)"' <<<"${result}")" >> "${MOCK_DIR}/calls"
+[[ "${action}" != stop ]] || kill -TERM "${MOCK_STOP_PID:?}"
+[[ "${action}" != +* ]] || printf '%s\n' "${action#+}" > "${MOCK_DIR}/sample-seconds"
+((! isLast)) || : > "${MOCK_DIR}/done-${name}"
+printf '%s\n' "${result}"
+exit "${stepStatus}"
 EOF
   cat > "${MOCK_BIN}/export/oc" <<'EOF'
 #!/usr/bin/env bash
@@ -319,6 +393,7 @@ jq -n --arg outputDir "$(realpath -m "${out}")" --arg run "${run}" --arg image "
   memoryDumpPvc: "synthetic-memdump-pvc", recoveryImage: $image, recoveryImageContract: "bash+guestfish-v2"}' > "${metadata}"
 EOF
   chmod +x "${MOCK_BIN}/timeout" "${MOCK_BIN}/python3" "${MOCK_BIN}/recovery/oc" "${MOCK_BIN}/recovery/virtctl" \
+    "${MOCK_BIN}/dump/oc" "${MOCK_BIN}/dump/virtctl" "${MOCK_BIN}/progress-step" \
     "${MOCK_BIN}/export/oc" "${MOCK_BIN}/export/virtctl" "${MOCK_BIN}/watch/oc" "${MOCK_BIN}/watch/virtctl" \
     "${MOCK_DIR}/host/extract--guest-os--crash-info.sh" \
     "${MOCK_BIN}/arm/bridge" "${MOCK_BIN}/arm/python3" "${MOCK_BIN}/arm/oc" "${MOCK_BIN}/arm/virtctl" "${MOCK_BIN}/real/oc" \
@@ -372,9 +447,12 @@ stageErrors="${outDir}/stage-errors.jsonl"; pipelineLog="${outDir}/watcher.log"
 mkdir -p "${outDir}"; : > "${stageErrors}"; : > "${pipelineLog}"
 metaArr[outputDirIdentity]="$(stat -L -c '%d:%i' -- "${outDir}")"
 : > "${MOCK_DIR}/calls"; : > "${MOCK_DIR}/clock"; : > "${MOCK_DIR}/timeout-calls"
-# Stand-ins for the evidence capture and dump monitor that precede the stop (not under test here), recorded in MOCK_DIR/calls.
-function CaptureCrashEvidence () { printf 'CaptureCrashEvidence %s\n' "$*" >> "${MOCK_DIR}/calls"; true; }
-function WaitForDumpMonitor () { printf 'WaitForDumpMonitor\n' >> "${MOCK_DIR}/calls"; true; }
+# Stand-ins for the evidence capture and dump monitor that precede the stop (not under test here), recorded in MOCK_DIR/calls;
+# the dump progress tests (MOCK_DUMP_MONITOR set) keep the watcher's own.
+if [[ -z "${MOCK_DUMP_MONITOR:-}" ]]; then
+    function CaptureCrashEvidence () { printf 'CaptureCrashEvidence %s\n' "$*" >> "${MOCK_DIR}/calls"; true; }
+    function WaitForDumpMonitor () { printf 'WaitForDumpMonitor\n' >> "${MOCK_DIR}/calls"; true; }
+fi
 # Fake clock (see MakeFakeClock): only the fake sleep moves SECONDS.
 [[ -n "${MOCK_REAL_CLOCK:-}" ]] || source "${FAKE_CLOCK}"
 trap 'printf "status=%s end=%s\n" "$?" "${SECONDS}" > "${MOCK_DIR}/result"' EXIT
@@ -434,6 +512,107 @@ RunExport() {
   run env MOCK_DOWNLOAD_STATUS="${downloadStatus}" bash "${driver}" export DownloadMemoryDump "${1:?}"
   printf '%s\n' "${output}"
   true
+}
+
+# RunDump [VAR=VALUE...] FUNCTION ARG...: runs the watcher's FUNCTION through DumpRun (below) with the given variables, the dump
+# progress mocks first on PATH (the stop and recovery mocks behind them), a complete extraction and the watcher's own capture and
+# dump monitor functions. The layer sets --interval 5 (MOCK_INTERVAL), --idle-samples 3 and --quiesce-wait 900
+# (MOCK_QUIESCE_WAIT), and replaces the capture steps around the dump monitor: the domain XML, the screenshot and the host
+# signals pass at once, and the memory export lasts until the capture's sampler has run its whole script, holds a sample (in
+# the progress-step stand-in or the oc mock) or has exited (polled every 0.05 real seconds, at most 30 s). With MOCK_CAPTURE=stub, CaptureCrashEvidence itself is only recorded,
+# so no sampler runs. A layer over StopProgressMonitor creates MOCK_DIR/handoff once it has sent the sampler TERM (so that the
+# stop request reaches a sample held at the handoff before that sample is released) and then records in MOCK_DIR/calls whether
+# the sampler is still running once the watcher's StopProgressMonitor has returned. The scripts MOCK_DIR/samples-dump-progress.json
+# (the capture's sampler) and MOCK_DIR/samples-dump-confirm.json (the post-capture window) hold the write counters (see the
+# progress-step stand-in). Its output is printed so that a failing test shows it.
+RunDump() {
+  typeset -a envArr=()
+  while [[ "${1:-}" == *=* ]]; do envArr+=("${1}"); shift; done
+  cat > "${BATS_TMPDIR}/dump-functions.sh" <<'EOF'
+# The watcher's functions, then the dump progress settings and stand-ins of RunDump.
+source "${WATCHER_BASE_FUNCTIONS:?}"
+metaArr[domain]=synthetic-ns_synthetic-vm; metaArr[diskTarget]=vda
+progressFile="${MOCK_DIR}/rundir/dump-progress.json"; confirmFile="${MOCK_DIR}/rundir/dump-confirm.json"
+cfgArr[interval]="${MOCK_INTERVAL:-5}"; cfgArr[idleSamples]=3; cfgArr[quiesceWait]="${MOCK_QUIESCE_WAIT:-900}"
+function CaptureDomainXml () { printf 'synthetic domain\n' > "${outDir}/domain-bsod.xml"; }
+function CaptureScreenshot () { echo CaptureScreenshot >> "${MOCK_DIR}/calls"; }
+function CaptureMemory () {
+    typeset -i tries=0
+    echo 'CaptureMemory start' >> "${MOCK_DIR}/calls"
+    while [[ ! -e "${MOCK_DIR}/done-dump-progress.json" && ! -e "${MOCK_DIR}/held-dump-progress.json" &&
+        ! -e "${MOCK_DIR}/held-domstats" ]] && kill -0 "${progressPid:-0}" 2>/dev/null && ((tries++ < 600)); do
+        "${REAL_SLEEP}" 0.05
+    done
+    echo 'CaptureMemory end' >> "${MOCK_DIR}/calls"
+}
+function CaptureHostSignals () { echo CaptureHostSignals >> "${MOCK_DIR}/calls"; }
+if [[ "${MOCK_CAPTURE:-}" == stub ]]; then
+    function CaptureCrashEvidence () { printf 'CaptureCrashEvidence %s\n' "$*" >> "${MOCK_DIR}/calls"; }
+fi
+# A sample whose step wrote MOCK_DIR/sample-seconds is taken to have lasted that many fake seconds: they are added to the
+#   clock once ProgressSample returns (logged to MOCK_DIR/clock as `sample +N now=TIME`).
+eval "Original$(declare -f ProgressSample)"
+function ProgressSample () {
+    typeset -i sampleStatus=0 sampleSeconds=0
+    OriginalProgressSample "$@" || sampleStatus=$?
+    if [[ -s "${MOCK_DIR}/sample-seconds" ]]; then
+        read -r sampleSeconds < "${MOCK_DIR}/sample-seconds"; rm -f "${MOCK_DIR}/sample-seconds"
+        SECONDS=$((SECONDS + sampleSeconds)); echo "sample +${sampleSeconds} now=${SECONDS}" >> "${MOCK_DIR}/clock"
+    fi
+    return "${sampleStatus}"
+}
+eval "Original$(declare -f StopProgressMonitor)"
+function StopProgressMonitor () {
+    typeset samplerPid="${progressPid}"
+    [[ -z "${samplerPid}" ]] || kill -TERM "${samplerPid}" 2>/dev/null || true
+    : > "${MOCK_DIR}/handoff"
+    OriginalStopProgressMonitor "$@"
+    [[ -z "${samplerPid}" ]] ||
+        printf 'sampler stopped (running: %s)\n' "$(kill -0 "${samplerPid}" 2>/dev/null && echo yes || echo no)" >> "${MOCK_DIR}/calls"
+}
+# DumpRun FUNCTION ARG...: runs FUNCTION with MOCK_STOP_PID set to this process (see `stop` in the progress-step stand-in) and,
+# on the fake clock, the sampler's pauses (each in a subshell of the background sampler, never this process) kept off it: each
+# is recorded in MOCK_DIR/calls as `sampler pause SECONDS` and lasts 0.05 real seconds.
+function DumpRun () {
+    export MOCK_STOP_PID="$$"
+    if declare -F sleep >/dev/null; then
+        eval "Fake$(declare -f sleep)"
+        function sleep () {
+            if ((BASHPID != $$)); then echo "sampler pause $*" >> "${MOCK_DIR}/calls"; "${REAL_SLEEP}" 0.05; return 0; fi
+            Fakesleep "$@"
+        }
+    fi
+    "$@"
+}
+EOF
+  # Like the watcher's own fresh runDir, no state file of an earlier run is left.
+  rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/handoff" "${MOCK_DIR}"/held-* "${MOCK_DIR}"/done-* \
+    "${MOCK_DIR}"/last-* "${MOCK_DIR}/sample-seconds" "${MOCK_DIR}/rundir/dump-progress.json" "${MOCK_DIR}/rundir/dump-confirm.json"
+  run env MOCK_DUMP_MONITOR=1 MOCK_EXTRACT_STATUS=0 MOCK_EXTRACT_ARCHIVE=complete MOCK_EXTRACT_SLEEP=0 \
+    WATCHER_BASE_FUNCTIONS="${WATCHER_FUNCTIONS}" WATCHER_FUNCTIONS="${BATS_TMPDIR}/dump-functions.sh" "${envArr[@]}" \
+    bash "${driver}" dump DumpRun "$@"
+  printf '%s\n' "${output}"
+  true
+}
+
+# Samples NAME: the steps of the sampler whose state file is NAME, in order, as `<counter> <status> <reason>` lines.
+Samples() {
+  grep "^progress-step ${1:?} " "${MOCK_DIR}/calls" | cut -d ' ' -f 3- || true
+}
+
+# CallLine first|last PATTERN: the number of the first or last line of MOCK_DIR/calls that matches the extended regular expression
+# PATTERN, 0 when none does.
+CallLine() {
+  typeset which="${1:?}" pattern="${2:?}" numbers=''
+  numbers="$(grep -n -E -- "${pattern}" "${MOCK_DIR}/calls" | cut -d : -f 1 || true)"
+  if [[ -z "${numbers}" ]]; then echo 0
+  elif [[ "${which}" == first ]]; then head -n 1 <<<"${numbers}"
+  else tail -n 1 <<<"${numbers}"; fi
+}
+
+# StageErrors: the recorded stage errors of the run, as a JSON list of [stage, error] pairs.
+StageErrors() {
+  jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl"
 }
 
 # RunWatch DECISION_DELAY STOP_DELAY: runs Watch once with the watch mocks, BSOD_DET__TIMEOUT__ARMED 60 (deadline at fake second
@@ -603,6 +782,286 @@ AssertBridgePing() {
   [ "$(tail -n 1 "${MOCK_DIR}/calls" | cut -d ' ' -f 1-3)" = "python3 ${MOCK_DIR}/host/reliability.py write-summary" ]
   [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
   grep -q 'corroborated crash/freeze detected (domstate=paused)$' "${MOCK_DIR}/out/watcher.log"
+}
+
+@test 'watcher dump progress: early quiet during the capture is only logged, and the sampler keeps sampling the writes that resume' {
+  # The baseline, three idle samples (complete: the sampler of before returned here), then writes that resume, until a stop
+  #   request reaches the sampler (run here in the foreground) after its last step.
+  printf '%s\n' 100 100 100 100 200 '300 stop' > "${MOCK_DIR}/samples-dump-progress.json"
+  # shellcheck disable=SC2154 # progressFile is the watcher's own, set by the layer of RunDump.
+  function SampleDuringCapture () { ProgressSample "${progressFile}" 'capture baseline' || true; MonitorDumpProgress; }
+  export -f SampleDuringCapture
+  RunDump SampleDuringCapture
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(Samples dump-progress.json)" = "$(printf '%s\n' '100 waiting baseline-recorded' '100 waiting no-progress-observed' \
+    '100 waiting no-progress-observed' '100 complete pre-quiescent-at-baseline' '200 waiting write-progress' \
+    '300 waiting write-progress')" ]
+  # One pause of --interval after each of the sampler's own samples but the last, after which the stop request ends it; none
+  #   moves the watcher's clock.
+  [ "$(grep '^sampler pause ' "${MOCK_DIR}/calls" | uniq -c | sed 's/^ *//')" = '4 sampler pause 5' ]
+  [ "$(<"${MOCK_DIR}/result")" = 'status=0 end=0' ]
+  grep -qF 'dump progress: complete (pre-quiescent-at-baseline, writes=100) [during capture, informational only]' "${MOCK_DIR}/out/watcher.log"
+  grep -qF 'dump progress: waiting (write-progress, writes=300) [during capture, informational only]' "${MOCK_DIR}/out/watcher.log"
+  [ "$(grep -c -i confirmed "${MOCK_DIR}/out/watcher.log" || true)" -eq 0 ]
+  [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+}
+
+@test 'watcher dump progress: early quiet and writes resumed during the memory export need a fresh post-capture window before the stop' {
+  typeset -i captureEnd=0 samplerStopped=0 lastCapture=0 firstWindow=0 lastWindow=0 stop=0
+  # During the memory export: early quiet, then resumed writes (the last counter repeats until the handoff).
+  printf '%s\n' 100 100 100 100 200 300 > "${MOCK_DIR}/samples-dump-progress.json"
+  # After it: a fresh baseline, an idle sample, write progress that starts the count again, then three idle samples.
+  printf '%s\n' 300 300 400 400 400 400 > "${MOCK_DIR}/samples-dump-confirm.json"
+  RunDump CrashResponse paused
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(Samples dump-progress.json | head -n 6)" = "$(printf '%s\n' '100 waiting baseline-recorded' \
+    '100 waiting no-progress-observed' '100 waiting no-progress-observed' '100 complete pre-quiescent-at-baseline' \
+    '200 waiting write-progress' '300 waiting write-progress')" ]
+  [ "$(Samples dump-progress.json | tail -n +7 | grep -c -v '^300 ' || true)" -eq 0 ]
+  [ "$(Samples dump-confirm.json)" = "$(printf '%s\n' '300 waiting baseline-recorded' '300 waiting no-progress-observed' \
+    '400 waiting write-progress' '400 waiting quiescing' '400 waiting quiescing' '400 complete progress-then-quiescence')" ]
+  # In order: the capture ends, the sampler is stopped and gone, only then does the window take its first sample, and the VM
+  #   stop follows the window's last sample.
+  captureEnd="$(CallLine first '^CaptureMemory end$')"; samplerStopped="$(CallLine first '^sampler stopped \(running: no\)$')"
+  lastCapture="$(CallLine last '^progress-step dump-progress\.json ')"
+  firstWindow="$(CallLine first '^progress-step dump-confirm\.json ')"; lastWindow="$(CallLine last '^progress-step dump-confirm\.json ')"
+  stop="$(CallLine first '^virtctl stop ')"
+  ((captureEnd > 0 && captureEnd < samplerStopped && lastCapture < samplerStopped && samplerStopped < firstWindow))
+  ((lastWindow < stop))
+  # The window's pauses follow the 60 s VNC wait, at the --interval cadence; then the 10 s stabilization pause after the stop.
+  [ "$(<"${MOCK_DIR}/clock")" = "$(printf '%s\n' 'sleep 60 now=60' 'sleep 5 now=65' 'sleep 5 now=70' 'sleep 5 now=75' \
+    'sleep 5 now=80' 'sleep 5 now=85' 'sleep 10 now=95')" ]
+  [ "$(<"${MOCK_DIR}/result")" = 'status=0 end=95' ]
+  [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+  grep -qF 'dump progress: complete (pre-quiescent-at-baseline, writes=100) [during capture, informational only]' "${MOCK_DIR}/out/watcher.log"
+  grep -qF 'dump progress: post-capture window confirmed (3 consecutive idle samples); requesting the VM stop next' "${MOCK_DIR}/out/watcher.log"
+  [ "$(grep -c 'not confirmed' "${MOCK_DIR}/out/watcher.log" || true)" -eq 0 ]
+}
+
+@test 'watcher dump progress: after a short capture, neither the sample in flight at the handoff nor the capture state counts in the window' {
+  typeset scenario='' expected=''
+  typeset -i held=0 samplerStopped=0 firstWindow=0 lastWindow=0 stop=0
+  # The capture ends while the sampler's third sample is in flight, held until the stop request has reached the sampler: in its
+  #   evaluation (which then finishes, in the sampler's own state) or in its domstats read (whose evaluation is then skipped).
+  #   Had the capture's idle samples or the one in flight counted, the window would have ended after one or two samples.
+  for scenario in evaluation read; do
+    echo "case: ${scenario} in flight"
+    rm -f "${MOCK_DIR}/domstats-script"
+    if [[ "${scenario}" == evaluation ]]; then
+      printf '%s\n' 100 100 '100 hold' > "${MOCK_DIR}/samples-dump-progress.json"
+      expected="$(printf '%s\n' '100 waiting baseline-recorded' '100 waiting no-progress-observed' '100 waiting no-progress-observed')"
+    else
+      printf '%s\n' ok ok hold > "${MOCK_DIR}/domstats-script"
+      printf '%s\n' 100 100 100 > "${MOCK_DIR}/samples-dump-progress.json"
+      expected="$(printf '%s\n' '100 waiting baseline-recorded' '100 waiting no-progress-observed')"
+    fi
+    printf '%s\n' 100 100 100 100 > "${MOCK_DIR}/samples-dump-confirm.json"
+    RunDump CrashResponse paused
+    [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+    # The sampler takes no further sample; three domstats reads happened during the capture either way.
+    [ "$(Samples dump-progress.json)" = "${expected}" ]
+    [ "$(grep -c ' virsh domstats ' <(sed -n "1,$(CallLine first '^sampler stopped ')p" "${MOCK_DIR}/calls"))" -eq 3 ]
+    [ "$(Samples dump-confirm.json)" = "$(printf '%s\n' '100 waiting baseline-recorded' '100 waiting no-progress-observed' \
+      '100 waiting no-progress-observed' '100 complete pre-quiescent-at-baseline')" ]
+    [ "$(jq -c '[.samples, .idleSamples]' "${MOCK_DIR}/rundir/dump-confirm.json")" = '[4,3]' ]
+    held="$(CallLine last '^progress-step dump-progress\.json ')"
+    samplerStopped="$(CallLine first '^sampler stopped \(running: no\)$')"
+    firstWindow="$(CallLine first '^progress-step dump-confirm\.json ')"; lastWindow="$(CallLine last '^progress-step dump-confirm\.json ')"
+    stop="$(CallLine first '^virtctl stop ')"
+    # Only the window's own reads follow the sampler's stop.
+    ((held > 0 && held < samplerStopped && samplerStopped < firstWindow && lastWindow < stop))
+    [ "$(grep -c ' virsh domstats ' <(sed -n "${samplerStopped},\$p" "${MOCK_DIR}/calls"))" -eq 4 ]
+    [ "$(<"${MOCK_DIR}/clock")" = "$(printf '%s\n' 'sleep 60 now=60' 'sleep 5 now=65' 'sleep 5 now=70' 'sleep 5 now=75' \
+      'sleep 10 now=85')" ]
+    [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+  done
+}
+
+@test 'watcher dump progress: write progress, an unavailable sample and a regressed counter each start the post-capture window again' {
+  printf '%s\n' 100 100 150 150 150 unavailable 150 150 140 140 140 140 140 > "${MOCK_DIR}/samples-dump-confirm.json"
+  RunDump MOCK_CAPTURE=stub CrashResponse paused
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  # Without the reset, the sample after `unavailable` would have been the third idle one (complete), and the counter after the
+  #   regression would have counted as idle.
+  [ "$(Samples dump-confirm.json)" = "$(printf '%s\n' '100 waiting baseline-recorded' '100 waiting no-progress-observed' \
+    '150 waiting write-progress' '150 waiting quiescing' '150 waiting quiescing' 'unavailable failure statistics-unavailable' \
+    '150 waiting baseline-recorded' '150 waiting no-progress-observed' '140 failure write-counter-regressed' \
+    '140 waiting baseline-recorded' '140 waiting no-progress-observed' '140 waiting no-progress-observed' \
+    '140 complete pre-quiescent-at-baseline')" ]
+  [ "$(grep -c 'virsh domstats transient failure (1/5); the post-capture window starts again$' "${MOCK_DIR}/out/watcher.log")" -eq 2 ]
+  [ -z "$(Samples dump-progress.json)" ]
+  (($(CallLine last '^progress-step dump-confirm\.json ') < $(CallLine first '^virtctl stop ')))
+  [ "$(grep -c '^sleep 5 now=' "${MOCK_DIR}/clock")" -eq 12 ]; [ "$(tail -n 1 "${MOCK_DIR}/clock")" = 'sleep 10 now=70' ]
+  [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+}
+
+@test 'watcher dump progress: a window sample that completes at or after the --quiesce-wait deadline never confirms the window' {
+  typeset scenario=''
+  # Samples at 0, 5, 10 and 15 s of a 16 s window; the fourth would complete it. On time, it confirms the window; taken to
+  #   last one second more, it completes at the deadline and does not count, so the stop is best effort.
+  for scenario in on-time late; do
+    echo "case: ${scenario}"
+    if [[ "${scenario}" == on-time ]]; then
+      printf '%s\n' 100 100 100 100 > "${MOCK_DIR}/samples-dump-confirm.json"
+    else
+      printf '%s\n' 100 100 100 '100 +1' > "${MOCK_DIR}/samples-dump-confirm.json"
+    fi
+    RunDump MOCK_CAPTURE=stub MOCK_QUIESCE_WAIT=16 CrashResponse paused
+    [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+    [ "$(Samples dump-confirm.json | tail -n 1)" = '100 complete pre-quiescent-at-baseline' ]
+    # The fourth sample's domstats read and evaluation get the one second left.
+    [ "$(grep ' virsh domstats ' "${MOCK_DIR}/timeout-calls" | cut -d ' ' -f 3)" = "$(printf '%s\n' 16 11 6 1)" ]
+    [ "$(grep ' progress-step ' "${MOCK_DIR}/timeout-calls" | cut -d ' ' -f 3)" = "$(printf '%s\n' 16 11 6 1)" ]
+    (($(CallLine last '^progress-step dump-confirm\.json ') < $(CallLine first '^virtctl stop ')))
+    if [[ "${scenario}" == on-time ]]; then
+      [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+      grep -qF 'dump progress: post-capture window confirmed (3 consecutive idle samples)' "${MOCK_DIR}/out/watcher.log"
+      [ "$(<"${MOCK_DIR}/clock")" = "$(printf '%s\n' 'sleep 5 now=5' 'sleep 5 now=10' 'sleep 5 now=15' 'sleep 10 now=25')" ]
+    else
+      [ "$(StageErrors)" = '[["dump-completion","no window of 3 consecutive idle samples within 16s after the evidence capture"],["dump-completion","dump write quiescence after the evidence capture is not confirmed; the VM is stopped best effort"]]' ]
+      grep -qF 'dump progress: the last sample of the post-capture window completed at or after its deadline and does not count' "${MOCK_DIR}/out/watcher.log"
+      [ "$(grep -c 'window confirmed' "${MOCK_DIR}/out/watcher.log" || true)" -eq 0 ]
+      [ "$(<"${MOCK_DIR}/clock")" = "$(printf '%s\n' 'sleep 5 now=5' 'sleep 5 now=10' 'sleep 5 now=15' 'sample +1 now=16' \
+        'sleep 10 now=26')" ]
+    fi
+  done
+}
+
+@test 'watcher dump progress: the capture sampler requests are bounded by --quiesce-wait, so one in flight at the handoff ends by the deadline' {
+  typeset -i reads=0 steps=0
+  # A 12 s window: the capture baseline keeps its own 30 s and 20 s bounds (a failed baseline still stops the watcher before
+  #   the VM stop), each sampler request during the capture gets at most 12 s, and the window gets the time left.
+  printf '%s\n' 100 100 100 > "${MOCK_DIR}/samples-dump-progress.json"
+  printf '%s\n' 100 100 100 > "${MOCK_DIR}/samples-dump-confirm.json"
+  RunDump MOCK_QUIESCE_WAIT=12 CrashResponse paused
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  reads="$(grep -c ' virsh domstats ' "${MOCK_DIR}/timeout-calls")"; ((reads >= 6))
+  [ "$(grep ' virsh domstats ' "${MOCK_DIR}/timeout-calls" | head -n 1 | cut -d ' ' -f 3,5)" = '30 --request-timeout=30s' ]
+  [ "$(grep ' virsh domstats ' "${MOCK_DIR}/timeout-calls" | sed -n "2,$((reads - 3))p" | cut -d ' ' -f 3,5 | sort -u)" = \
+    '12 --request-timeout=12s' ]
+  [ "$(grep ' virsh domstats ' "${MOCK_DIR}/timeout-calls" | tail -n 3 | cut -d ' ' -f 3)" = "$(printf '%s\n' 12 7 2)" ]
+  steps="$(grep -c ' progress-step ' "${MOCK_DIR}/timeout-calls")"; ((steps >= 6))
+  [ "$(grep ' progress-step ' "${MOCK_DIR}/timeout-calls" | head -n 1 | cut -d ' ' -f 3)" = 20 ]
+  [ "$(grep ' progress-step ' "${MOCK_DIR}/timeout-calls" | sed -n "2,$((steps - 3))p" | cut -d ' ' -f 3 | sort -u)" = 12 ]
+  # No window of three idle samples fits in 12 s at a 5 s cadence: unconfirmed, and the VM is still stopped.
+  [ "$(StageErrors)" = '[["dump-completion","no window of 3 consecutive idle samples within 12s after the evidence capture"],["dump-completion","dump write quiescence after the evidence capture is not confirmed; the VM is stopped best effort"]]' ]
+  (($(CallLine first '^sampler stopped \(running: no\)$') < $(CallLine first '^progress-step dump-confirm\.json ')))
+  (($(CallLine last '^progress-step dump-confirm\.json ') < $(CallLine first '^virtctl stop ')))
+}
+
+@test 'watcher dump progress: a window not complete by --quiesce-wait is unconfirmed, its requests and pauses get only the time left, and the VM is still stopped' {
+  typeset scenario='' expected=''
+  for scenario in writes quiet; do
+    echo "case: ${scenario}"
+    if [[ "${scenario}" == writes ]]; then
+      printf '%s\n' 100 200 300 > "${MOCK_DIR}/samples-dump-confirm.json"
+      expected='write progress did not quiesce within 12s after the evidence capture'
+    else
+      printf '%s\n' 100 100 100 > "${MOCK_DIR}/samples-dump-confirm.json"
+      expected='no window of 3 consecutive idle samples within 12s after the evidence capture'
+    fi
+    RunDump MOCK_CAPTURE=stub MOCK_QUIESCE_WAIT=12 CrashResponse paused
+    [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+    [ "$(Samples dump-confirm.json | wc -l)" -eq 3 ]
+    # Samples at 0, 5 and 10 s of the 12 s: each domstats read and evaluation within the time left (30 s and 20 s caps), and the
+    #   last pause cut to the deadline.
+    [ "$(grep ' virsh domstats ' "${MOCK_DIR}/timeout-calls" | cut -d ' ' -f 3,5)" = \
+      "$(printf '%s\n' '12 --request-timeout=12s' '7 --request-timeout=7s' '2 --request-timeout=2s')" ]
+    [ "$(grep ' progress-step ' "${MOCK_DIR}/timeout-calls" | cut -d ' ' -f 3)" = "$(printf '%s\n' 12 7 2)" ]
+    [ "$(<"${MOCK_DIR}/clock")" = "$(printf '%s\n' 'sleep 5 now=5' 'sleep 5 now=10' 'sleep 2 now=12' 'sleep 10 now=22')" ]
+    # Unconfirmed: the reason and the best-effort stop are recorded, and the stop and recovery still follow.
+    [ "$(StageErrors)" = "$(jq -cn --arg reason "${expected}" '[["dump-completion", $reason], ["dump-completion",
+      "dump write quiescence after the evidence capture is not confirmed; the VM is stopped best effort"]]')" ]
+    grep -qF 'WARN: dump write quiescence after the evidence capture is not confirmed — stopping the VM best effort' "${MOCK_DIR}/out/watcher.log"
+    [ "$(grep -c 'window confirmed' "${MOCK_DIR}/out/watcher.log" || true)" -eq 0 ]
+    (($(CallLine last '^progress-step dump-confirm\.json ') < $(CallLine first '^virtctl stop ')))
+    [ "$(tail -n 1 "${MOCK_DIR}/calls" | cut -d ' ' -f 1-3)" = "python3 ${MOCK_DIR}/host/reliability.py write-summary" ]
+  done
+}
+
+@test 'watcher dump progress: failed disk statistics leave the window unconfirmed and the VM is stopped best effort' {
+  typeset podPhase='' podCall='--signal=TERM --kill-after=5 30 oc --request-timeout=30s get pod virt-launcher-synthetic'
+  typeset unconfirmed='["dump-completion","dump write quiescence after the evidence capture is not confirmed; the VM is stopped best effort"]'
+  podCall+=' -n synthetic-ns -o jsonpath={.status.phase}'
+  # After the capture: five failed domstats reads in a row, then the launcher pod phase (within the time left) tells an expected
+  #   end from a failure.
+  for podPhase in Running Failed; do
+    echo "case: launcher pod ${podPhase}"
+    printf '%s\n' fail fail fail fail fail > "${MOCK_DIR}/domstats-script"
+    RunDump MOCK_CAPTURE=stub MOCK_POD_PHASE="${podPhase}" CrashResponse paused
+    [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+    [ "$(grep -c ' virsh domstats ' "${MOCK_DIR}/calls")" -eq 5 ]; [ -z "$(Samples dump-confirm.json)" ]
+    [ "$(grep -c 'the post-capture window starts again$' "${MOCK_DIR}/out/watcher.log")" -eq 4 ]
+    [ "$(grep -c -- '-o jsonpath={.status.phase}$' "${MOCK_DIR}/timeout-calls")" -eq 1 ]; grep -qxF -- "${podCall}" "${MOCK_DIR}/timeout-calls"
+    if [[ "${podPhase}" == Running ]]; then
+      [ "$(StageErrors)" = "[[\"dump-completion\",\"disk statistics or progress evaluation failed/timed out after the evidence capture\"],${unconfirmed}]" ]
+    else
+      [ "$(StageErrors)" = "[${unconfirmed}]" ]
+      grep -qF 'dump progress: virt-launcher pod is Failed — post-capture window skipped (expected)' "${MOCK_DIR}/out/watcher.log"
+    fi
+    (($(CallLine first 'get pod virt-launcher-synthetic -n synthetic-ns') < $(CallLine first '^virtctl stop ')))
+    [ "$(<"${MOCK_DIR}/clock")" = "$(printf '%s\n' 'sleep 5 now=5' 'sleep 5 now=10' 'sleep 5 now=15' 'sleep 5 now=20' \
+      'sleep 10 now=30')" ]
+  done
+}
+
+@test 'watcher dump progress: disk statistics that fail only during the capture are logged, and the post-capture window still decides' {
+  # The sampler stops after five unavailable samples during the capture: logged only, like early quiet; the window then
+  #   takes a fresh baseline and three idle samples, and the stop follows without a stage error.
+  printf '%s\n' 100 unavailable unavailable unavailable unavailable unavailable > "${MOCK_DIR}/samples-dump-progress.json"
+  printf '%s\n' 100 100 100 100 > "${MOCK_DIR}/samples-dump-confirm.json"
+  RunDump CrashResponse paused
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(Samples dump-progress.json | uniq -c | sed 's/^ *//')" = "$(printf '%s\n' '1 100 waiting baseline-recorded' \
+    '5 unavailable failure statistics-unavailable')" ]
+  grep -qF 'WARN: dump progress: disk statistics unavailable for 5 samples in a row during the evidence capture; sampling stops until the post-capture window' \
+    "${MOCK_DIR}/out/watcher.log"
+  # No pod phase read during the capture: the window alone tells a terminated pod from a failure.
+  [ "$(grep -c 'get pod virt-launcher-synthetic -n synthetic-ns' "${MOCK_DIR}/calls" || true)" -eq 0 ]
+  [ "$(Samples dump-confirm.json)" = "$(printf '%s\n' '100 waiting baseline-recorded' '100 waiting no-progress-observed' \
+    '100 waiting no-progress-observed' '100 complete pre-quiescent-at-baseline')" ]
+  (($(CallLine first '^sampler stopped \(running: no\)$') < $(CallLine first '^progress-step dump-confirm\.json ')))
+  (($(CallLine last '^progress-step dump-confirm\.json ') < $(CallLine first '^virtctl stop ')))
+  [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+  [ "$(<"${MOCK_DIR}/clock")" = "$(printf '%s\n' 'sleep 60 now=60' 'sleep 5 now=65' 'sleep 5 now=70' 'sleep 5 now=75' \
+    'sleep 10 now=85')" ]
+}
+
+@test 'watcher dump progress: on the real clock, cleanup ends the sampler during its pause and leaves no process or state behind' {
+  [[ -r "/proc/$$/task/$$/children" ]] || skip 'the kernel does not list child processes in /proc/<pid>/task/<tid>/children'
+  printf '%s\n' 100 100 > "${MOCK_DIR}/samples-dump-progress.json"
+  # The sampler takes its first sample after the baseline and then pauses for the whole --interval of 600 s (a real sleep).
+  # PauseChild PID: prints the child of PID that runs sleep, if any (status 1 when there is none).
+  function PauseChild () {
+      typeset child='' comm=''
+      for child in $(<"/proc/${1:?}/task/${1}/children"); do
+          comm="$(<"/proc/${child}/comm")" || continue
+          [[ "${comm}" != sleep ]] || { echo "${child}"; return 0; }
+      done
+      return 1
+  }
+  # shellcheck disable=SC2154 # progressPid is the watcher's own, set by StartDumpMonitor.
+  function CancelDuringCapture () {
+      typeset samplerPid='' pausePid='' samplerState=gone pauseState=none
+      typeset -i tries=0 started=0
+      StartDumpMonitor
+      samplerPid="${progressPid}"
+      until pausePid="$(PauseChild "${samplerPid}")" || ((tries++ >= 600)); do "${REAL_SLEEP}" 0.05; done
+      started="${SECONDS}"
+      Cleanup
+      ! kill -0 "${samplerPid}" 2>/dev/null || samplerState=running
+      if [[ -n "${pausePid}" ]]; then pauseState=gone; ! kill -0 "${pausePid}" 2>/dev/null || pauseState=running; fi
+      printf 'cancel seconds=%s sampler=%s pause=%s progressPid=%s\n' "$((SECONDS - started))" "${samplerState}" "${pauseState}" \
+          "${progressPid:-none}" >> "${MOCK_DIR}/calls"
+  }
+  export -f PauseChild CancelDuringCapture
+  RunDump MOCK_REAL_CLOCK=1 MOCK_INTERVAL=600 CancelDuringCapture
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [ "$(Samples dump-progress.json)" = "$(printf '%s\n' '100 waiting baseline-recorded' '100 waiting no-progress-observed')" ]
+  [[ "$(grep '^cancel ' "${MOCK_DIR}/calls")" =~ ^cancel\ seconds=([0-9]+)\ sampler=gone\ pause=gone\ progressPid=none$ ]]
+  ((BASH_REMATCH[1] < 30))
+  # The private run directory, with the sampler's state, is gone too.
+  [ ! -e "${MOCK_DIR}/rundir" ]
 }
 
 @test 'watcher memory export: the dump downloads through --port-forward and only the export the run created is deleted' {
