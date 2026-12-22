@@ -94,7 +94,11 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
   watcher with an error on stderr and status 1, without a stage error, the summary or anything else written into the
   directory now at that path from then on; before the extraction, the extractor does not run (the VM is already
   stopped and is not restarted). The watcher passes the identity it verified to the extractor as
-  `BSOD_DET__EVIDENCE__RUN_DIR_ID`, next to the image. The crash-time captures before the VM stop (domain XML,
+  `BSOD_DET__EVIDENCE__RUN_DIR_ID`, next to the image. On exit, also after such a refusal, its cleanup still stops its
+  own processes and deletes the cluster resources it created, but removes its temporary `.domain-bsod.xml.tmp` only from
+  the approved directory: it enters the directory the path reaches and removes the file there only when that directory has
+  the recorded identity, so a directory the path reaches instead is left untouched (a temporary file left in the approved
+  directory, which the path no longer reaches, stays there). The crash-time captures before the VM stop (domain XML,
   screenshot, memory dump, host signals) are not checked this way.
 - The extraction is bounded by `BSOD_DET__TIMEOUT__RECOVERY` (default 3600 s). A failed or timed-out extraction, or one
   that returns success without exactly one new `guest-fs--crash-info--<partition>.tgz` that passes the read-only archive
@@ -159,7 +163,10 @@ inside the evidence directory before it calls preflight.
 - Guest inputs: `validate-crash-settings.ps1` and `src/data/crash-control.json`.
 - Cluster: a running VMI whose VM has `runStrategy: Manual`, one running `virt-launcher` Pod, a Block-mode guest PVC, a snapshot
   class whose driver matches the guest PVC provisioner, the VolumeSnapshot API, and the RBAC permissions listed in the script.
-- Guestfs image: the probe Pod sets `runAsNonRoot` without a user ID, so the image must run as a non-root user (the pinned
+- Guestfs image: besides `bash` and `guestfish`, it must provide `mkdir`, `mv`, `test` and a `tar` that can write a
+  compressed archive (`tar zc`), as the offline extraction uses them in it; the probe Pod checks them (see
+  `recovery-image` below) and also reads the archive back with that `tar` (`tar zxO`), which a `tar` that writes gzip can
+  do. The probe Pod sets `runAsNonRoot` without a user ID, so the image must run as a non-root user (the pinned
   default runs as user 1001), or the namespace
   must assign one (as the OpenShift `restricted-v2` SCC does). Otherwise the container does not start and the probe times out
   after 120 s.
@@ -183,11 +190,11 @@ file must match; a missing file or a name found in more than one directory is fa
 | `args`, `tools`, `config` | Known flags (unknown ones and a non-empty `BSOD_DET__GUEST_AGENT__BIN` are refused); required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; guestfs image digest pin and one image only; legacy image settings (see Legacy image settings); `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
 | `local-inputs` | Watcher helpers in this directory (see Prerequisites); input discovery (above), including `guestfs-image.json` when no image is given; `virtctl memory-dump` support | None |
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs` and is not the root filesystem (its mount target is not `/`), is a network filesystem for kind `network`, and has at least the free-space floor available | None |
-| `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable, and on the evidence directory's device (the validated filesystem, not another one mounted at `RUN_DIR`) | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file, and keeps its identity (`stat -L -c %d:%i`, device and inode) for the metadata |
+| `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. A missing `RUN_DIR` is created only while the evidence directory is still on the device recorded for it in `evidence-storage` and, without the identity marker, `findmnt -T` reports for it the mount `evidence-storage` validated (same target and `MAJ:MIN`). Then, before preflight changes or writes anything in it, `RUN_DIR` must be a directory on that device, on that mount (not another filesystem mounted at `RUN_DIR`, nor the root filesystem when the evidence mount went away), and empty. A `RUN_DIR` refused by these checks is left as it was (one preflight created stays, empty). After the mode change and the durability probe its identity must still be the one checked, so a directory replaced in between is refused only after those changes; these are checks, not a lock (the window narrows, it does not close) | Creates `RUN_DIR` if missing; once it passed the checks, sets it to `0700`, writes and removes a durability probe file, and keeps its identity (`stat -L -c %d:%i`, device and inode) for the metadata |
 | `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
 | `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; the memory-dump PVC's access modes do not include `ReadOnlyMany` (KubeVirt refuses a memory dump to such a claim; access modes that are not a list of names fail too); its reported capacity (`.status.capacity.storage`, existing or newly created) is at least 1.5 × the running VMI's memory (`.spec.domain.resources.requests.memory`, else `.spec.domain.memory.guest`; a VMI with neither fails; the VM template is not read for it); the capacity and that memory are both read as exact Kubernetes quantities, so a decimal suffix is a power of 1000 (`2G` is 2000000000 bytes and needs 3000000000, `2Gi` needs 3221225472), a fraction of a byte rounds the memory up (never understating the minimum, at most one byte over) and the capacity down, and a memory below one byte or a value preflight cannot read exactly fails; a missing, unreadable or smaller capacity fails (nothing is resized, replaced or deleted); snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump 1.5 × the running VMI's memory, rounded up) and waits up to 120 s for it to bind |
 | `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then `get`, `create` and `delete` on `virtualmachineexports.export.kubevirt.io` (see VirtualMachineExport permissions), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
-| `recovery-image` | A probe Pod checks the guestfs image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
+| `recovery-image` | A probe Pod checks the guestfs image for `bash` and `guestfish` and runs `guestfish --version`, then runs the extractor's archive steps on one tiny synthetic file: `mkdir -p`, `mv -T` and an external `test -d` on a staging directory, `tar zc -C <stage>/ ./` to standard output (compression included; its exit status counts), unpacked again with `tar` to compare the file's content. All must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token) with a 1 MiB scratch `emptyDir` at `/tmp`, its only writable volume; no guest disk or PVC is mounted. Deleted afterwards and on exit |
 | `guest` | Every call through `bridge--host-guest.py`: QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
 | `metadata` | All metadata fields present | Writes `--metadata` (mode `0600`, through a temporary file) |
 
@@ -253,8 +260,10 @@ All refuse before any cluster call or file change.
 
 An empty value counts as unset. To migrate, replace a former recovery image (such as a pinned
 `quay.io/konveyor/oadp-vmfr-access` reference) with a digest-pinned guestfs image that `virtctl guestfs` can run, or drop
-it for the pinned default: preflight only checks the image for `bash` and `guestfish`, so an unsuitable one would fail only
-in the extraction after a crash. `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` (read only by `bsod-runner.sh`) bounded the
+it for the pinned default: preflight checks the image for `bash` and `guestfish` and runs a tiny compressed-archive round
+trip with the tools the extraction uses in it (see `recovery-image` above), but not the guest disk access of the
+extraction itself, so an otherwise unsuitable one would still fail only in the extraction after a crash.
+`BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` (read only by `bsod-runner.sh`) bounded the
 former registry lookup: a positive integer is accepted with a deprecation warning and has no effect, any other non-empty
 value is refused.
 

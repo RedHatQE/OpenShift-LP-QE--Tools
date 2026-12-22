@@ -1167,6 +1167,53 @@ AssertBridgePing() {
   [ -e "${MOCK_DIR}/out.approved/stage-errors.jsonl" ]; [ ! -s "${MOCK_DIR}/out.approved/stage-errors.jsonl" ]
 }
 
+@test 'watcher cleanup: a refused run directory keeps its files, while the run's own export and private files are still removed' {
+  typeset exportPath='/apis/export.kubevirt.io/v1beta1/namespaces/synthetic-ns/virtualmachineexports/bsod-memdump-synthetic-run'
+  # The run directory replaced at its path, then refused by the identity check before the extraction: the EXIT cleanup
+  #   (here installed as the watcher installs it, around the real CheckRunDirIdentity) deletes the export this run created
+  #   and its private directory, but removes no file from the directory now at that path, even one named like the
+  #   watcher's temporary domain XML; the approved directory, which the path no longer reaches, is not reached either.
+  # shellcheck disable=SC2034,SC2154 # createdExport and createdExportUid are the watcher's own; the EXIT trap sets cleanupStatus.
+  function RefuseThenCleanUp () {
+      createdExport=bsod-memdump-synthetic-run; createdExportUid=synthetic-uid
+      printf 'approved\n' > "${outDir}/.domain-bsod.xml.tmp"
+      mv -T -- "${outDir}" "${outDir}.approved"; mkdir -m 0700 -- "${outDir}"
+      printf 'not this run\n' > "${outDir}/.domain-bsod.xml.tmp"
+      trap 'cleanupStatus=$?; Cleanup; printf "status=%s end=%s\n" "${cleanupStatus}" "${SECONDS}" > "${MOCK_DIR}/result"' EXIT
+      CheckRunDirIdentity 'before the offline extraction' 'the extraction does not run and the watcher writes nothing more there'
+  }
+  export -f RefuseThenCleanUp
+  rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/export-delete.json"
+  run bash "${driver}" export RefuseThenCleanUp
+  printf '%s\n' "${output}"
+  [ "${status}" -eq 1 ]; [ "$(<"${MOCK_DIR}/result")" = 'status=1 end=0' ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  [[ "${output}" == *"bsod-watcher: ERROR: run directory ${MOCK_DIR}/out is not the directory preflight approved before the offline extraction"* ]]
+  [ "$(<"${MOCK_DIR}/out/.domain-bsod.xml.tmp")" = 'not this run' ]
+  [ "$(<"${MOCK_DIR}/out.approved/.domain-bsod.xml.tmp")" = approved ]
+  [ "$(grep -c "^oc --request-timeout=30s delete -f - --raw ${exportPath}$" "${MOCK_DIR}/calls")" -eq 1 ]
+  jq -e '.preconditions == {uid: "synthetic-uid"}' "${MOCK_DIR}/export-delete.json" > /dev/null
+  [ ! -e "${MOCK_DIR}/rundir" ]
+  # The approved run directory still at its path: its temporary domain XML is removed, and nothing else in it.
+  rm -rf "${MOCK_DIR}/out" "${MOCK_DIR}/out.approved" "${MOCK_DIR}/result"
+  function CleanUpApproved () {
+      printf 'this run\n' > "${outDir}/.domain-bsod.xml.tmp"; printf 'evidence\n' > "${outDir}/domain-bsod.xml"; Cleanup
+  }
+  export -f CleanUpApproved
+  run bash "${driver}" export CleanUpApproved
+  printf '%s\n' "${output}"
+  [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/out/.domain-bsod.xml.tmp" ]; [ "$(<"${MOCK_DIR}/out/domain-bsod.xml")" = evidence ]
+  # Before the identity is known (no metadata read yet), nothing is removed from the directory at that path.
+  rm -rf "${MOCK_DIR}/out" "${MOCK_DIR}/result"
+  # shellcheck disable=SC2034,SC2154 # metaArr is the watcher's own.
+  function CleanUpUnknown () {
+      metaArr[outputDirIdentity]=''; printf 'unknown\n' > "${outDir}/.domain-bsod.xml.tmp"; Cleanup
+  }
+  export -f CleanUpUnknown
+  run bash "${driver}" export CleanUpUnknown
+  printf '%s\n' "${output}"
+  [ "${status}" -eq 0 ]; [ "$(<"${MOCK_DIR}/out/.domain-bsod.xml.tmp")" = unknown ]
+}
+
 @test 'watcher recovery: a run directory replaced during the extraction gets neither the archive check nor the summary' {
   typeset message=''
   rm -rf "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/out.approved"

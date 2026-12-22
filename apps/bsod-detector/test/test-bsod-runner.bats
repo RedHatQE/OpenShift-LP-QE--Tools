@@ -1003,7 +1003,7 @@ AssertOneGuestFsImage() {
   UseRealHelpers BSOD_DET__ARMED__TIMEOUT=60 PROBE_PHASE=Failed
   RunRunner "$runner" --mode watch
   [ "$status" -eq 1 ]
-  [[ "$output" == *'[recovery-image] recovery-image capability probe failed (bash/guestfish contract)'* ]]
+  [[ "$output" == *'[recovery-image] recovery-image capability probe failed (bash, guestfish and archive tools contract)'* ]]
   [[ "$output" == *'preflight failed with status 1'* ]]
   typeset outDir=''; outDir="$evidenceRoot/$(RunId)"
   # No metadata, no guest call, no domain patch and no watcher: nothing was armed. The probe Pod is deleted.

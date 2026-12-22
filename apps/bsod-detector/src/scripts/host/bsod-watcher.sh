@@ -128,8 +128,18 @@ function Cleanup () {
     fi
     StopProgressMonitor
     [[ -z "${runDir}" ]] || rm -rf "${runDir}"
-    [[ -z "${outDir}" ]] || rm -f "${outDir}/.domain-bsod.xml.tmp"
+    RemoveApprovedRunFile .domain-bsod.xml.tmp
     true
+}
+# RemoveApprovedRunFile NAME: removes NAME from the run directory preflight approved, and from no other directory. In a
+# subshell it enters the directory the path outDir reaches, and only when `.` there has the identity preflight recorded
+# (outputDirIdentity, `stat -L -c %d:%i`) does it remove ./NAME: once entered, `.` stays that directory even if the path is
+# replaced afterwards. A directory the path reaches instead (after a CheckRunDirIdentity refusal, or otherwise), and a run
+# whose identity is not known yet, are left untouched. Never fails, as it runs in the EXIT cleanup.
+function RemoveApprovedRunFile () {
+    typeset name="${1:?}" approvedId="${metaArr[outputDirIdentity]:-}"
+    [[ -n "${outDir}" && "${approvedId}" =~ ^[0-9]+:[0-9]+$ ]] || return 0
+    ( cd -P -- "${outDir}" 2>/dev/null && [[ "$(stat -L -c '%d:%i' -- .)" == "${approvedId}" ]] && rm -f -- "./${name}" ) || true
 }
 function OnSignal () {
     typeset status="${1:?}"

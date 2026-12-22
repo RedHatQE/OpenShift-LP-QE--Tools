@@ -4,9 +4,10 @@
 # configuration, recovery-image capability and the guest's crash settings.
 # Produces the metadata JSON consumed by bsod-watcher.sh and extract--guest-os--crash-info.sh.
 # Side effects, only after the args, tools, config and local-inputs phases pass: the run output
-# directory is created when missing (only after its placement is validated) and set to mode 0700, and
-# a durability probe file is written and removed in it; missing evidence and memory-dump PVCs are
-# created; a temporary probe Pod runs and is deleted on exit. In the guest, through bridge--host-guest.py only, it
+# directory is created when missing (only after its placement is validated), and only once it passed the
+# run-output checks is it set to mode 0700 and a durability probe file written and removed in it; missing
+# evidence and memory-dump PVCs are created; a temporary probe Pod runs (with a small scratch volume for a
+# synthetic archive) and is deleted on exit. In the guest, through bridge--host-guest.py only, it
 # uploads and runs the read-only validate-crash-settings.ps1 with crash-control.json (C:\Windows\Temp) and runs fixed
 # read-only path and dump-inventory checks. No VM lifecycle, registry, page file, agent installation or reboot changes
 # (runStrategy must be Manual).
@@ -285,6 +286,21 @@ function RequireAccess () {
     Die "cannot check ${verb} on ${resource} in namespace ${cfgArr[ns]}: oc auth can-i exited ${es} without a plain yes or no (answer: ${answer:-<none>}) (${purpose}); the run stops rather than assume access"
     return 1
 }
+# CheckOnEvidenceMount PATH WHAT: without the identity marker, findmnt must report for PATH the mount the evidence-storage
+# phase validated (evidenceMount: the same target and MAJ:MIN), so neither another filesystem mounted there nor what the
+# path reaches once the evidence mount went away passes; WHAT names PATH in the refusal. In test mode evidenceMount is
+# synthetic and nothing is checked. Call it as a plain command: it ends with `return 1` after a refusal.
+function CheckOnEvidenceMount () {
+    typeset path="${1:?}"; (($#)) && shift
+    typeset what="${1:?}"; (($#)) && shift
+    typeset pathMount='' found='' validated=''
+    ((isTestMode == 0)) || return 0
+    validated="$(jq -r '"\(.target) (\(.device))"' <<<"${evidenceMount}")"
+    pathMount="$(RunTimed 10 findmnt -J -b -T "${path}" -o TARGET,MAJ:MIN)" || { Die "cannot inspect the mount of ${what}: ${path}"; return 1; }
+    found="$(jq -r '.filesystems[0] | "\(.target) (\(.["maj:min"]))"' <<<"${pathMount}")" || found='<unreadable>'
+    [[ "${found}" == "${validated}" ]] || { Die "${what} ${path} is not on the validated evidence mount ${validated} (findmnt reports ${found})"; return 1; }
+    true
+}
 trap Cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -378,6 +394,10 @@ phase=evidence-storage
 # path are still known without requiring evidenceRoot itself to be that mount's exact target.
 [[ -d "${cfgArr[evidenceRoot]}" && ! -L "${cfgArr[evidenceRoot]}" ]] || Die "evidence directory must already exist and not be a symlink: ${cfgArr[evidenceRoot]}"
 cfgArr[evidenceRoot]="$(realpath -e "${cfgArr[evidenceRoot]}")"
+# The device of the evidence directory, read once while it is validated here: the run-output phase compares the run
+# directory with this record, not with a later lookup by path.
+typeset evidenceDevice=''
+evidenceDevice="$(stat -L -c '%d' -- "${cfgArr[evidenceRoot]}")" || Die "cannot read the device of the evidence directory: ${cfgArr[evidenceRoot]}"
 typeset identityMarker="${cfgArr[evidenceRoot]}/.bsod-storage-identity"
 if [[ -f "${identityMarker}" && ! -L "${identityMarker}" && "$(<"${identityMarker}")" == "${cfgArr[evidenceId]}" ]]; then
     : 'preflight-rhov: evidence storage validated (identity marker present, test mode)'
@@ -414,18 +434,35 @@ phase=run-output
 cfgArr[outDir]="$(realpath -m "${cfgArr[outDir]}")"; cfgArr[metadataFile]="$(realpath -m "${cfgArr[metadataFile]}")"
 [[ "${cfgArr[outDir]}" == "${cfgArr[evidenceRoot]}/"* && "$(dirname "${cfgArr[outDir]}")" == "${cfgArr[evidenceRoot]}" ]] || Die 'run output must be one unique direct child of the validated evidence mount'
 [[ "$(basename "${cfgArr[outDir]}")" == "${cfgArr[runId]}" ]] || Die 'run output basename must equal the run ID'
-mkdir -p "${cfgArr[outDir]}"; chmod 0700 "${cfgArr[outDir]}"
-[[ -z "$(find "${cfgArr[outDir]}" -mindepth 1 -maxdepth 1 -print -quit)" ]] || Die "run output is not empty: ${cfgArr[outDir]}"
-typeset probe=''; probe="$(mktemp "${cfgArr[outDir]}/.write-probe.XXXXXX")"; printf 'durability-probe\n' > "${probe}"; sync "${probe}"; rm -f "${probe}"
-# The run directory this preflight approved, by identity rather than by path: its device and inode numbers, as `stat -L -c
-# %d:%i` reports them, recorded as outputDirIdentity. bsod-watcher.sh and the offline extractor write the extraction archive
-# only while the output directory is still this directory. It must be on the evidence filesystem validated above (the
-# device of the evidence root), not on another filesystem mounted at the run directory.
-typeset outDirIdentity='' evidenceDevice=''
+# The run directory is bound to the evidence directory the evidence-storage phase validated before preflight creates,
+# changes or writes anything in it. A missing run directory is created only while the evidence directory is still on the
+# device recorded for it and, without the identity marker, on the validated mount (CheckOnEvidenceMount); it gets mode 0700
+# from the umask. Callers such as bsod-runner.sh and bsod-watcher.sh create it before preflight runs. Then, before the mode
+# change and the durability probe, the run directory must be a directory on that device, on the validated mount (no other
+# filesystem mounted at it), and empty. A run directory refused by these checks is left as it was; one that preflight
+# created for this run stays, empty. Its identity, the device and inode numbers `stat -L -c %d:%i` reports, is recorded
+# as outputDirIdentity: bsod-watcher.sh and the offline extractor write the extraction archive only while the output
+# directory is still this directory. These are checks, not a lock: the identity is read again after the mode change and
+# the probe, so a directory replaced in between is refused then, after those changes; this narrows the window but does
+# not make the checks and the later writes atomic.
+if [[ ! -e "${cfgArr[outDir]}" ]]; then
+    [[ "$(stat -L -c '%d' -- "${cfgArr[evidenceRoot]}")" == "${evidenceDevice}" ]] ||
+        Die "evidence directory ${cfgArr[evidenceRoot]} is no longer on the device validated before (${evidenceDevice}); the run output is not created"
+    CheckOnEvidenceMount "${cfgArr[evidenceRoot]}" 'evidence directory'
+    mkdir -- "${cfgArr[outDir]}" || Die "cannot create the run output: ${cfgArr[outDir]}"
+fi
+[[ -d "${cfgArr[outDir]}" && ! -L "${cfgArr[outDir]}" ]] || Die "run output is not a directory: ${cfgArr[outDir]}"
+typeset outDirIdentity='' entry=''
 outDirIdentity="$(stat -L -c '%d:%i' -- "${cfgArr[outDir]}")" || Die "cannot read the identity of the run output: ${cfgArr[outDir]}"
-evidenceDevice="$(stat -L -c '%d' -- "${cfgArr[evidenceRoot]}")" || Die "cannot read the device of the evidence root: ${cfgArr[evidenceRoot]}"
 [[ "${outDirIdentity}" =~ ^[0-9]+:[0-9]+$ && "${outDirIdentity%%:*}" == "${evidenceDevice}" ]] ||
     Die "run output ${cfgArr[outDir]} is not on the validated evidence filesystem (identity ${outDirIdentity}, evidence device ${evidenceDevice})"
+CheckOnEvidenceMount "${cfgArr[outDir]}" 'run output'
+entry="$(find "${cfgArr[outDir]}" -mindepth 1 -maxdepth 1 -print -quit)" || Die "cannot list the run output: ${cfgArr[outDir]}"
+[[ -z "${entry}" ]] || Die "run output is not empty: ${cfgArr[outDir]}"
+chmod 0700 "${cfgArr[outDir]}"
+typeset probe=''; probe="$(mktemp "${cfgArr[outDir]}/.write-probe.XXXXXX")"; printf 'durability-probe\n' > "${probe}"; sync "${probe}"; rm -f "${probe}"
+[[ "$(stat -L -c '%d:%i' -- "${cfgArr[outDir]}")" == "${outDirIdentity}" ]] ||
+    Die "run output ${cfgArr[outDir]} is no longer the directory preflight checked (identity ${outDirIdentity}); start a fresh run"
 
 phase=vm
 temporaryDir="$(mktemp -d "${TMPDIR:-/tmp}/bsod-preflight.XXXXXX")"
@@ -524,17 +561,37 @@ for item in "${permArr[@]}"; do
 done
 
 phase=recovery-image
-# Probe pod verifies the guestfs image the offline extraction runs has bash + guestfish before watcher is armed. It is marked
-# for cleanup before the apply, so a pod created by an apply that still reports failure is deleted too.
+# A probe Pod checks, before the watcher is armed, that the guestfs image the offline extraction runs has what the extractor
+# uses in it: bash and guestfish (unchanged checks), and the archive steps of extract--guest-os--crash-info.sh run on one
+# tiny inert file: `mkdir -p`, `mv -T` and an external `test -d` on a staging directory, then `tar zc -C <stage>/ ./` to
+# standard output (the extractor's own form, compression included), unpacked again with tar to compare the file's
+# content; the pipeline is a statement of its own, so under pipefail a failing tar fails the probe, as the extractor fails
+# on it. The files live in a scratch emptyDir of at most 1 MiB mounted at /tmp, the only writable volume (the root
+# filesystem stays read-only); no guest disk or PVC is mounted, and the restricted security context is unchanged. The
+# script gets the scratch path as $1. The Pod is marked for cleanup before the apply, so a pod created by an apply that
+# still reports failure is deleted too.
+typeset probeScript=''
+read -rd '' probeScript <<'PROBE_EOF' || true
+command -v guestfish; command -v bash; guestfish --version
+type -P mkdir mv test tar
+stage="${1:?}/bsod-probe/stage"
+mkdir -p "${stage}/sub"
+printf '%s\n' bsod-probe > "${stage}/sub/probe.tmp"
+mv -T -- "${stage}/sub/probe.tmp" "${stage}/sub/probe.txt"
+"$(type -P test)" -d "${stage}/"
+tar zc -C "${stage}/" ./ | tar zxOf - ./sub/probe.txt > "${1}/bsod-probe/unpacked"
+[ "$(<"${1}/bsod-probe/unpacked")" = bsod-probe ]
+PROBE_EOF
+[[ -n "${probeScript}" ]] || Die 'the recovery-image probe script is empty'
 probePod="bsod-probe-$(printf '%s' "${cfgArr[runId],,}" | tr -cd 'a-z0-9-' | cut -c1-35)-$$"
 isProbeCreated=1
-jq -n --arg name "${probePod}" --arg ns "${cfgArr[ns]}" --arg image "${cfgArr[guestFsImage]}" \
-  '{apiVersion:"v1",kind:"Pod",metadata:{name:$name,namespace:$ns},spec:{restartPolicy:"Never",automountServiceAccountToken:false,containers:[{name:"probe",image:$image,command:["/bin/bash","-ceu","command -v guestfish; command -v bash; guestfish --version"],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,runAsNonRoot:true,seccompProfile:{type:"RuntimeDefault"},capabilities:{drop:["ALL"]}}}]}}' |
+jq -n --arg name "${probePod}" --arg ns "${cfgArr[ns]}" --arg image "${cfgArr[guestFsImage]}" --arg script "${probeScript}" \
+  '{apiVersion:"v1",kind:"Pod",metadata:{name:$name,namespace:$ns},spec:{restartPolicy:"Never",automountServiceAccountToken:false,containers:[{name:"probe",image:$image,command:["/bin/bash","-o","pipefail","-ceu",$script,"bsod-probe","/tmp"],volumeMounts:[{name:"scratch",mountPath:"/tmp"}],securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,runAsNonRoot:true,seccompProfile:{type:"RuntimeDefault"},capabilities:{drop:["ALL"]}}}],volumes:[{name:"scratch",emptyDir:{sizeLimit:"1Mi"}}]}}' |
   oc --request-timeout=30s apply -f - 1> /dev/null || Die 'cannot create recovery-image capability probe'
 typeset probeState=''; AwaitPhase probeState pod "${probePod}" Succeeded Failed 2
 case "${probeState}" in
   (Done) ;;
-  (Failed) Die 'recovery-image capability probe failed (bash/guestfish contract)';;
+  (Failed) Die 'recovery-image capability probe failed (bash, guestfish and archive tools contract)';;
   (*) Die 'recovery-image capability probe timed out';;
 esac
 Cleanup

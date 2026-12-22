@@ -22,14 +22,23 @@ MakePythonAndFindmntMocks() {
 if [[ "${1:-}" == -c && "${2:-}" == 'import Evtx.Evtx' ]]; then exit 0; fi
 exec "$REAL_PYTHON" "$@"
 EOF
-  # Reports the filesystem that contains the evidence directory, as `findmnt -J -b -T` does.
+  # Reports the filesystem that contains the evidence directory, as `findmnt -J -b -T` does. In the run-output queries
+  #   (`-o TARGET,MAJ:MIN`) for the path RUN_MOUNT_PATH (the run directory, or the evidence directory before the run
+  #   directory is created), RUN_MOUNT_TARGET and RUN_MOUNT_DEVICE replace the target and MAJ:MIN, as for another
+  #   filesystem mounted there, or for the root filesystem once the evidence mount went away.
   cat > "$BATS_TMPDIR/mockbin/findmnt" <<'EOF'
 #!/usr/bin/env bash
 [[ -z "${FINDMNT_LOG:-}" ]] || printf '%s\n' "$*" >> "$FINDMNT_LOG"
-target="${MOUNT_TARGET:-$EVIDENCE_ROOT}"
+target="${MOUNT_TARGET:-$EVIDENCE_ROOT}" device=0:99 path='' columns='' previous=''
+for argument in "$@"; do
+  [[ "$previous" != -T ]] || path="$argument"; [[ "$previous" != -o ]] || columns="$argument"; previous="$argument"
+done
+if [[ -n "${RUN_MOUNT_PATH:-}" && "$path" == "$RUN_MOUNT_PATH" && "$columns" == TARGET,MAJ:MIN ]]; then
+  target="$RUN_MOUNT_TARGET" device="$RUN_MOUNT_DEVICE"
+fi
 jq -n --arg target "$target" --arg source "${MOUNT_SOURCE:-server:/evidence}" --arg fstype "${MOUNT_FSTYPE:-xfs}" \
-  --argjson avail "${MOUNT_AVAIL:-214748364800}" \
-  '{filesystems:[{target:$target,source:$source,fstype:$fstype,"maj:min":"0:99",avail:$avail}]}'
+  --arg device "$device" --argjson avail "${MOUNT_AVAIL:-214748364800}" \
+  '{filesystems:[{target:$target,source:$source,fstype:$fstype,"maj:min":$device,avail:$avail}]}'
 EOF
   chmod +x "$BATS_TMPDIR/mockbin/python3" "$BATS_TMPDIR/mockbin/findmnt"
 }
@@ -321,7 +330,7 @@ RunPreflight() {
   preflightExtraArr=(--disk-target vdb); RunPreflight
   [ "$status" -ne 0 ]; [[ "$output" == *'does not map uniquely'* ]]
   rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$AGENT_LOG"; preflightExtraArr=(); PROBE_PHASE=Failed; RunPreflight
-  [ "$status" -ne 0 ]; [[ "$output" == *'[recovery-image] recovery-image capability probe failed (bash/guestfish contract)'* ]]
+  [ "$status" -ne 0 ]; [[ "$output" == *'[recovery-image] recovery-image capability probe failed (bash, guestfish and archive tools contract)'* ]]
   # A failed probe stops preflight before the guest and the metadata, so no watcher can be armed for the run; the probe
   #   Pod is deleted.
   [ ! -e "$AGENT_LOG" ]; [ ! -e "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]
@@ -817,6 +826,170 @@ SEOF
   [ "$status" -eq 0 ]
   [ "$(jq -r .outputDirIdentity "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json")" = \
     "$(stat -L -c '%d:%i' -- "$EVIDENCE_ROOT/fixture-run-001")" ]
+}
+
+# AssertRunOutputUntouched DIR: preflight stopped in the run-output phase without changing DIR (still mode 0755, still
+#   holding only what the test put there, no durability probe file), before any cluster call and without metadata.
+AssertRunOutputUntouched() {
+  [ "$(stat -c %a "${1:?}")" = 755 ]
+  [ -z "$(find "$1" -mindepth 1 -maxdepth 1 -name '.write-probe.*' -print -quit)" ]
+  [ ! -e "$OC_LOG" ]; [ ! -e "$1/recovery-metadata.json" ]
+}
+
+@test 'preflight checks the run output against the validated evidence directory before changing or writing into it' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  local runDir="$EVIDENCE_ROOT/fixture-run-001" realStat=''; realStat="$(command -v stat)"
+  preflightOut="$runDir"
+  # Not empty: refused before the mode change and the probe file.
+  mkdir -m 0755 "$runDir"; echo 'not this run' > "$runDir/other-file"
+  RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *"[run-output] run output is not empty: $(realpath "$runDir")"* ]]
+  AssertRunOutputUntouched "$runDir"; [ "$(<"$runDir/other-file")" = 'not this run' ]
+  # On another device than the one recorded for the evidence directory while it was validated (a stat stand-in reports
+  #   another device for the evidence directory): refused before the mode change and the probe file.
+  ResetPreflightRun; mkdir -m 0755 "$runDir"
+  cat > "$BATS_TMPDIR/mockbin/stat" <<SEOF
+#!/usr/bin/env bash
+if [[ -n "\${STAT_OTHER_DEVICE:-}" && "\${!#}" == "\${STAT_OTHER_DEVICE}" && " \$* " == *' -c %d '* ]]; then echo 999999; exit 0; fi
+exec '$realStat' "\$@"
+SEOF
+  chmod +x "$BATS_TMPDIR/mockbin/stat"
+  preflightEnvArr=(STAT_OTHER_DEVICE="$(realpath "$EVIDENCE_ROOT")"); RunPreflight
+  [ "$status" -ne 0 ]; [[ "$output" == *"[run-output] run output $(realpath "$runDir") is not on the validated evidence filesystem"* ]]
+  AssertRunOutputUntouched "$runDir"
+  rm "$BATS_TMPDIR/mockbin/stat"; preflightEnvArr=()
+  # Without the identity marker, findmnt must report for the run directory the evidence mount validated before
+  #   (/mnt/evidence, 0:99): the root filesystem (as once the evidence mount went away) and another filesystem mounted at
+  #   the run directory are refused before the mode change and the probe file.
+  rm "$EVIDENCE_ROOT/.bsod-storage-identity"
+  local found=''
+  for found in '/|0:1' "$(realpath "$runDir")|0:77"; do
+    ResetPreflightRun "$BATS_TMPDIR/findmnt.log"; mkdir -m 0755 "$runDir"
+    preflightEnvArr=(MOUNT_TARGET=/mnt/evidence RUN_MOUNT_PATH="$(realpath "$runDir")" RUN_MOUNT_TARGET="${found%|*}"
+      RUN_MOUNT_DEVICE="${found#*|}")
+    RunPreflight
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"[run-output] run output $(realpath "$runDir") is not on the validated evidence mount /mnt/evidence (0:99) (findmnt reports ${found%|*} (${found#*|}))"* ]]
+    AssertRunOutputUntouched "$runDir"
+    grep -qx -- "-J -b -T $(realpath "$runDir") -o TARGET,MAJ:MIN" "$BATS_TMPDIR/findmnt.log"
+  done
+  # A missing run directory: the evidence directory itself must still be on the validated mount, or the run directory is
+  #   not created (no cluster call); on it, the run directory is created (mode 0700) and then checked like an existing one.
+  local evidenceReal=''; evidenceReal="$(realpath "$EVIDENCE_ROOT")"
+  ResetPreflightRun "$BATS_TMPDIR/findmnt.log"
+  preflightEnvArr=(MOUNT_TARGET=/mnt/evidence RUN_MOUNT_PATH="$evidenceReal" RUN_MOUNT_TARGET=/ RUN_MOUNT_DEVICE=0:1)
+  RunPreflight
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"[run-output] evidence directory $evidenceReal is not on the validated evidence mount /mnt/evidence (0:99) (findmnt reports / (0:1))"* ]]
+  [ ! -e "$runDir" ]; [ ! -e "$OC_LOG" ]
+  grep -qx -- "-J -b -T $evidenceReal -o TARGET,MAJ:MIN" "$BATS_TMPDIR/findmnt.log"
+  ResetPreflightRun "$BATS_TMPDIR/findmnt.log"; preflightEnvArr=(MOUNT_TARGET=/mnt/evidence); RunPreflight
+  [ "$status" -eq 0 ]; [ "$(stat -c %a "$runDir")" = 700 ]
+  [ "$(grep -E -- '-o TARGET,MAJ:MIN$' "$BATS_TMPDIR/findmnt.log")" = "$(printf '%s\n' \
+    "-J -b -T $evidenceReal -o TARGET,MAJ:MIN" "-J -b -T $(realpath "$runDir") -o TARGET,MAJ:MIN")" ]
+  # On the validated mount: accepted, set to 0700, and its identity recorded.
+  ResetPreflightRun "$BATS_TMPDIR/findmnt.log"; mkdir -m 0755 "$runDir"
+  preflightEnvArr=(MOUNT_TARGET=/mnt/evidence RUN_MOUNT_PATH="$(realpath "$runDir")" RUN_MOUNT_TARGET=/mnt/evidence RUN_MOUNT_DEVICE=0:99)
+  RunPreflight
+  [ "$status" -eq 0 ]; [ "$(stat -c %a "$runDir")" = 700 ]
+  [ "$(jq -r .outputDirIdentity "$runDir/recovery-metadata.json")" = "$(stat -L -c '%d:%i' -- "$runDir")" ]
+  # Test mode (identity marker): no findmnt call at all, and a missing run directory is still created (mode 0700), but
+  #   only while the evidence directory is still on the device recorded for it: a stat stand-in that reports another
+  #   device from its second device query on (as if the evidence mount went away after its validation) stops preflight
+  #   before the run directory is created.
+  echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"
+  ResetPreflightRun "$BATS_TMPDIR/findmnt.log"
+  cat > "$BATS_TMPDIR/mockbin/stat" <<SEOF
+#!/usr/bin/env bash
+if [[ "\${!#}" == "\${STAT_CHANGED_DEVICE:-}" && " \$* " == *' -c %d '* ]]; then
+  if [[ -e "\${STAT_CHANGED_DEVICE}.queried" ]]; then echo 999999; exit 0; fi
+  : > "\${STAT_CHANGED_DEVICE}.queried"
+fi
+exec '$realStat' "\$@"
+SEOF
+  chmod +x "$BATS_TMPDIR/mockbin/stat"
+  preflightEnvArr=(STAT_CHANGED_DEVICE="$(realpath "$EVIDENCE_ROOT")"); RunPreflight
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"[run-output] evidence directory $(realpath "$EVIDENCE_ROOT") is no longer on the device validated before ($(stat -c %d "$EVIDENCE_ROOT")); the run output is not created"* ]]
+  [ ! -e "$runDir" ]; [ ! -e "$OC_LOG" ]
+  rm -f "$BATS_TMPDIR/mockbin/stat" "$(realpath "$EVIDENCE_ROOT").queried"
+  ResetPreflightRun "$BATS_TMPDIR/findmnt.log"; preflightEnvArr=(); RunPreflight
+  [ "$status" -eq 0 ]; [ "$(stat -c %a "$runDir")" = 700 ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
+  [ "$(jq -r .outputDirIdentity "$runDir/recovery-metadata.json")" = "$(stat -L -c '%d:%i' -- "$runDir")" ]
+}
+
+@test 'preflight refuses a run output replaced while its durability probe ran, before the cluster' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  local runDir="$EVIDENCE_ROOT/fixture-run-001" realSync=''; realSync="$(command -v sync)"
+  # A sync stand-in replaces the run directory at its path once the probe file is synced.
+  cat > "$BATS_TMPDIR/mockbin/sync" <<SEOF
+#!/usr/bin/env bash
+'$realSync' "\$@" || exit
+if [[ -n "\${REPLACE_RUN_DIR:-}" && "\${1:-}" == "\${REPLACE_RUN_DIR}"/.write-probe.* ]]; then
+  mv -T -- "\${REPLACE_RUN_DIR}" "\${REPLACE_RUN_DIR}.checked"; mkdir -m 0700 -- "\${REPLACE_RUN_DIR}"
+fi
+SEOF
+  chmod +x "$BATS_TMPDIR/mockbin/sync"
+  preflightEnvArr=(REPLACE_RUN_DIR="$(realpath "$runDir")"); RunPreflight
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"[run-output] run output $(realpath "$runDir") is no longer the directory preflight checked (identity $(stat -L -c '%d:%i' -- "$runDir.checked")); start a fresh run"* ]]
+  [ ! -e "$OC_LOG" ]; [ ! -e "$runDir/recovery-metadata.json" ]; [ ! -e "$runDir.checked/recovery-metadata.json" ]
+}
+
+@test 'preflight probe: the pinned image runs a tiny archive round trip in the restricted Pod, without a guest disk' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  RunPreflight
+  [ "$status" -eq 0 ]
+  local pod='' script='' bin="$BATS_TMPDIR/probe-bin" tool=''
+  local -a commandArr=()
+  pod="$(jq -sc 'map(select(.kind == "Pod")) | select(length == 1) | .[0]' "$BATS_TMPDIR/apply.log")"
+  # One container of the pinned image, unchanged restricted security context; the only volume is a 1 MiB scratch
+  #   emptyDir at /tmp (no PVC, so no guest disk), and the script gets that path as $1.
+  # Nothing else in the spec (no host namespace, host path, service account or other volume), and it is never restarted.
+  jq -e '(.spec | keys) == ["automountServiceAccountToken","containers","restartPolicy","volumes"] and
+    .spec.restartPolicy == "Never" and
+    (.spec.containers[0] | keys) == ["command","image","name","securityContext","volumeMounts"]' <<<"$pod" > /dev/null
+  jq -e --arg image "$FIXTURE_IMAGE" '(.spec.containers | length == 1) and .spec.containers[0].image == $image and
+    .spec.volumes == [{name:"scratch",emptyDir:{sizeLimit:"1Mi"}}] and
+    .spec.containers[0].volumeMounts == [{name:"scratch",mountPath:"/tmp"}] and
+    .spec.automountServiceAccountToken == false and
+    .spec.containers[0].securityContext == {allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,runAsNonRoot:true,
+      seccompProfile:{type:"RuntimeDefault"},capabilities:{drop:["ALL"]}} and
+    (.spec.containers[0].command | length == 7 and .[0:4] == ["/bin/bash","-o","pipefail","-ceu"] and
+      .[5:] == ["bsod-probe","/tmp"])' <<<"$pod" > /dev/null
+  script="$(jq -r '.spec.containers[0].command[4]' <<<"$pod")"
+  # The bash and guestfish checks come first, unchanged.
+  [ "$(head -n 1 <<<"$script")" = 'command -v guestfish; command -v bash; guestfish --version' ]
+  # The exact command the Pod runs, run here offline with a guestfish stand-in and a temporary scratch directory instead of
+  #   /tmp: with this host's tools it passes and leaves only the round-tripped synthetic file.
+  mapfile -d '' -t commandArr < <(jq -j '.spec.containers[0].command[0:6][] | . + "\u0000"' <<<"$pod")
+  [ "${#commandArr[@]}" -eq 6 ]
+  mkdir -p "$bin" "$BATS_TMPDIR/scratch"
+  printf '#!/bin/sh\necho "guestfish 1.50.0 (stand-in)"\n' > "$bin/guestfish"; chmod +x "$bin/guestfish"
+  run env -i PATH="$bin:/usr/bin:/bin" "${commandArr[@]}" "$BATS_TMPDIR/scratch"
+  [ "$status" -eq 0 ]
+  [ "$(find "$BATS_TMPDIR/scratch" -type f | sort)" = "$(printf '%s\n' "$BATS_TMPDIR/scratch/bsod-probe/stage/sub/probe.txt" \
+    "$BATS_TMPDIR/scratch/bsod-probe/unpacked")" ]
+  [ "$(<"$BATS_TMPDIR/scratch/bsod-probe/stage/sub/probe.txt")" = bsod-probe ]
+  [ "$(<"$BATS_TMPDIR/scratch/bsod-probe/unpacked")" = bsod-probe ]
+  # Working bash and guestfish but no usable archive tooling fails: no tar, then a tar that cannot compress.
+  mkdir "$BATS_TMPDIR/probe-notar"
+  for tool in bash mkdir mv test; do ln -s "$(type -P "$tool")" "$BATS_TMPDIR/probe-notar/$tool"; done
+  cp "$bin/guestfish" "$BATS_TMPDIR/probe-notar/"
+  run env -i PATH="$BATS_TMPDIR/probe-notar" "${commandArr[@]}" "$BATS_TMPDIR/scratch-notar"
+  [ "$status" -ne 0 ]; [ ! -e "$BATS_TMPDIR/scratch-notar" ]
+  printf '#!/bin/sh\ncase "$1" in (*z*) echo "tar: compression unavailable (stand-in)" >&2; exit 2;; esac\nexec %s "$@"\n' \
+    "$(type -P tar)" > "$bin/tar"
+  chmod +x "$bin/tar"
+  run env -i PATH="$bin:/usr/bin:/bin" "${commandArr[@]}" "$BATS_TMPDIR/scratch-nozip"
+  [ "$status" -ne 0 ]
+  # A tar that writes the archive but then exits non-zero fails too, as the extractor fails on it.
+  printf '#!/bin/sh\n%s "$@" || exit\ncase "$1" in (zc*) exit 3;; esac\n' "$(type -P tar)" > "$bin/tar"
+  run env -i PATH="$bin:/usr/bin:/bin" "${commandArr[@]}" "$BATS_TMPDIR/scratch-status"
+  [ "$status" -ne 0 ]; [ "$(<"$BATS_TMPDIR/scratch-status/bsod-probe/unpacked")" = bsod-probe ]
 }
 
 @test 'preflight rejects missing guest validation inputs' {

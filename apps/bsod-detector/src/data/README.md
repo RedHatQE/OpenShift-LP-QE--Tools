@@ -64,7 +64,8 @@ including LiveKernelEvent), WHEA (18), and Kernel-LiveDump (System/1).
   EventLog analysis (BugCheck, LiveKernelEvent, dirty shutdown).
 
 ### `guestfs-image.json`
-The default guestfs image of a run, pinned by digest: preflight's probe Pod checks it for `bash` and `guestfish`, the
+The default guestfs image of a run, pinned by digest: preflight's probe Pod checks it for `bash` and `guestfish` and runs
+a tiny compressed-archive round trip with the tools the offline extraction uses in it (`mkdir`, `mv`, `test`, `tar zc`), the
 metadata records it as `recoveryImage`, and `bsod-watcher.sh` hands that recorded image to the offline extractor, which
 runs it with `virtctl guestfs --image`. A digest-pinned `BSOD_DET__GUEST_FS__CTR_IMG` (or preflight's and the watcher's
 `--guestfs-image`) replaces it for a run.
