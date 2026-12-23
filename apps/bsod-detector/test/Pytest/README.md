@@ -263,7 +263,9 @@ Before you start:
 - **Cluster context** (terminal 1 only): a host shell whose `oc` is logged in to the cluster that runs the VM. The
   fixture passes this environment to the runner apart from `BSOD_*` settings, and never reads, sets or logs
   credentials. The host tools and permissions are those of the runner README's
-  [Prerequisites](../../src/scripts/bsod-pipeline/README.md#prerequisites).
+  [Prerequisites](../../src/scripts/bsod-pipeline/README.md#prerequisites). Check in this shell which `oc` and `virtctl`
+  it resolves and their versions, as the app README's [Tooling Verification](../../README.md#tooling-verification)
+  describes.
 - **Target**: one disposable Windows test VM that you are authorized to watch and whose crash and stop are acceptable,
   already Running (`runStrategy: Manual`, a responding QEMU guest agent) and prepared with `configure--OS.ps1`. Neither
   the fixture nor the runner starts it.

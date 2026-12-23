@@ -757,6 +757,8 @@ Lifecycle tests mock virtctl and oc; they do not prove scheduling, KVM availabil
 
 ## Quick Start
 
+Before the run, check the clients as [Tooling Verification](#tooling-verification) describes.
+
 ```bash
 export BSOD_DET__VM__NAME=<your-vm-name>
 export BSOD_DET__NAMESPACE=<your-namespace>
@@ -778,6 +780,82 @@ cat $run/stage-errors.jsonl | jq .
 cat $run/evidence-summary.json   | jq '{ok,stageErrors,missingRequiredArtifactTypes,invalidArtifacts}'
 tail -30 $run/watcher.log
 ```
+
+---
+
+## Tooling Verification
+
+A live run uses client tools on the host that starts it and tools inside cluster images. The checks below show what a
+run will start; they are not end-to-end validation: a suitable client does not prove that a memory export, the
+`virtctl guestfs` helper Pod or a capture works on a given cluster. Nothing in this tool installs or updates a client.
+
+**`oc` and `virtctl` (live passive watch)**
+
+- Use the newest `oc` and `virtctl` that the cluster's release or vendor supports for that cluster, not the newest
+  upstream release. On OpenShift, the web console's **Command Line Tools** page (under **?**) offers the cluster's `oc`
+  and, with OpenShift Virtualization, its `virtctl`
+  ([oc](https://github.com/openshift/openshift-docs/blob/main/modules/cli-installing-cli-web-console-linux.adoc),
+  [virtctl](https://github.com/openshift/openshift-docs/blob/main/modules/virt-installing-virtctl-binary.adoc)); other
+  offerings document their own download. Kubernetes supports `kubectl` within one minor version of the API server
+  ([version skew policy](https://kubernetes.io/releases/version-skew-policy/#kubectl)). The offline extraction's own
+  minimums, for `oc wait --for=create` and `virtctl guestfs --vm`, are under
+  [Security context](#security-context-baseline-pss--no-escalation).
+- The runner starts `oc`; preflight (with its guest bridge), the watcher and the extractor start `oc` and `virtctl`, as
+  the `PATH` of the launching shell resolves them. The
+  [live watch](test/Pytest/README.md#live-passive-watch-opt-in-outside-this-suite) passes terminal 1's environment to
+  the runner without `BSOD_*` settings, exported functions and bash startup variables. Check the clients in that shell
+  before the run, and that the first entry `type -a` lists is the intended file, not an alias or a function:
+
+  ```bash
+  type -a oc virtctl
+  oc version --client
+  virtctl version --client
+  ```
+
+  Without `--client`, both also print the server's version (a read-only API call), so you can compare each client with
+  the cluster.
+- Export port symptom: the watcher downloads the memory dump with `virtctl vmexport download --port-forward`. A
+  `virtctl` that forwards to a fixed Service port 443 fails against an export Service that does not declare port 443,
+  such as a headless one serving port 8443, with a message containing `does not have a service port 443` in
+  `watcher.log` and the `memory` stage error `virtctl vmexport download failed` in `stage-errors.jsonl` (recorded, not
+  retried; the memory artifact is missing, so the summary fails). KubeVirt made new export Services headless, serving
+  port 8443, and made `virtctl` choose the port from the Service: 443 for ClusterIP export Services, 8443 for headless
+  ones ([kubevirt/kubevirt#19551](https://github.com/kubevirt/kubevirt/pull/19551), the release-1.9 backport of
+  [kubevirt/kubevirt#18606](https://github.com/kubevirt/kubevirt/pull/18606)). The `virtctl vmexport` of the upstream
+  [v1.10.0 tag](https://github.com/kubevirt/kubevirt/blob/v1.10.0/pkg/virtctl/vmexport/vmexport.go) selects the port
+  this way; it is an upstream example, not a supported minimum or a validated combination.
+
+**`guestfish` (guestfs image)**
+
+- `guestfish` runs only in the run's guestfs image: in preflight's probe Pod (`recovery-image` phase) and in the
+  `virtctl guestfs` helper Pod of the offline extraction. A `guestfish` installed on the host is not used and is no
+  substitute for that check.
+- The image is the run's one digest-pinned guestfs image (runner README
+  [Prerequisites](src/scripts/bsod-pipeline/README.md#prerequisites)); a tag alone, such as `latest`, is refused.
+  Record the image a run used, with `run` set as in [Quick Start](#quick-start):
+
+  ```bash
+  jq -r .recoveryImage "$run/recovery-metadata.json"
+  ```
+
+- A passed `recovery-image` phase is that image's capability check (`bash`, `guestfish --version` and a tiny
+  compressed-archive round trip, non-root with a read-only root filesystem); it does not show that guestfish can start
+  its appliance, or that the helper Pod can be scheduled or attach the guest disk. `recovery-metadata.json` is written
+  only after this phase passes, so its `recoveryImage` is the image that passed.
+
+**Other tools**
+
+- `virsh` runs inside the virt-launcher Pod through `oc exec`; the pipeline needs no `virsh` on the host. The other host
+  tools are listed under the runner README's [Prerequisites](src/scripts/bsod-pipeline/README.md#prerequisites);
+  preflight, the watcher and the extractor check their main tools with `command -v` and stop when one is missing.
+- Offline tests need no cluster tools; their prerequisites are under
+  [Integration Status](#integration-status-draft-pull-request-66), in the runner README's
+  [Tests](src/scripts/bsod-pipeline/README.md#tests) and in the [pytest README](test/Pytest/README.md#setup). They use
+  synthetic inputs and inert stand-ins, so they check neither the live clients nor the guestfs image.
+
+Record with each live run the client versions, the cluster's version where your access allows, and the `recoveryImage`
+digest; redact cluster URLs, host and registry names, local paths, user names, namespaces and VM names before you share
+them.
 
 ---
 
