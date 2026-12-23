@@ -36,6 +36,12 @@ run.
   `realpath`, `sha256sum`, `sync`, and `virtctl` with the `memory-dump`, `vmexport`, `vnc`, `stop` and `guestfs`
   commands. Preflight (and, for `setsid`, the watcher) stops when a required tool is missing. No registry tool
   (such as `skopeo`) is needed: nothing is looked up in a registry.
+- **Client versions**: use the newest `oc` and `virtctl` versions supported for the target cluster, preferably from the
+  **Command Line Tools** page of that cluster's OpenShift web console. In the shell and cluster context the run will
+  use, compare each client's version with the server's using `oc version` and `virtctl version` (each makes a read-only
+  API request); a difference alone does not mean they are incompatible. Supported does not mean identical, and a
+  supported client does not guarantee that a run works. See the component README's
+  [Tooling Verification](../../../README.md#tooling-verification).
 - **Cluster access**: preflight checks the RBAC it relies on with `oc auth can-i` in the VM's namespace, including the
   `pods/portforward` permission the memory-dump download needs and `get`, `list`, `create` and `delete` on the
   VirtualMachineExports the watcher uses for that download; a denial or an access check without an answer stops it.
