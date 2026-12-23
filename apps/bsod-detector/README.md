@@ -1099,3 +1099,65 @@ apps/bsod-detector
 | `BSOD_DET__GUEST_FS__CTR_IMG` | No | Pinned image in `src/data/guestfs-image.json` | The run's digest-pinned guestfs image: preflight probes it and the offline extraction runs it |
 | `BSOD_DET__RECOVERY__IMAGE`, `BSOD_DET__GUESTFS__NTFS_IMAGE` | No | — | Deprecated; they never select an image. Accepted, with a warning, only next to the same `BSOD_DET__GUEST_FS__CTR_IMG` (or the same `--guestfs-image` of preflight, the watcher or the extractor), otherwise refused before any cluster call or file change by the runner, preflight, the watcher and the extractor (see [Legacy image settings](src/scripts/host/README.md#legacy-image-settings)) |
 | `BSOD_DET__RECOVERY__RESOLVE_TIMEOUT` | No | — | Deprecated, no effect (nothing is looked up): a positive integer is accepted by `bsod-runner.sh` with a warning, any other non-empty value refused |
+
+### Time Budgets
+
+Each budget bounds one step and starts when that step starts; the main steps below run one after another, and a
+background disk-write sampler runs alongside the capture steps. There is no overall deadline: once the watcher is
+armed (it has `BSOD_DET__READY__TIMEOUT` to get there), the runner waits for it without a limit, and the memory export
+download has no time limit, so adding up the defaults gives no bound on a run.
+
+```text
+bsod-runner.sh: BSOD_DET__ARMED__TIMEOUT (unset or empty: 3600 s) -> bsod-watcher.sh as BSOD_DET__TIMEOUT__ARMED
+bsod-watcher.sh
+├─ armed watch ......................... BSOD_DET__TIMEOUT__ARMED; ends at a capture decision, a failed one or expiry
+└─ response (only after a capture decision completed before that deadline, which no longer applies)
+   ├─ crash-time domain XML ............ read (30 s request timeout)
+   ├─ pause for VNC .................... 60 s
+   ├─ dump-write baseline .............. domstats 30 s, evaluation 20 s; a sampler then runs until the quiet window
+   ├─ screenshot ....................... BSOD_DET__TIMEOUT__CAPTURE (default 300 s)
+   ├─ screenshot validation ............ 30 s, fixed
+   ├─ memory dump ...................... request 90 s, dump BSOD_DET__TIMEOUT__MEMORY (default 1800 s), export Ready
+   │                                     300 s, download without a time limit, validation 60 s, association removal 60 s
+   ├─ host-signal collector ............ 60 s, fixed (after the launcher log and domain XML reads)
+   ├─ quiet window, VM stop ............ --quiesce-wait (default 900 s), stop 90 s, readiness checks 120 s
+   ├─ offline extraction ............... BSOD_DET__TIMEOUT__RECOVERY (default 3600 s)
+   │  └─ check before publishing ....... 900 s per archive, fixed; nested: counts against the extraction budget
+   ├─ archive check after extraction ... 900 s, fixed
+   └─ evidence summary ................. 900 s, fixed (after a 10 s pause)
+```
+
+- **Armed deadline**: `bsod-runner.sh` uses `BSOD_DET__ARMED__TIMEOUT` (unset or empty: 3600) and passes it to the
+  watcher as `BSOD_DET__TIMEOUT__ARMED`; a different `BSOD_DET__TIMEOUT__ARMED` is refused. A watcher started on its own
+  reads `BSOD_DET__TIMEOUT__ARMED`, else `BSOD_DET__ARMED__TIMEOUT`, and has no default. The deadline counts from the
+  start of the watch; the response starts only for a capture decision completed before it. A decision completed at or
+  after it expires the run (no capture, no VM stop). The deadline does not bound the response.
+- **Other watcher budgets**: `BSOD_DET__TIMEOUT__CAPTURE`, `BSOD_DET__TIMEOUT__MEMORY` and
+  `BSOD_DET__TIMEOUT__RECOVERY`, else the legacy `BSOD_DET__CAPTURE__TIMEOUT` and `BSOD_MEMORY_CAPTURE_TIMEOUT`
+  (none for recovery), else the defaults above. The runner sets none of them; the watcher reads them from the
+  environment it inherits. A failed memory capture does not stop the response.
+- **Extraction**: `BSOD_DET__TIMEOUT__RECOVERY` bounds `extract--guest-os--crash-info.sh`. Inside it, the extractor
+  checks each archive before publishing it, each check within 900 s; that time counts against the extraction budget, and
+  a check still running when the budget expires ends with the extractor.
+- **After the extraction**: the watcher's own read of the archive and the evidence summary have separate, fixed 900 s
+  budgets that start in turn after the extractor returns; neither is part of `BSOD_DET__TIMEOUT__RECOVERY`, and neither
+  can be set. A step that fails through the watcher's `Fatal` path (an expired watch included) writes the summary with
+  the same budget; a run-directory identity refusal, an error before arming or a signal writes none.
+- **Screenshot and collector**: `BSOD_DET__TIMEOUT__CAPTURE` bounds only `virtctl vnc screenshot`; validating the image
+  has its own 30 s. The host-signal collector has its own 60 s.
+- Commands bounded with `timeout(1)` get up to 5 s more to exit when they ignore the TERM. Waits that poll (the armed
+  watch, the memory dump, export readiness) check their deadline between polls, so the poll in progress can end after
+  it.
+
+### Host-Signal Collector Performance
+
+The watcher runs `collect-host-signals.sh` with `--vm <domain>`, `--log-file launcher-compute.log` (the whole compute
+container log that `oc logs`, with a 30 s request timeout, returned; no `--since` or `--tail`) and
+`--domain-xml domain-bsod.xml`, against the rules in `src/data/host-signals.json`, within 60 s. The collector reads
+the whole log into memory, makes one `grep -P` pass over it for each kernel-log rule, and its xtrace also writes the log
+once into `watcher.log`. Its other sources, `--dmesg` or `journalctl -k --since` (default `2 hours ago`) instead of
+`--log-file` and `virsh dumpxml` instead of `--domain-xml`, apply only when it runs on its own without those options;
+the watcher always passes both. No supported log size is established: the offline suite only checks that one
+synthetic log (5,000 split-lock lines plus one matching line of about 200,000 characters, about 0.75 MB) is parsed
+correctly within 60 s, a regression check, not a limit. Before stating a limit or changing the 60 s budget, measure
+with representative launcher logs and domain XML on the intended host.
