@@ -516,11 +516,60 @@ function WaitForExportReady () {
     done
     return 1
 }
+# CheckExportConflicts PVC: right before this run creates its VirtualMachineExport, lists the VirtualMachineExports of the VM
+# namespace (one read-only `oc get`, 30s timeout) and refuses when any of them already exports PVC: a source named exactly
+# PVC of kind PersistentVolumeClaim in the core API group (apiGroup absent, null or "", as KubeVirt reads it), whatever its
+# phase, labels or creator, a terminating one included. Returns 1 with a `memory` stage error that names the blockers, or,
+# when the list cannot be read or interpreted (never taken as empty), with a distinct one. Only one complete List of
+# VirtualMachineExports is read: no other kind, and no continue token or remaining items (a partial list). It creates,
+# changes and deletes nothing. A check, not a lock: an export created after the list was read is not seen.
+# It runs in a subshell with xtrace off: the list (every export of the namespace, with its labels, annotations and status)
+# never reaches the trace, the caller's trace state is left as it was, and the messages still go to watcher.log.
+function CheckExportConflicts () (
+    set +x
+    typeset pvc="${1:?}" listing='' blockers=''
+    typeset -i listStatus=0
+    listing="$(RunTimed 30 oc --request-timeout=30s get virtualmachineexports.export.kubevirt.io -n "${cfgArr[ns]}" -o json \
+        2>>"${pipelineLog}")" || listStatus=$?
+    if ((listStatus)); then
+        RecordError memory "cannot list the VirtualMachineExports of namespace ${cfgArr[ns]} (status ${listStatus}, see watcher.log), so another export of memory-dump PVC ${pvc} cannot be ruled out; no export was created"
+        return 1
+    fi
+    # One complete List document whose items are VirtualMachineExports, each with a name and a readable source; anything
+    # else is refused, not taken as empty.
+    if ! blockers="$(jq -sr --arg pvc "${pvc}" '
+        if length != 1 then error("not one JSON document") else .[0] end
+        | if type != "object" or (.kind != "List" and .kind != "VirtualMachineExportList") or (.items | type) != "array"
+            then error("not a List with items")
+          elif (.metadata.continue // "") != "" or (.metadata.remainingItemCount // 0) != 0 then error("partial list")
+          else .items end
+        | [.[]
+            | if type != "object" or (.kind // "VirtualMachineExport") != "VirtualMachineExport"
+                or (.metadata.name | type) != "string" or (.spec.source | type) != "object"
+                or (.spec.source.name | type) != "string" or (.spec.source.kind | type) != "string"
+                or ((.spec.source.apiGroup | type) as $type | $type != "null" and $type != "string")
+              then error("unreadable item") else . end
+            | select(.spec.source.name == $pvc and .spec.source.kind == "PersistentVolumeClaim"
+                and (.spec.source.apiGroup // "") == "")
+            | "\(.metadata.name) (phase \(.status.phase | if type == "string" then . else "unknown" end)\(
+                if .metadata.deletionTimestamp then ", terminating" else "" end))"]
+        | join(", ")' <<<"${listing}" 2>>"${pipelineLog}")"; then
+        RecordError memory "the VirtualMachineExport list of namespace ${cfgArr[ns]} could not be interpreted (not one complete JSON List of VirtualMachineExports, each with a name and a source; see watcher.log), so another export of memory-dump PVC ${pvc} cannot be ruled out; no export was created"
+        return 1
+    fi
+    if [[ -n "${blockers}" ]]; then
+        RecordError memory "memory-dump PVC ${pvc} is already exported in namespace ${cfgArr[ns]} by VirtualMachineExport ${blockers}; this run creates no export of it and changes or deletes none of them: check whether each is still needed (one marked terminating is already being removed)"
+        return 1
+    fi
+    true
+)
 function DownloadMemoryDump () {
     # Exports the memory-dump PVC through a VirtualMachineExport created by this run and downloads it to the given file.
     typeset target="${1:?}"
     typeset exportName="bsod-memdump-${runId,,}"; exportName="${exportName:0:63}"; exportName="${exportName%-}"
     typeset -i downloadStatus=0
+    # Another export of the memory-dump PVC, whoever made it, stops the export step here, before anything is created.
+    CheckExportConflicts "${metaArr[memoryDumpPvc]}" || return 1
     # `create`, not `apply`: an export of that name that already exists is not this run's, so it is neither changed nor deleted.
     # Only a successful create returns the UID that DeleteCreatedExport requires.
     createdExport="${exportName}"

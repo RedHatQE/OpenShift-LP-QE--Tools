@@ -534,10 +534,11 @@ phase=rbac
 # --subresource.
 [[ "$(oc --request-timeout=30s auth can-i create pods --subresource=portforward -n "${cfgArr[ns]}")" == yes ]] ||
     Die "RBAC denies 'create' on the pods/portforward subresource in namespace ${cfgArr[ns]} (needed by virtctl vmexport download --port-forward)"
-# bsod-watcher.sh DownloadMemoryDump uses exactly these verbs on its VirtualMachineExport in the VM namespace: `oc create`
-# makes it, `oc get` polls its phase (`virtctl vmexport download --keep-vme` reads it too and never deletes it) and
-# `oc delete --raw` removes it. Checked in that namespace before the probe Pod and any guest call.
-for verb in get create delete; do
+# bsod-watcher.sh DownloadMemoryDump uses exactly these verbs on VirtualMachineExports in the VM namespace: `oc get` lists them
+# right before the create, to refuse when another export already exports the memory-dump PVC (CheckExportConflicts); `oc
+# create` makes its own; `oc get` polls its phase (`virtctl vmexport download --keep-vme` reads it too and never deletes
+# it); and `oc delete --raw` removes it. Checked in that namespace before the probe Pod and any guest call.
+for verb in get list create delete; do
     RequireAccess "${verb}" virtualmachineexports.export.kubevirt.io 'needed by bsod-watcher.sh for the memory-dump VirtualMachineExport'
 done
 typeset -a permArr=(

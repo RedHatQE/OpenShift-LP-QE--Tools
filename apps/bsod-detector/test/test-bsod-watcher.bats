@@ -181,13 +181,20 @@ exit "${stepStatus}"
 EOF
   cat > "${MOCK_BIN}/export/oc" <<'EOF'
 #!/usr/bin/env bash
-# Mock oc: creates the run's export (the submitted object is kept in MOCK_DIR/export-create.json and a UID printed), reports it
-# Ready and accepts the raw DELETE of exactly that export (its DeleteOptions are kept in MOCK_DIR/export-delete.json); anything
-# else, such as listing or deleting other exports, fails.
+# Mock oc: lists the VirtualMachineExports of the namespace as JSON (the file MOCK_VME_LIST; with a non-zero
+# MOCK_VME_LIST_STATUS it still prints that file, then the error MOCK_VME_LIST_ERROR, and exits with that status), creates the
+# run's export (the submitted object
+# kept in MOCK_DIR/export-create.json and a UID printed), reports it Ready and accepts the raw DELETE of exactly that export
+# (its DeleteOptions are kept in MOCK_DIR/export-delete.json); anything else, such as deleting or changing other exports, fails.
 set -euo pipefail; shopt -s inherit_errexit
 typeset exportPath='/apis/export.kubevirt.io/v1beta1/namespaces/synthetic-ns/virtualmachineexports/bsod-memdump-synthetic-run'
 printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
 case "$*" in
+  ('--request-timeout=30s get virtualmachineexports.export.kubevirt.io -n synthetic-ns -o json')
+    cat "${MOCK_VME_LIST:?}"
+    if [[ "${MOCK_VME_LIST_STATUS:-0}" != 0 ]]; then
+      printf '%s\n' "${MOCK_VME_LIST_ERROR:-error: synthetic list failure}" >&2; exit "${MOCK_VME_LIST_STATUS}"
+    fi;;
   ('--request-timeout=30s create -f - -o jsonpath={.metadata.uid}') cat > "${MOCK_DIR}/export-create.json"; printf 'synthetic-uid';;
   ('--request-timeout=30s get virtualmachineexport bsod-memdump-synthetic-run -n synthetic-ns -o jsonpath={.status.phase}')
     printf 'Ready';;
@@ -456,6 +463,8 @@ fi
 # Fake clock (see MakeFakeClock): only the fake sleep moves SECONDS.
 [[ -n "${MOCK_REAL_CLOCK:-}" ]] || source "${FAKE_CLOCK}"
 trap 'printf "status=%s end=%s\n" "$?" "${SECONDS}" > "${MOCK_DIR}/result"' EXIT
+# MOCK_XTRACE set: the function runs with xtrace on, as in the watcher (set -x), and the trace goes to standard error.
+[[ -z "${MOCK_XTRACE:-}" ]] || set -x
 "$@"
 true
 EOF
@@ -504,12 +513,17 @@ EOF
   true
 }
 
-# RunExport DOWNLOAD_STATUS TARGET: runs DownloadMemoryDump TARGET with the export mocks and that download exit status; its output
-# is printed so that a failing test shows it.
+# RunExport DOWNLOAD_STATUS TARGET: runs DownloadMemoryDump TARGET with the export mocks and that download exit status;
+# vmeList (default: an empty list) names the file the VirtualMachineExport list prints, vmeListStatus (default 0) the list's
+# exit status and vmeListError the error it prints when that is not 0; xtrace set runs the function with xtrace on. Its output
+# (the trace included) is printed so that a failing test shows it.
 RunExport() {
   typeset downloadStatus="${1:?}"; (($#)) && shift
   rm -f "${MOCK_DIR}/result" "${MOCK_DIR}/unexpected" "${MOCK_DIR}/export-create.json" "${MOCK_DIR}/export-delete.json"
-  run env MOCK_DOWNLOAD_STATUS="${downloadStatus}" bash "${driver}" export DownloadMemoryDump "${1:?}"
+  [[ -s "${MOCK_DIR}/vme-empty.json" ]] || printf '%s\n' '{"apiVersion":"v1","kind":"List","items":[],"metadata":{}}' > "${MOCK_DIR}/vme-empty.json"
+  run env MOCK_DOWNLOAD_STATUS="${downloadStatus}" MOCK_VME_LIST="${vmeList:-${MOCK_DIR}/vme-empty.json}" \
+    MOCK_VME_LIST_STATUS="${vmeListStatus:-0}" MOCK_VME_LIST_ERROR="${vmeListError:-error: synthetic list failure}" \
+    MOCK_XTRACE="${xtrace:-}" bash "${driver}" export DownloadMemoryDump "${1:?}"
   printf '%s\n' "${output}"
   true
 }
@@ -1068,17 +1082,19 @@ AssertBridgePing() {
   typeset target="${MOCK_DIR}/out/.vm-memory.elf.tmp" downloadStatus=''
   typeset exportPath='/apis/export.kubevirt.io/v1beta1/namespaces/synthetic-ns/virtualmachineexports/bsod-memdump-synthetic-run'
   typeset downloadCall="virtctl vmexport download bsod-memdump-synthetic-run -n synthetic-ns --output ${target}"
+  typeset listCall='oc --request-timeout=30s get virtualmachineexports.export.kubevirt.io -n synthetic-ns -o json'
   downloadCall+=' --format gzip --port-forward --insecure --keep-vme'
   for downloadStatus in 0 1; do
     echo "case: download exit status ${downloadStatus}"
     RunExport "${downloadStatus}" "${target}"
     [ "${status}" -eq "${downloadStatus}" ]
     [ ! -e "${MOCK_DIR}/unexpected" ]
-    # In order: the run creates its own export of the memory-dump PVC, waits until it is Ready, downloads it once through the API
-    # server (--port-forward) instead of the export Route, and then, whatever the download's outcome, deletes that export by name
-    # with its UID as precondition. No other export on the PVC is listed or deleted. (Pauses of the progress loop are left out:
-    # their number depends on when the background download ends.)
-    [ "$(grep -v '^sleep ' "${MOCK_DIR}/calls")" = "$(printf '%s\n' 'oc --request-timeout=30s create -f - -o jsonpath={.metadata.uid}' \
+    # In order: the run lists the namespace's exports (read-only; none exports the PVC), right then creates its own export of the
+    # memory-dump PVC, waits until it is Ready, downloads it once through the API server (--port-forward) instead of the export
+    # Route, and then, whatever the download's outcome, deletes that export by name with its UID as precondition. No other
+    # export is deleted. (Pauses of the progress loop are left out: their number depends on when the background download ends.)
+    [ "$(grep -v '^sleep ' "${MOCK_DIR}/calls")" = "$(printf '%s\n' "${listCall}" \
+      'oc --request-timeout=30s create -f - -o jsonpath={.metadata.uid}' \
       'oc --request-timeout=30s get virtualmachineexport bsod-memdump-synthetic-run -n synthetic-ns -o jsonpath={.status.phase}' \
       "${downloadCall}" "oc --request-timeout=30s delete -f - --raw ${exportPath}")" ]
     jq -e '. == {apiVersion: "export.kubevirt.io/v1beta1", kind: "VirtualMachineExport",
@@ -1094,6 +1110,194 @@ AssertBridgePing() {
     else
       [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = '[["memory","virtctl vmexport download failed"]]' ]
     fi
+    # The list is bounded by timeout(1) as well as by its request timeout.
+    grep -qxF -- "--signal=TERM --kill-after=5 30 ${listCall}" "${MOCK_DIR}/timeout-calls"
+  done
+}
+
+# VmeItem NAME APIGROUP KIND SOURCE [EXTRA]: one VirtualMachineExport list item as JSON; APIGROUP `-` leaves the field out,
+#   `null` makes it null and an empty APIGROUP is the empty string; EXTRA is a jq object merged into the item (status,
+#   metadata additions).
+VmeItem() {
+  jq -cn --arg name "${1:?}" --arg group "${2?}" --arg kind "${3:?}" --arg source "${4:?}" --argjson extra "${5:-{\}}" '
+    {apiVersion: "export.kubevirt.io/v1beta1", kind: "VirtualMachineExport", metadata: {name: $name, namespace: "synthetic-ns"},
+     spec: {source: ({kind: $kind, name: $source} + (if $group == "-" then {} elif $group == "null" then {apiGroup: null}
+       else {apiGroup: $group} end)), ttlDuration: "2h"}} * $extra'
+}
+
+# WriteVmeList FILE ITEM...: the List document `oc get virtualmachineexports -o json` prints, with the given items; an empty
+#   ITEM (a VmeItem that failed) fails the test.
+WriteVmeList() {
+  typeset file="${1:?}" item=''; (($#)) && shift
+  for item in "$@"; do [[ -n "${item}" ]] || return 1; done
+  printf '%s\n' "$@" | jq -s '{apiVersion: "v1", kind: "List", items: ., metadata: {resourceVersion: ""}}' > "${file}"
+  [ "$(jq '.items | length' "${file}")" -eq "$#" ]
+}
+
+@test 'watcher memory export: another export of the memory-dump PVC, terminating or manual, stops the export step with nothing created or deleted' {
+  typeset target="${MOCK_DIR}/out/.vm-memory.elf.tmp" message=''
+  typeset listCall='oc --request-timeout=30s get virtualmachineexports.export.kubevirt.io -n synthetic-ns -o json'
+  # The core group in each of its forms (empty, left out, null), a terminating export, a manually created one without labels
+  #   or status, and exports that do not block: another PVC, a VirtualMachine source of the same name, a PersistentVolumeClaim
+  #   kind of another group and a kind in other case.
+  vmeList="${MOCK_DIR}/vme-conflicts.json"
+  WriteVmeList "${vmeList}" \
+    "$(VmeItem other-tool-export '' PersistentVolumeClaim synthetic-memdump-pvc '{"status":{"phase":"Ready"}}')" \
+    "$(VmeItem not-mine-1 '' PersistentVolumeClaim another-pvc '{"status":{"phase":"Ready"}}')" \
+    "$(VmeItem group-left-out - PersistentVolumeClaim synthetic-memdump-pvc '{"status":{"phase":"Pending"}}')" \
+    "$(VmeItem vm-source kubevirt.io VirtualMachine synthetic-memdump-pvc)" \
+    "$(VmeItem leaving null PersistentVolumeClaim synthetic-memdump-pvc '{"metadata":{"deletionTimestamp":"2026-01-01T00:00:00Z"},"status":{"phase":"Terminated"}}')" \
+    "$(VmeItem other-group example.com PersistentVolumeClaim synthetic-memdump-pvc)" \
+    "$(VmeItem other-case '' persistentvolumeclaim synthetic-memdump-pvc)" \
+    "$(VmeItem by-hand '' PersistentVolumeClaim synthetic-memdump-pvc)"
+  RunExport 0 "${target}"
+  [ "${status}" -eq 1 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+  # Only the read-only list ran: no create, wait, download or delete; no file was written to the target.
+  [ "$(<"${MOCK_DIR}/calls")" = "${listCall}" ]
+  [ ! -e "${MOCK_DIR}/export-create.json" ]; [ ! -e "${MOCK_DIR}/export-delete.json" ]; [ ! -e "${target}" ]
+  message='memory-dump PVC synthetic-memdump-pvc is already exported in namespace synthetic-ns by VirtualMachineExport'
+  message+=' other-tool-export (phase Ready), group-left-out (phase Pending), leaving (phase Terminated, terminating),'
+  message+=' by-hand (phase unknown); this run creates no export of it and changes or deletes none of them: check whether'
+  message+=' each is still needed (one marked terminating is already being removed)'
+  [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = "$(jq -cn --arg m "${message}" '[["memory", $m]]')" ]
+  grep -qF "ERROR [memory]: ${message}" "${MOCK_DIR}/out/watcher.log"
+  # One blocker alone stops it too, whatever it is.
+  WriteVmeList "${vmeList}" "$(VmeItem by-hand - PersistentVolumeClaim synthetic-memdump-pvc)"
+  RunExport 0 "${target}"
+  [ "${status}" -eq 1 ]; [ "$(<"${MOCK_DIR}/calls")" = "${listCall}" ]; [ ! -e "${MOCK_DIR}/export-create.json" ]
+  grep -qF 'by VirtualMachineExport by-hand (phase unknown); this run creates no export' "${MOCK_DIR}/out/stage-errors.jsonl"
+}
+
+@test 'watcher memory export: exports of other sources, and no export at all, let the run create its own export' {
+  typeset target="${MOCK_DIR}/out/.vm-memory.elf.tmp"
+  typeset listCall='oc --request-timeout=30s get virtualmachineexports.export.kubevirt.io -n synthetic-ns -o json'
+  typeset createCall='oc --request-timeout=30s create -f - -o jsonpath={.metadata.uid}' scenario=''
+  vmeList="${MOCK_DIR}/vme-others.json"
+  for scenario in others empty; do
+    echo "case: ${scenario}"
+    if [[ "${scenario}" == others ]]; then
+      WriteVmeList "${vmeList}" "$(VmeItem not-mine-1 '' PersistentVolumeClaim another-pvc)" \
+        "$(VmeItem vm-source kubevirt.io VirtualMachine synthetic-memdump-pvc)" \
+        "$(VmeItem other-group example.com PersistentVolumeClaim synthetic-memdump-pvc)" \
+        "$(VmeItem other-case '' persistentvolumeclaim synthetic-memdump-pvc)" \
+        "$(VmeItem prefix '' PersistentVolumeClaim synthetic-memdump-pvc-2)"
+    else
+      WriteVmeList "${vmeList}"
+    fi
+    RunExport 0 "${target}"
+    [ "${status}" -eq 0 ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+    # The list is the call right before the create, and the export goes on as before.
+    [ "$(grep -v '^sleep ' "${MOCK_DIR}/calls" | head -n 2)" = "$(printf '%s\n' "${listCall}" "${createCall}")" ]
+    [ -e "${MOCK_DIR}/export-create.json" ]; [ -e "${MOCK_DIR}/export-delete.json" ]; [ "$(<"${target}")" = 'synthetic dump' ]
+  done
+}
+
+@test 'watcher memory export: lists shaped as the API returns them are read, and the list never reaches the trace' {
+  typeset target="${MOCK_DIR}/out/.vm-memory.elf.tmp" marker='synthetic-annotation-marker' extra='' scenario='' trace=''
+  typeset listCall='oc --request-timeout=30s get virtualmachineexports.export.kubevirt.io -n synthetic-ns -o json'
+  typeset createCall='oc --request-timeout=30s create -f - -o jsonpath={.metadata.uid}' message=''
+  typeset -a itemArr=()
+  # Server-set fields as a list returns them (uid, resourceVersion, generation, timestamps, labels, annotations with the
+  #   marker, finalizers, managedFields, a token Secret reference, status conditions and links), on exports of other
+  #   sources in the v1beta1 and v1alpha1 versions.
+  extra="$(jq -cn --arg marker "${marker}" '{metadata: {uid: "00000000-0000-4000-8000-000000000001", resourceVersion: "12345",
+    generation: 1, creationTimestamp: "2026-01-01T00:00:00Z", labels: {"app.kubernetes.io/name": "synthetic"},
+    annotations: {"synthetic.example/note": $marker}, finalizers: ["export-finalizer"],
+    managedFields: [{manager: "synthetic-manager", operation: "Update", apiVersion: "export.kubevirt.io/v1beta1",
+      fieldsType: "FieldsV1", fieldsV1: {"f:spec": {}}}]},
+    spec: {tokenSecretRef: "synthetic-token-secret"},
+    status: {phase: "Ready", serviceName: "virt-export-synthetic", tokenSecretRef: "synthetic-token-secret",
+      conditions: [{type: "Ready", status: "True", reason: "PodReady"}],
+      links: {internal: {cert: $marker, volumes: [{name: "synthetic", formats: [{format: "raw",
+        url: "https://virt-export-synthetic.synthetic-ns.svc/volumes/synthetic/disk.img"}]}]}}}}')"
+  itemArr=("$(VmeItem other-pvc '' PersistentVolumeClaim another-pvc "${extra}")"
+    "$(VmeItem vm-source kubevirt.io VirtualMachine synthetic-memdump-pvc "$(jq -c '. * {apiVersion: "export.kubevirt.io/v1alpha1"}' <<<"${extra}")")")
+  vmeList="${MOCK_DIR}/vme-api.json"
+  for scenario in List VirtualMachineExportList blocked; do
+    echo "case: ${scenario}"
+    if [[ "${scenario}" == VirtualMachineExportList ]]; then
+      # The typed list the API serves (raw), with its resourceVersion.
+      printf '%s\n' "${itemArr[@]}" | jq -s '{apiVersion: "export.kubevirt.io/v1beta1", kind: "VirtualMachineExportList",
+        items: ., metadata: {resourceVersion: "987"}}' > "${vmeList}"
+    elif [[ "${scenario}" == List ]]; then
+      WriteVmeList "${vmeList}" "${itemArr[@]}"
+    else
+      WriteVmeList "${vmeList}" "${itemArr[@]}" "$(VmeItem in-use '' PersistentVolumeClaim synthetic-memdump-pvc "${extra}")"
+    fi
+    grep -qF "${marker}" "${vmeList}"
+    xtrace=1 RunExport 0 "${target}"
+    [ ! -e "${MOCK_DIR}/unexpected" ]
+    # The watcher's own trace is on around the check, but nothing of the list is in it (neither the marker nor
+    #   managedFields): the check runs untraced in its own subshell and leaves the caller's trace on.
+    [[ "${output}" != *"${marker}"* && "${output}" != *managedFields* && "${output}" != *synthetic-token-secret* ]]
+    [[ "${output}" == *'+ CheckExportConflicts synthetic-memdump-pvc'* ]]
+    ! grep -qF "${marker}" "${MOCK_DIR}/out/watcher.log" "${MOCK_DIR}/out/stage-errors.jsonl"
+    trace="${output#*+ CheckExportConflicts synthetic-memdump-pvc}"
+    if [[ "${scenario}" == blocked ]]; then
+      [ "${status}" -eq 1 ]; [ "$(<"${MOCK_DIR}/calls")" = "${listCall}" ]
+      [ ! -e "${MOCK_DIR}/export-create.json" ]; [ ! -e "${MOCK_DIR}/export-delete.json" ]
+      message='memory-dump PVC synthetic-memdump-pvc is already exported in namespace synthetic-ns by VirtualMachineExport'
+      message+=' in-use (phase Ready); this run creates no export of it and changes or deletes none of them: check whether'
+      message+=' each is still needed (one marked terminating is already being removed)'
+      [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = "$(jq -cn --arg m "${message}" '[["memory", $m]]')" ]
+      [[ "${trace}" == *'+ return 1'* ]]
+    else
+      [ "${status}" -eq 0 ]; [ ! -s "${MOCK_DIR}/out/stage-errors.jsonl" ]
+      [ "$(grep -v '^sleep ' "${MOCK_DIR}/calls" | head -n 2)" = "$(printf '%s\n' "${listCall}" "${createCall}")" ]
+      [ -e "${MOCK_DIR}/export-delete.json" ]; [ "$(<"${target}")" = 'synthetic dump' ]
+      [[ "${trace}" == *'+ createdExport=bsod-memdump-synthetic-run'* ]]
+    fi
+  done
+}
+
+@test 'watcher memory export: a list that fails or cannot be interpreted stops the export step, never read as empty' {
+  typeset target="${MOCK_DIR}/out/.vm-memory.elf.tmp" item='' scenario='' expected=''
+  typeset listCall='oc --request-timeout=30s get virtualmachineexports.export.kubevirt.io -n synthetic-ns -o json'
+  typeset interpret='the VirtualMachineExport list of namespace synthetic-ns could not be interpreted (not one complete JSON'
+  interpret+=' List of VirtualMachineExports, each with a name and a source; see watcher.log), so another export of memory-dump'
+  interpret+=' PVC synthetic-memdump-pvc cannot be ruled out; no export was created'
+  # The lookup itself fails: denied (oc's status 1), timed out (timeout's 124) or killed after the grace (137). Each gets its
+  #   own message with that status, also when the failed lookup printed a list that would have passed (an empty one here).
+  typeset -a lookupArr=('1|Error from server (Forbidden): virtualmachineexports.export.kubevirt.io is forbidden: synthetic denial'
+    '124|error: synthetic lookup timed out' '137|error: synthetic lookup killed')
+  for item in "${lookupArr[@]}"; do
+    echo "case: lookup ${item}"
+    vmeListStatus="${item%%|*}" vmeListError="${item#*|}" RunExport 0 "${target}"
+    [ "${status}" -eq 1 ]; [ ! -e "${MOCK_DIR}/unexpected" ]; [ "$(<"${MOCK_DIR}/calls")" = "${listCall}" ]
+    [ ! -e "${MOCK_DIR}/export-create.json" ]; [ ! -e "${MOCK_DIR}/export-delete.json" ]
+    expected="cannot list the VirtualMachineExports of namespace synthetic-ns (status ${item%%|*}, see watcher.log), so another"
+    expected+=' export of memory-dump PVC synthetic-memdump-pvc cannot be ruled out; no export was created'
+    [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = "$(jq -cn --arg m "${expected}" '[["memory", $m]]')" ]
+    grep -qxF "${item#*|}" "${MOCK_DIR}/out/watcher.log"
+  done
+  # Output it cannot interpret: not JSON, empty, two documents, no items list, an item without a name or a source, and a
+  #   source whose fields have the wrong types; one unreadable item among blockers is refused the same way. Also not a
+  #   complete List of VirtualMachineExports: no kind or another kind (an API Status), a continue token or remaining items
+  #   (a partial list), unreadable list metadata, and an item of another kind.
+  vmeList="${MOCK_DIR}/vme-bad.json"
+  typeset -a badArr=('not json' '' '{"kind":"List","items":[]} {"kind":"List","items":[]}' '{"kind":"List"}'
+    '{"kind":"List","items":{}}'
+    '{"kind":"List","items":[{"spec":{"source":{"apiGroup":"","kind":"PersistentVolumeClaim","name":"x"}}}]}'
+    '{"kind":"List","items":[{"metadata":{"name":"x"},"spec":{}}]}'
+    '{"kind":"List","items":[{"metadata":{"name":"x"},"spec":{"source":{"apiGroup":1,"kind":"PersistentVolumeClaim","name":"x"}}}]}'
+    '{"kind":"List","items":[{"metadata":{"name":"x"},"spec":{"source":{"apiGroup":"","kind":"PersistentVolumeClaim","name":7}}}]}'
+    '{"items":[]}' '{"kind":"Status","status":"Failure","items":[]}'
+    '{"kind":"List","items":[],"metadata":{"continue":"synthetic-token","remainingItemCount":3}}'
+    '{"kind":"List","items":[],"metadata":{"remainingItemCount":2}}' '{"kind":"List","items":[],"metadata":"synthetic"}'
+    "{\"kind\":\"List\",\"items\":[$(VmeItem pod '' PersistentVolumeClaim another-pvc '{"kind":"Pod"}')]}"
+    "{\"kind\":\"List\",\"items\":[$(VmeItem blocker '' PersistentVolumeClaim synthetic-memdump-pvc),{\"metadata\":{\"name\":\"y\"}}]}")
+  # The last two cases really are valid JSON: an item of kind Pod, and one blocker with one unreadable item.
+  [ "$(jq -c '[.items[].kind]' <<<"${badArr[-2]}")" = '["Pod"]' ]
+  [ "$(jq -c '[.items[].metadata.name]' <<<"${badArr[-1]}")" = '["blocker","y"]' ]
+  for item in "${badArr[@]}"; do
+    echo "case: ${item:0:60}"
+    printf '%s' "${item}" > "${vmeList}"
+    RunExport 0 "${target}"
+    [ "${status}" -eq 1 ]; [ ! -e "${MOCK_DIR}/unexpected" ]
+    [ "$(<"${MOCK_DIR}/calls")" = "${listCall}" ]; [ ! -e "${MOCK_DIR}/export-create.json" ]; [ ! -e "${MOCK_DIR}/export-delete.json" ]
+    [ "$(jq -sc 'map([.stage, .error])' "${MOCK_DIR}/out/stage-errors.jsonl")" = "$(jq -cn --arg m "${interpret}" '[["memory", $m]]')" ]
+    # jq's own reason (worded by the jq version) is in watcher.log, as the message says.
+    grep -Eq '^(jq: )?(error|parse error)' "${MOCK_DIR}/out/watcher.log"
   done
 }
 

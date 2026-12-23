@@ -1091,14 +1091,14 @@ AssertStoppedInRbac() {
   [ ! -e "$EVIDENCE_ROOT/fixture-run-001/recovery-metadata.json" ]
 }
 
-@test 'preflight checks get, create and delete on VirtualMachineExports in the VM namespace after the port-forward check' {
+@test 'preflight checks get, list, create and delete on VirtualMachineExports in the VM namespace after the port-forward check' {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   local portForward='auth can-i create pods --subresource=portforward -n fixture-ns'
   RunPreflight
   [ "$status" -eq 0 ]
-  # Exactly the three verbs bsod-watcher.sh uses, once each and in the VM namespace; no other verb on that resource.
-  [ "$(grep -F "$VME_RESOURCE" "$OC_LOG")" = "$(printf "auth can-i %s $VME_RESOURCE -n fixture-ns\n" get create delete)" ]
+  # Exactly the four verbs bsod-watcher.sh uses, once each and in the VM namespace; no other verb on that resource.
+  [ "$(grep -F "$VME_RESOURCE" "$OC_LOG")" = "$(printf "auth can-i %s $VME_RESOURCE -n fixture-ns\n" get list create delete)" ]
   # The port-forward check is unchanged and still first; the export checks follow it, before the other permissions and
   #   the probe Pod.
   [ "$(grep -cxF "$portForward" "$OC_LOG")" -eq 1 ]
@@ -1117,7 +1117,7 @@ AssertStoppedInRbac() {
   export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   local verb=''
-  for verb in get create delete; do
+  for verb in get list create delete; do
     ResetRbacRun
     CAN_I_DENY="can-i $verb $VME_RESOURCE"; RunPreflight
     # The message names the verb, the resource and the namespace.
@@ -1136,7 +1136,7 @@ AssertStoppedInRbac() {
   mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
   local verb=''
   # An API error (no answer, exit 1): a failed check rather than a denial, with oc's own error kept on stderr.
-  for verb in get create delete; do
+  for verb in get list create delete; do
     ResetRbacRun
     CAN_I_ERROR="can-i $verb $VME_RESOURCE"; RunPreflight
     [[ "$output" == *"preflight-rhov: ERROR: [rbac] cannot check $verb on $VME_RESOURCE in namespace fixture-ns: oc auth can-i exited 1 without a plain yes or no (answer: <none>) $VME_PURPOSE; the run stops rather than assume access"* ]]
@@ -1159,19 +1159,21 @@ AssertStoppedInRbac() {
 
 @test 'source contracts: preflight checks exactly the VirtualMachineExport verbs bsod-watcher.sh uses' {
   typeset watcher="$hostDir/bsod-watcher.sh" preflight="$hostDir/preflight-rhov.sh"
-  # The watcher creates its export with `oc create`, polls it with `oc get` and removes it with a raw DELETE of its path;
-  #   virtctl only downloads it and keeps it (--keep-vme).
+  # The watcher lists the namespace's exports right before it creates its own (read-only, bounded), creates its export with
+  #   `oc create`, polls it with `oc get` and removes it with a raw DELETE of its path; virtctl only downloads it and keeps it
+  #   (--keep-vme).
   [ "$(grep -c 'kind:"VirtualMachineExport"' "$watcher")" -eq 1 ]
+  [ "$(grep -cF 'RunTimed 30 oc --request-timeout=30s get virtualmachineexports.export.kubevirt.io -n "${cfgArr[ns]}" -o json' "$watcher")" -eq 1 ]
   [ "$(grep -cF "oc --request-timeout=30s create -f - -o jsonpath='{.metadata.uid}'" "$watcher")" -eq 1 ]
   [ "$(grep -cF 'oc --request-timeout=30s get virtualmachineexport "${exportName}" -n "${cfgArr[ns]}"' "$watcher")" -eq 1 ]
   [ "$(grep -cF 'oc --request-timeout=30s delete -f - --raw "/apis/export.kubevirt.io/v1beta1/namespaces/${cfgArr[ns]}/virtualmachineexports/${createdExport}"' "$watcher")" -eq 1 ]
-  # No other oc call names an export, by any of its names (no list, watch, patch, apply or replace), and the only virtctl
-  #   export command downloads it and keeps it.
-  [ "$(grep -cE '\boc .*(virtualmachineexports?|vmexports?|export\.kubevirt\.io)' "$watcher")" -eq 2 ]
+  # No other oc call names an export, by any of its names (no watch, patch, apply or replace), and the only virtctl export
+  #   command downloads it and keeps it.
+  [ "$(grep -cE '\boc .*(virtualmachineexports?|vmexports?|export\.kubevirt\.io)' "$watcher")" -eq 3 ]
   [ "$(grep -cE '^ *virtctl vmexport ' "$watcher")" -eq 1 ]
   [ "$(grep -cE '^ *virtctl vmexport download .* --keep-vme' "$watcher")" -eq 1 ]
-  # Preflight checks get, create and delete on that resource and nothing else on it.
-  [ "$(grep -cxF 'for verb in get create delete; do' "$preflight")" -eq 1 ]
+  # Preflight checks get, list, create and delete on that resource and nothing else on it.
+  [ "$(grep -cxF 'for verb in get list create delete; do' "$preflight")" -eq 1 ]
   [ "$(grep -c 'virtualmachineexports\.export\.kubevirt\.io' "$preflight")" -eq 1 ]
   grep -qF "    RequireAccess \"\${verb}\" virtualmachineexports.export.kubevirt.io '" "$preflight"
   # Each check is bounded by the API request timeout the other access checks use.

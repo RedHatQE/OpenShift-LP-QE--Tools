@@ -45,9 +45,23 @@ runs `preflight-rhov.sh` itself. Run `bsod-watcher.sh --help` for the options.
   or after it ends the watch as expired, without capture or a VM stop, also when the crash began shortly before the
   deadline (the watcher cannot tell when it began), and logs `capture decision completed after the armed deadline`.
 - Captures `domain-bsod.xml`, a screenshot, the KubeVirt memory dump (downloaded with `--port-forward` through a
-  VirtualMachineExport it creates and then deletes by name and UID) and host signals, samples the dump write progress (next
-  point), stops the VM and runs `extract--guest-os--crash-info.sh --metadata` with `BSOD_DET__GUEST_FS__CTR_IMG` set to the
-  metadata's `recoveryImage`, the guestfs image preflight probed. It never restarts the VM.
+  VirtualMachineExport it creates and then deletes by name and UID; see the export check below) and host signals, samples
+  the dump write progress (next point), stops the VM and runs `extract--guest-os--crash-info.sh --metadata` with
+  `BSOD_DET__GUEST_FS__CTR_IMG` set to the metadata's `recoveryImage`, the guestfs image preflight probed. It never restarts
+  the VM.
+- Memory export check: right before it creates its VirtualMachineExport, the watcher lists the VirtualMachineExports of
+  the VM namespace once (`oc get virtualmachineexports.export.kubevirt.io -o json`, read-only, 30 s timeout plus a 5 s kill
+  grace). An export whose source is the memory-dump PVC (that exact name, kind `PersistentVolumeClaim`, core API group:
+  `apiGroup` absent, null or empty, as KubeVirt reads it), in any phase and from any creator, a terminating one included,
+  stops the export step: a `memory` stage error names each blocker with its phase, the run creates no export, and it
+  changes or deletes no existing export or PVC. A list that fails (denied, timed out or any other error), or output that is
+  not one complete JSON `List` (or `VirtualMachineExportList`) of VirtualMachineExports each with a name and a source (for
+  example another kind, or a partial list with a `continue` token or remaining items), stops the export step too, with its
+  own message (the cause is in `watcher.log`); it is never taken as empty. The check runs in a subshell with xtrace off,
+  so the list (every export of the namespace, with its labels, annotations and status) is not written to the trace; the
+  watcher's trace resumes after it. As with any failed memory capture, the watcher then goes on (the summary fails; see the
+  runner README). The account needs `list` on VirtualMachineExports in the namespace already (preflight checks it and
+  grants nothing). This is a check, not an atomic lock: an export created after the list is read is not seen.
 - Dump write progress: the guest disk's write counter (`virsh domstats --block` for the recorded disk target, evaluated by
   `reliability.py progress-step`) is sampled every `--interval` seconds. During the screenshot, memory dump and host-signal
   captures, a background sampler only logs it (`[during capture, informational only]`): what it sees, a quiet result (even
@@ -193,7 +207,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. A missing `RUN_DIR` is created only while the evidence directory is still on the device recorded for it in `evidence-storage` and, without the identity marker, `findmnt -T` reports for it the mount `evidence-storage` validated (same target and `MAJ:MIN`). Then, before preflight changes or writes anything in it, `RUN_DIR` must be a directory on that device, on that mount (not another filesystem mounted at `RUN_DIR`, nor the root filesystem when the evidence mount went away), and empty. A `RUN_DIR` refused by these checks is left as it was (one preflight created stays, empty). After the mode change and the durability probe its identity must still be the one checked, so a directory replaced in between is refused only after those changes; these are checks, not a lock (the window narrows, it does not close) | Creates `RUN_DIR` if missing; once it passed the checks, sets it to `0700`, writes and removes a durability probe file, and keeps its identity (`stat -L -c %d:%i`, device and inode) for the metadata |
 | `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
 | `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; the memory-dump PVC's access modes do not include `ReadOnlyMany` (KubeVirt refuses a memory dump to such a claim; access modes that are not a list of names fail too); its reported capacity (`.status.capacity.storage`, existing or newly created) is at least 1.5 × the running VMI's memory (`.spec.domain.resources.requests.memory`, else `.spec.domain.memory.guest`; a VMI with neither fails; the VM template is not read for it); the capacity and that memory are both read as exact Kubernetes quantities, so a decimal suffix is a power of 1000 (`2G` is 2000000000 bytes and needs 3000000000, `2Gi` needs 3221225472), a fraction of a byte rounds the memory up (never understating the minimum, at most one byte over) and the capacity down, and a memory below one byte or a value preflight cannot read exactly fails; a missing, unreadable or smaller capacity fails (nothing is resized, replaced or deleted); snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump 1.5 × the running VMI's memory, rounded up) and waits up to 120 s for it to bind |
-| `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then `get`, `create` and `delete` on `virtualmachineexports.export.kubevirt.io` (see VirtualMachineExport permissions), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
+| `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then `get`, `list`, `create` and `delete` on `virtualmachineexports.export.kubevirt.io` (see VirtualMachineExport permissions), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
 | `recovery-image` | A probe Pod checks the guestfs image for `bash` and `guestfish` and runs `guestfish --version`, then runs the extractor's archive steps on one tiny synthetic file: `mkdir -p`, `mv -T` and an external `test -d` on a staging directory, `tar zc -C <stage>/ ./` to standard output (compression included; its exit status counts), unpacked again with `tar` to compare the file's content. All must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token) with a 1 MiB scratch `emptyDir` at `/tmp`, its only writable volume; no guest disk or PVC is mounted. Deleted afterwards and on exit |
 | `guest` | Every call through `bridge--host-guest.py`: QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp` |
 | `metadata` | All metadata fields present | Writes `--metadata` (mode `0600`, through a temporary file) |
@@ -220,15 +234,16 @@ the export server Pod is reachable, or the `get` verb that WebSocket port-forwar
 without the `AuthorizePodWebsocketUpgradeCreatePermission` feature gate (on by default from Kubernetes 1.35).
 
 **VirtualMachineExport permissions**: `bsod-watcher.sh` exports the memory-dump PVC through a VirtualMachineExport in the VM
-namespace with exactly three verbs: `oc create` makes it, `oc get` polls its phase (`virtctl vmexport download --keep-vme`
-reads it too and leaves it in place) and a raw `oc delete` removes it. Right after the port-forward check, preflight runs
-`oc auth can-i <verb> virtualmachineexports.export.kubevirt.io -n <namespace>` for `get`, `create` and `delete`, in that
-order. Only exactly `yes` with exit status 0 passes. A `no` (also `no - <reason>`) stops preflight in the `rbac` phase with
+namespace with exactly four verbs: `list` (an `oc get` of the namespace's exports right before the create, the memory
+export check above), `create` (an `oc create` of its own), `get` (an `oc get` that polls its phase;
+`virtctl vmexport download --keep-vme` reads it too and leaves it in place) and `delete` (a raw `oc delete` that removes
+it). Right after the port-forward check, preflight runs
+`oc auth can-i <verb> virtualmachineexports.export.kubevirt.io -n <namespace>` for `get`, `list`, `create` and `delete`, in
+that order. Only exactly `yes` with exit status 0 passes. A `no` (also `no - <reason>`) stops preflight in the `rbac` phase with
 `RBAC denies <verb> on virtualmachineexports.export.kubevirt.io in namespace <namespace>`; any other result (an API or
 connection error without an answer, a timeout, any other output) stops it with `cannot check <verb> on ...` and the answer it
 got, rather than being taken as permission; an error `oc` printed precedes it. Both happen before the probe Pod and any guest
-call. These are self access reviews only: preflight does not create, read or delete an export, and grants nothing; the
-watcher's export steps are unchanged.
+call. These are self access reviews only: preflight does not create, list, read or delete an export, and grants nothing.
 
 **Guestfs image**: the run has one image for the probe and the offline extraction: `--guestfs-image`, else
 `BSOD_DET__GUEST_FS__CTR_IMG`, else the pinned default `image` of `src/data/guestfs-image.json` (found by name). It must be
