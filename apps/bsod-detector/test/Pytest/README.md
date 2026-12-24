@@ -269,6 +269,13 @@ Before you start:
 - **Target**: one disposable Windows test VM that you are authorized to watch and whose crash and stop are acceptable,
   already Running (`runStrategy: Manual`, a responding QEMU guest agent) and prepared with `configure--OS.ps1`. Neither
   the fixture nor the runner starts it.
+- **Panic reporting**: the example VM templates in [`src/spec/`](../../src/spec/README.md) are optional; a custom
+  Windows VM can be watched too. The watcher's panic-event path (a KubeVirt `GuestPanicked` event for the VM seen since
+  the watcher armed, checked once the missed-ping threshold is reached) works only if the VM reports a bug check to the
+  hypervisor; without that, the capture decision rests on the other signals (domain state, VMI phase and launcher Pod).
+  With an `isa` panic device, as in the example, Windows needs the virtio-win `pvpanic` driver, which
+  `configure--OS.ps1` does not install. The runner's best-effort `pvpanic-pci` hot-add (see **Side effects** below)
+  tries to add a separate device: it does not replace the guest driver and does not guarantee that a crash is reported.
 - **Storage**: an existing evidence directory, given as an absolute path that is not a symlink, which you can write to.
   Preflight refuses an `overlay`, `tmpfs`, `ramfs` or `rootfs` filesystem, the root filesystem (a containing mount at
   `/`, unless the test identity marker is present) and less than 20 GiB free (default). The
