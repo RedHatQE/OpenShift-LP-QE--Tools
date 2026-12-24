@@ -367,7 +367,7 @@ function Arm () {
     Log "preflight passed; preparing watcher for ${cfgArr[ns]}/${cfgArr[vm]} (run=${runId}, disk=${metaArr[diskTarget]})"
     RunTimed 15 python3 "${bridgeScript}" ping >/dev/null 2>&1 || Fatal preflight 'bridge--host-guest.py ping failed before arming'
     setsid timeout --signal=TERM --kill-after=5 "${cfgArr[armedTimeout]}" oc --request-timeout="${cfgArr[armedTimeout]}s" get events \
-        -n "${cfgArr[ns]}" --watch-only --field-selector "reason=Panicked,involvedObject.name=${cfgArr[vm]}" -o name \
+        -n "${cfgArr[ns]}" --watch-only --field-selector "reason=GuestPanicked,involvedObject.name=${cfgArr[vm]}" -o name \
         >"${pvpanicFile}" 2>>"${pipelineLog}" &
     pvpanicPid=$!
     sleep 1; kill -0 "${pvpanicPid}" 2>/dev/null || Fatal preflight 'event watcher exited before arming'
