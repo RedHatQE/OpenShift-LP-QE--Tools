@@ -312,7 +312,7 @@ EOF
 # fails.
 set -euo pipefail; shopt -s inherit_errexit
 typeset eventWatch='--request-timeout=60s get events -n synthetic-ns --watch-only'
-eventWatch+=' --field-selector reason=Panicked,involvedObject.name=synthetic-vm -o name'
+eventWatch+=' --field-selector reason=GuestPanicked,involvedObject.name=synthetic-vm -o name'
 printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
 [[ "$*" == "${eventWatch}" ]] || { printf '%s\n' "$*" >> "${MOCK_DIR}/unexpected"; exit 97; }
 printf '%s\n' "${PPID}" > "${MOCK_DIR}/event-watch-pid"
@@ -342,7 +342,7 @@ EOF
 # watcher stops before it arms. Anything else fails.
 set -euo pipefail; shopt -s inherit_errexit
 typeset eventWatch='--request-timeout=60s get events -n synthetic-ns --watch-only'
-eventWatch+=' --field-selector reason=Panicked,involvedObject.name=synthetic-vm -o name'
+eventWatch+=' --field-selector reason=GuestPanicked,involvedObject.name=synthetic-vm -o name'
 printf 'oc %s\n' "$*" >> "${MOCK_DIR}/calls"
 case "$*" in
   ("${eventWatch}") printf '%s\n' "${PPID}" > "${MOCK_DIR}/event-watch-pid"; "${REAL_SLEEP}" "${MOCK_EVENT_WATCH_DELAY:-0}";;
