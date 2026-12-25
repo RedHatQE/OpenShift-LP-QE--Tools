@@ -3,16 +3,12 @@ import importlib
 import sys
 from pathlib import Path
 
-# The fixture packages are ../bsod_fixture/libs (bsod_fixture.libs) and ./fixtures (fixtures). pytest--offline.ini puts
-#   .. and . on the import path for the suite's own runs; a run pointed at a parent directory does not read that file
-#   and imports this one first, so the paths are added here as well (each once).
+# The fixture package is ../bsod_fixture/libs (bsod_fixture.libs). pytest--offline.ini puts .. on the import path for
+#   the suite's own runs; a run pointed at a parent directory does not read that file and imports this one first, so
+#   the path is added here as well (once).
 SUITE_DIR = Path(__file__).resolve().parent
-SUITE_CONFIG = SUITE_DIR / 'pytest--offline.ini'
-# The opt-in live watch; it runs only with its own live/pytest--live.ini, which keeps this file out.
-LIVE_DIR = SUITE_DIR / 'live'
-for importDir in (SUITE_DIR.parent, SUITE_DIR):
-    if importDir not in {Path(entry).resolve() for entry in sys.path}:
-        sys.path.insert(0, str(importDir))
+if SUITE_DIR.parent not in {Path(entry).resolve() for entry in sys.path}:
+    sys.path.insert(0, str(SUITE_DIR.parent))
 FIXTURE_MODULES = importlib.import_module('bsod_fixture.libs').FIXTURE_MODULES
 
 # Registers every `fxt*` fixture of the fixture modules, for this directory only. Unlike `pytest_plugins`, this also
@@ -22,19 +18,3 @@ for moduleName in FIXTURE_MODULES:
     globals().update({
         name: value for (name, value) in vars(importlib.import_module(moduleName)).items() if name.startswith('fxt')
     })
-
-
-def pytest_ignore_collect(collection_path, config):
-    '''
-    The live watch in live/ is never collected through this file, so neither this suite nor a run pointed at a parent
-    directory imports it. A run pointed at a parent directory does not read pytest--offline.ini and collects only the
-    unittest modules there, as it always has: the fixture unit tests under test--unit/ (test_<Fixture>.py) belong to
-    this suite's own runs.
-    '''
-    path = collection_path.resolve()
-    if path.is_relative_to(LIVE_DIR):
-        return True
-    isSuiteRun = config.inipath is not None and Path(config.inipath).resolve() == SUITE_CONFIG
-    if not isSuiteRun and path.is_relative_to(SUITE_DIR / 'test--unit'):
-        return True
-    return None

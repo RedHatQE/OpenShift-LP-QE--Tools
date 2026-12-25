@@ -259,8 +259,7 @@ The deprecated `--recovery-image` (preflight and `bsod-watcher.sh`) and `BSOD_DE
 preflight only probed, never the one the offline extraction ran; the extraction no longer reads the older
 `BSOD_DET__GUESTFS__NTFS_IMAGE`. None of them selects an image any more: taking a former probe-only image for the image
 the extraction runs would change what it meant, and ignoring it would hide it. So every consumer (`bsod-runner.sh`,
-preflight, the watcher, the extractor and the `fxtBSODdet` fixture's `recoveryImage` key) handles a non-empty one the same
-way, before any cluster call or file change:
+preflight, the watcher and the extractor) handles a non-empty one the same way, before any cluster call or file change:
 
 | Legacy setting given | Result |
 |---|---|
@@ -531,8 +530,62 @@ fails the summary.
 
 ## Execution Flow (Passive Watch)
 
-The [watch-fixture sequence](../../../test/Pytest/docs/guide--BSODdet.md#sequence) shows the same run as a sequence,
-including a failed preflight and the armed deadline.
+The sequence below shows one run, started by an operator or a CI job, including a failed preflight and the armed
+deadline; the tree after it lists each helper's steps.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Operator or CI job
+    participant R as bsod-runner.sh
+    participant P as preflight-rhov.sh
+    participant B as bridge--host-guest.py
+    participant G as Guest validator
+    participant W as bsod-watcher.sh
+    participant X as extract--guest-os--crash-info.sh
+    C->>R: bsod-runner.sh [--mode watch]
+    R->>R: validate settings, create the run directory
+    R->>P: preflight
+    P->>B: agent ping
+    P->>B: psfile validate-crash-settings.ps1 with crash-control.json
+    B->>G: upload both to C:\Windows\Temp, run the validator
+    G->>G: compare the live crash settings and page file with crash-control.json (read-only)
+    G-->>B: one JSON validation result
+    B-->>P: validation result
+    P->>B: read-only path and dump-inventory checks
+    alt a preflight check fails, for example settings that do not match crash-control.json
+        P-->>R: non-zero exit, the guest's settings unchanged
+        R->>R: report that preflight failed, the watcher is never started
+    else preflight succeeds
+        P-->>R: recovery-metadata.json
+        R->>W: start the watcher
+        W->>B: agent ping
+        W-->>R: watcher-ready with this run's ID
+        R->>R: report the watcher armed
+        loop until a crash happens on its own, or the armed deadline
+            W->>B: agent ping (read-only)
+        end
+        alt a natural crash is detected (capture decision complete before the deadline)
+            W->>W: capture evidence, stop the VM (existing recovery)
+            W->>X: offline extraction of guest files
+            W->>W: write evidence-summary.json
+            W-->>R: exit status
+            R->>R: check this run's summary and that the VM is Stopped
+            Note over R,W: VM left Stopped, evidence retained,<br/>VM and disks neither deleted nor restarted
+        else the armed deadline expires without a completed capture decision
+            W->>W: record a detection stage error, write evidence-summary.json (not ok)
+            W-->>R: exit 1, the VM is not stopped
+        end
+    end
+    R-->>C: exit status (0 only when the run passed)
+```
+
+The diagram shows the passive path only. If detection is ambiguous, or a required capture step fails (the dump
+monitor's baseline, the screenshot or the host signals), the watcher exits without stopping the VM. A failed memory dump
+is best effort: it is recorded and fails the summary, but the watcher still stops the VM and runs the offline recovery
+when the required captures succeeded. When preflight fails, the run directory exists but holds no evidence summary.
+Preflight's and the runner's other effects (PVCs, a probe Pod, a best-effort domain patch and pre-crash copies) are
+listed under the runner README's [Effects](../bsod-pipeline/README.md#effects).
 
 ```
 ../bsod-pipeline/bsod-runner.sh [--mode watch]

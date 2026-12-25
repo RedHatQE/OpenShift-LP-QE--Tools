@@ -112,7 +112,7 @@ ExpectedCalls() {
     RunSetup "$arg"
     [ "$status" -eq 0 ]
     [[ "$output" == *'Usage:'*'bash setup--fxt--BSODdet.sh.0 [-h | --help]'* ]]
-    [[ "$output" == *'neither bsod-runner.sh nor the live watch in'* ]]
+    [[ "$output" == *'neither bsod-runner.sh nor the watcher is'* ]]
     [[ "$output" == *'. apps/bsod-detector/test/Pytest/.venv/bin/activate'* ]]
     # Printed with xtrace off: the usage does not appear again as a trace line.
     [[ "$stderr" != *'Usage:'* ]]
@@ -148,10 +148,11 @@ ExpectedCalls() {
 }
 
 @test "setup: ambient PYTEST_ADDOPTS and PYTEST_PLUGINS do not reach the listing, also not through BASH_ENV" {
-  # Either would load the live watch's conftest.py in the listing: a live/ path or plugin live.conftest. A BASH_ENV file
-  #   that exports them again would do so for the runner's bash.
-  printf 'export PYTEST_ADDOPTS=live PYTEST_PLUGINS=live.conftest\n' > "$BATS_TMPDIR/bash-env"
-  stubEnvArr=(PYTEST_ADDOPTS='live -o testpaths=live' PYTEST_PLUGINS='live.conftest' BASH_ENV="$BATS_TMPDIR/bash-env")
+  # Either would change what the listing collects or loads (here: no conftest, other test paths, a plugin). A BASH_ENV
+  #   file that exports them again would do so for the runner's bash.
+  printf 'export PYTEST_ADDOPTS=--noconftest PYTEST_PLUGINS=ambient_plugin\n' > "$BATS_TMPDIR/bash-env"
+  stubEnvArr=(PYTEST_ADDOPTS='--noconftest -o testpaths=..' PYTEST_PLUGINS='ambient_plugin'
+    BASH_ENV="$BATS_TMPDIR/bash-env")
   RunSetup
   [ "$status" -eq 0 ]
   [ "$(cat "$callLog")" == "$(ExpectedCalls 1)" ]

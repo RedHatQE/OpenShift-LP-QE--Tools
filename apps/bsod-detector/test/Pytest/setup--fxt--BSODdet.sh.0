@@ -1,12 +1,12 @@
 #!/bin/bash
-# Checkout-local setup of the offline pytest suite (and so of the `fxtBSODdet` fixture's tests): a virtualenv `.venv`
-#   next to this script with requirements--pytest.txt installed, then a collection-only listing of the suite through
-#   run-tests--pytest.sh. The detector itself is not installed: the suite uses the scripts of this checkout.
+# Checkout-local setup of the offline pytest suite: a virtualenv `.venv` next to this script with
+#   requirements--pytest.txt installed, then a collection-only listing of the suite through run-tests--pytest.sh. The
+#   detector itself is not installed: the suite uses the scripts of this checkout.
 # The name, `.0` suffix included, is that of the setup script in public redhat-chaos/lp-chaos pull request #16 (commit
 #   5631973), whose setup.sh runs only `setup--fxt--*.sh` files: the suffix keeps this script out of such a loop, so it
 #   runs only when called by name.
 # It deletes nothing, writes in the checkout only inside .venv, contacts no cluster, starts neither bsod-runner.sh nor
-#   the live watch in live/, and needs no root. See "Setup" in README.md next to this script.
+#   the watcher, and needs no root. See "Setup" in README.md next to this script.
 typeset _useMsg=''; read -rd '' _useMsg 0<<'_useMsg-EOF'
 Set up the offline pytest suite of the BSOD detector in this checkout.
 Usage:
@@ -19,8 +19,8 @@ Steps:
        the virtualenv's Python and without PYTEST_ADDOPTS, PYTEST_PLUGINS or BASH_ENV; no test runs.
 Nothing is deleted, and in the checkout only .venv is written (pip also uses its usual cache and temporary files). A
 .venv that is a symlink or not a complete virtualenv (pyvenv.cfg, bin/python and bin/activate) is refused and left
-as it is; delete it yourself to start over. No cluster is contacted, and neither bsod-runner.sh nor the live watch in
-live/ is started.
+as it is; delete it yourself to start over. No cluster is contacted, and neither bsod-runner.sh nor the watcher is
+started.
 Then, from the repository root:
     . apps/bsod-detector/test/Pytest/.venv/bin/activate
     bash apps/bsod-detector/test/Pytest/run-tests--pytest.sh
@@ -60,8 +60,8 @@ fi
 
 # Discovery: the existing runner, with the virtualenv's python3 first on PATH, lists the suite's files without running
 #   a test (it also writes no cache or bytecode into the checkout). Ambient pytest options and plugins are dropped
-#   first: a PYTEST_ADDOPTS naming live/ (or `-o testpaths=live`) or a PYTEST_PLUGINS of live.conftest would load the
-#   live watch's conftest.py here. BASH_ENV goes too, as a file it names could export them again for the runner.
+#   first: a PYTEST_ADDOPTS (for example `--noconftest` or another `-o testpaths=`) or a PYTEST_PLUGINS would change
+#   what the listing collects or loads. BASH_ENV goes too, as a file it names could export them again for the runner.
 unset PYTEST_ADDOPTS PYTEST_PLUGINS BASH_ENV
 PATH="${venvDir}/bin:${PATH}" bash "${suiteRunner}" --collect-only -qq
 

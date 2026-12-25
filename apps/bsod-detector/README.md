@@ -38,15 +38,6 @@ A separate offline pytest suite for the passive helpers in `reliability.py` (art
 capture decisions) runs with `bash apps/bsod-detector/test/Pytest/run-tests--pytest.sh`; see
 [`test/Pytest/README.md`](test/Pytest/README.md) for setup and selection.
 
-**Opt-in test fixture:** `fxtBSODdet` in `test/Pytest/fixtures/BSODdet.py` lets a pytest test run one passive watch with
-`bsod-runner.sh --mode watch` against one dedicated test VM. It starts the runner only when the test calls `Watch()` and
-`BSOD_DET__FXT__WATCH_TARGET` names exactly that `<namespace>/<vm>`, and adds no command, option or VM lifecycle action
-of its own; see [`test/Pytest/docs/guide--BSODdet.md`](test/Pytest/docs/guide--BSODdet.md). The offline pytest suite
-covers it with an inert process stand-in. The packaged live watch in [`test/Pytest/live/`](test/Pytest/live/) runs it
-for one authorized VM named on the command line; the pytest README's
-[Live passive watch](test/Pytest/README.md#live-passive-watch-opt-in-outside-this-suite) runs it in one terminal and,
-in a second, follows the runner log and prints the run ID once the runner reports the watcher armed.
-
 **Proof of concept:** The BSOD detector watches for crashes; it does not initiate them. To learn how it validates
 artifacts and produces evidence summaries without crashing a VM, run the offline pytest suite documented in
 [the pytest README](test/Pytest/README.md).
@@ -64,9 +55,9 @@ artifacts and produces evidence summaries without crashing a VM, run the offline
 
 ## Architecture
 
-The runner is started by an operator or CI job, or by the opt-in pytest fixture `fxtBSODdet`; the
-[fixture guide](test/Pytest/docs/guide--BSODdet.md#sequence) shows that sequence, including the bridge calls (read-only
-checks; preflight first uploads the validator and its data file).
+The runner is started by an operator or CI job; the host README's
+[Execution Flow](src/scripts/host/README.md#execution-flow-passive-watch) shows that sequence, including the bridge
+calls (read-only checks; preflight first uploads the validator and its data file).
 
 ```
 ┌────────────────────────────────────────────────────────────┐
@@ -801,10 +792,8 @@ run will start; they are not end-to-end validation: a suitable client does not p
   minimums, for `oc wait --for=create` and `virtctl guestfs --vm`, are under
   [Security context](#security-context-baseline-pss--no-escalation).
 - The runner starts `oc`; preflight (with its guest bridge), the watcher and the extractor start `oc` and `virtctl`, as
-  the `PATH` of the launching shell resolves them. The
-  [live watch](test/Pytest/README.md#live-passive-watch-opt-in-outside-this-suite) passes terminal 1's environment to
-  the runner without `BSOD_*` settings, exported functions and bash startup variables. Check the clients in that shell
-  before the run, and that the first entry `type -a` lists is the intended file, not an alias or a function:
+  the `PATH` of the launching shell resolves them. Check the clients in that shell before the run, and that the first
+  entry `type -a` lists is the intended file, not an alias or a function:
 
   ```bash
   type -a oc virtctl
@@ -972,7 +961,7 @@ Each directory's README documents its files:
 | `src/scripts/guest/` | [Guest README](src/scripts/guest/README.md): `configure--OS.ps1`, run by hand, and the read-only `validate-crash-settings.ps1` that preflight runs |
 | `src/data/` | [Data README](src/data/README.md): each data file and the scripts that read it; `bugcheck-codes.json` and `event-sources.json` are reference data that no script reads at run time |
 | `src/spec/` | [Spec README](src/spec/README.md): templates for one disposable test VM, rendered with `envsubst` and applied by an operator; no script applies them |
-| `test/Pytest/` | [Pytest README](test/Pytest/README.md): the offline pytest suite, `fxtBSODdet` (guide in `docs/`) and the opt-in live watch in two terminals |
+| `test/Pytest/` | [Pytest README](test/Pytest/README.md): the offline pytest suite, its setup, selection and isolation rules |
 
 The tracked files, as `LC_ALL=C.UTF-8 tree -a --dirsfirst --noreport apps/bsod-detector` lists them in a `git archive`
 export of the repository (no local or ignored files), with its non-breaking indentation spaces made plain; the
@@ -1011,20 +1000,8 @@ apps/bsod-detector
 │       ├── source-dv.yaml                        # Golden image import from S3
 │       └── vm-spec.yaml                          # Test VM (runStrategy Manual)
 ├── test
-│   ├── Pytest                                    # Offline pytest suite and opt-in live watch
-│   │   ├── docs
-│   │   │   └── guide--BSODdet.md                 # fxtBSODdet guide
-│   │   ├── fixtures
-│   │   │   ├── BSODdet.py                        # Opt-in fxtBSODdet fixture
-│   │   │   └── __init__.py
-│   │   ├── live                                  # Opt-in live passive watch, never collected offline
-│   │   │   ├── conftest.py                       # Live watch only: fxtBSODdet and its command-line options
-│   │   │   ├── pytest--live.ini                  # Live-only pytest configuration, used only via -c
-│   │   │   └── watch--BSODdet.py                 # The one live test: Watch() of the authorized VM (operator opt-in)
-│   │   ├── test--unit
-│   │   │   └── fixtures
-│   │   │       └── test_BSODdet.py               # Offline unit test of fxtBSODdet (inert process stand-in)
-│   │   ├── README.md                             # Suite README: setup, selection, live watch
+│   ├── Pytest                                    # Offline pytest suite
+│   │   ├── README.md                             # Suite README: setup, selection, isolation
 │   │   ├── conftest.py                           # Fixture registration and guards
 │   │   ├── pytest--offline.ini                   # Offline suite configuration
 │   │   ├── requirements--pytest.txt              # Test-only dependency (pytest)
@@ -1036,10 +1013,9 @@ apps/bsod-detector
 │   │   ├── test--extraction.py
 │   │   ├── test--guest-configuration.py
 │   │   ├── test--isolation.py
-│   │   ├── test--live-watch.py
 │   │   ├── test--removed-paths.py
 │   │   └── test--setup.py
-│   ├── bsod_fixture                              # Fixture libraries for the pytest suites
+│   ├── bsod_fixture                              # Fixture libraries of the offline pytest suite
 │   │   ├── libs
 │   │   │   ├── __init__.py
 │   │   │   ├── artifacts.py

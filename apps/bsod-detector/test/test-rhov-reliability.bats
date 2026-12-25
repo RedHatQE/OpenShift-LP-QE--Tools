@@ -1186,7 +1186,6 @@ AssertStoppedInRbac() {
   grep -qxF "typeset guestFsImageRe='${re}'" "$hostDir/preflight-rhov.sh"
   grep -qxF "typeset -r guestFsImageRe='${re}'" "$hostDir/bsod-watcher.sh"
   grep -qxF "typeset ctrImgRe='${re}'" "$hostDir/extract--guest-os--crash-info.sh"
-  grep -qxF "DIGEST_PINNED_RE = re.compile(r'${re:1:${#re}-2}')" "$REPO_ROOT/test/Pytest/fixtures/BSODdet.py"
   [[ "$(jq -r .image "$DATA_DIR/guestfs-image.json")" =~ $re ]]
   # Nothing queries a registry or names the former default recovery image any more.
   [ "$(cat "$runner" "$hostDir/preflight-rhov.sh" "$hostDir/bsod-watcher.sh" "$hostDir/extract--guest-os--crash-info.sh" |

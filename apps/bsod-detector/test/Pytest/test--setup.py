@@ -1,8 +1,7 @@
 '''
-The checkout-local setup script setup--fxt--BSODdet.sh.0 and the fixture registration of both pytest roots, read as
-text or parsed only: nothing here runs the script, pip or pytest. The script's behaviour (help, refusals, reuse and the
-exact calls it makes) is tested with stand-ins in ../test-pytest-setup.bats, which starts processes and so is not part
-of this suite.
+The checkout-local setup script setup--fxt--BSODdet.sh.0 and the suite's fixture registration, read as text or parsed
+only: nothing here runs the script, pip or pytest. The script's behaviour (help, refusals, reuse and the exact calls it
+makes) is tested with stand-ins in ../test-pytest-setup.bats, which starts processes and so is not part of this suite.
 '''
 import ast
 import collections
@@ -22,21 +21,19 @@ SUITE_DIR = Path(__file__).resolve().parent
 SETUP_SCRIPT = SUITE_DIR / 'setup--fxt--BSODdet.sh.0'
 REQUIREMENTS = SUITE_DIR / 'requirements--pytest.txt'
 OFFLINE_CONFTEST = SUITE_DIR / 'conftest.py'
-LIVE_CONFTEST = SUITE_DIR / 'live' / 'conftest.py'
 # The setup's git-ignored virtualenv: third-party packages, not this tool's code.
 SETUP_VENV = SUITE_DIR / '.venv'
-INI_FILES = (SUITE_DIR / 'pytest--offline.ini', SUITE_DIR / 'live' / 'pytest--live.ini')
+INI_FILES = (SUITE_DIR / 'pytest--offline.ini',)
 # Commands the setup never runs, also by absolute path: cluster, network, version control, privilege and container
 #   tools, and anything that deletes, moves, copies, links or changes permissions, unpacks or evaluates.
 FORBIDDEN_COMMANDS = ('oc', 'kubectl', 'virtctl', 'curl', 'wget', 'git', 'ssh', 'scp', 'sudo', 'su', 'doas', 'skopeo',
                       'podman', 'docker', 'rm', 'mv', 'cp', 'ln', 'chmod', 'chown', 'tar', 'eval', 'source')
-# Names it never uses: the detector's pipeline and live watch, crash tooling, and pip or venv options that would clear,
-#   upgrade or widen an environment or install a local package.
-FORBIDDEN_NAMES = ('bsod-runner', 'bsod-watcher', 'preflight-rhov', 'extract--guest-os', 'live/', 'pytest--live.ini',
-                   'BSOD_DET', 'krkn', 'crash-injector', '--clear', '--upgrade', '--system-site-packages', '--user',
-                   '--editable')
+# Names it never uses: the detector's pipeline, crash tooling, and pip or venv options that would clear, upgrade or
+#   widen an environment or install a local package.
+FORBIDDEN_NAMES = ('bsod-runner', 'bsod-watcher', 'preflight-rhov', 'extract--guest-os', 'BSOD_DET', 'krkn',
+                   'crash-injector', '--clear', '--upgrade', '--system-site-packages', '--user', '--editable')
 # Top-level names of this tool's own test modules and packages, as a conftest file would import them.
-PROJECT_PACKAGES = frozenset({'fixtures', 'bsod_fixture', 'conftest', 'live'})
+PROJECT_PACKAGES = frozenset({'bsod_fixture', 'conftest'})
 
 
 @pytest.fixture(scope='module')
@@ -120,7 +117,8 @@ def test_Setup_RunsNoClusterNetworkPrivilegeOrPipelineCommand(fxtSetupSource):
     for name in FORBIDDEN_NAMES:
         assert name.lower() not in code.lower(), name
     # Besides python3 and pip, it starts only the existing offline runner, listing the suite without running a test and
-    #   without ambient pytest options or plugins, which could load the live conftest (BASH_ENV could set them again).
+    #   without ambient pytest options or plugins, which could change what the listing collects or loads (BASH_ENV could
+    #   set them again).
     assert re.findall(r'.*\bbash\b.*', code) == [
         'PATH="${venvDir}/bin:${PATH}" bash "${suiteRunner}" --collect-only -qq']
     assert code.index('\nunset PYTEST_ADDOPTS PYTEST_PLUGINS BASH_ENV\n') < code.index(' bash "${suiteRunner}"')
@@ -137,11 +135,11 @@ def test_PythonFiles_SkipsOnlyTheSetupVirtualenv(monkeypatch, tmp_path):
         '.hidden/conftest.py', '.venv2/conftest.py', 'conftest.py']
 
 
-def test_Fixtures_HaveOneDefinitionAndOneRegistrationPerPytestRoot():
-    # Exactly two conftest files in the tool: the offline suite's and the live watch's.
+def test_Fixtures_HaveOneDefinitionAndOneRegistration():
+    # Exactly one conftest file in the tool: the offline suite's.
     conftestFiles = [path for path in PythonFiles(APP_DIR) if path.name == 'conftest.py']
-    assert conftestFiles == [OFFLINE_CONFTEST, LIVE_CONFTEST]
-    # No plugin list or plugin option anywhere: every fixture reaches pytest through one of the two conftest files.
+    assert conftestFiles == [OFFLINE_CONFTEST]
+    # No plugin list or plugin option anywhere: every fixture reaches pytest through that conftest file.
     testFiles = PythonFiles(APP_DIR / 'test')
     assert [path for path in testFiles if UsesPluginList(path)] == []
     for path in INI_FILES:
@@ -152,26 +150,19 @@ def test_Fixtures_HaveOneDefinitionAndOneRegistrationPerPytestRoot():
     moduleFiles = [Path(importlib.util.find_spec(name).origin).resolve() for name in FIXTURE_MODULES]
     assert set(moduleFiles) <= set(testFiles)
     registered = collections.Counter(name for path in moduleFiles for name in DefinedFixtures(path))
-    assert 'fxtBSODdet' in registered
+    assert set(GUARD_FIXTURES) <= set(registered)
     assert [name for (name, count) in registered.items() if count > 1] == []
     for path in testFiles:
         if path not in moduleFiles:
             assert set(DefinedFixtures(path)).isdisjoint(registered), path
-    # The offline conftest registers through FIXTURE_MODULES only, which holds nothing of live/; the live conftest
-    #   imports only fxtBSODdet's module. Neither imports the other, and neither defines a fixture of its own.
+    # The conftest registers through FIXTURE_MODULES only: it imports none of the tool's modules and defines no fixture
+    #   of its own.
     assert ProjectImports(OFFLINE_CONFTEST) == set()
-    assert ProjectImports(LIVE_CONFTEST) == {'fixtures.BSODdet'}
-    assert FIXTURE_MODULES.count('fixtures.BSODdet') == 1
-    assert not any('live' in name.split('.') for name in FIXTURE_MODULES)
-    assert DefinedFixtures(OFFLINE_CONFTEST) == DefinedFixtures(LIVE_CONFTEST) == []
+    assert DefinedFixtures(OFFLINE_CONFTEST) == []
 
 
-def test_Readme_NamesTheExactPathsOfTheSetupAndBothConftestFiles():
+def test_Readme_NamesTheExactPathsOfTheSetupConftestAndConfiguration():
     readme = (SUITE_DIR / 'README.md').read_text(encoding='utf-8')
-    for path in (SETUP_SCRIPT, OFFLINE_CONFTEST, LIVE_CONFTEST, *INI_FILES):
+    for path in (SETUP_SCRIPT, OFFLINE_CONFTEST, *INI_FILES):
         assert path.is_file(), path
         assert f'`{path.relative_to(REPO_DIR)}`' in readme, path
-    # The live watch keeps its own virtualenv per run: neither terminal uses the setup or its .venv.
-    terminals = readme.split('### Terminal 1: run the watch', 1)[1].split('### Handoff between the terminals', 1)[0]
-    assert 'python3 -m venv "${runDir}/venv"' in terminals
-    assert 'setup--fxt--BSODdet' not in terminals and '.venv' not in terminals

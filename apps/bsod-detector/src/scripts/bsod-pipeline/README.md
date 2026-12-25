@@ -30,6 +30,14 @@ run.
   Running VMI with exactly one running virt-launcher Pod, a responding QEMU guest agent, a Block-mode system-disk PVC
   with a storage class and size, and the crash dump settings and page file described in
   [`../guest/README.md`](../guest/README.md) (set with `configure--OS.ps1`; preflight only checks them).
+- **Panic reporting**: the watcher's panic-event path (a KubeVirt `GuestPanicked` event for the VM seen since the
+  watcher armed, checked once the missed-ping threshold is reached) works only if the VM reports a bug check to the
+  hypervisor; without that, the capture decision rests on the other signals (domain state, VMI phase and launcher Pod).
+  With an `isa` panic device, as in the example templates in [`../../spec/`](../../spec/README.md), Windows needs the
+  virtio-win `pvpanic` driver, which `configure--OS.ps1` does not install. The runner's best-effort `pvpanic-pci`
+  hot-add (see [Effects](#effects)) tries to add a separate device: it does not replace the guest driver and does not
+  guarantee that a crash is reported.
+- **One run per VM**: start no other runner or watcher against the same VM while a run is in progress.
 - **Storage**: a VolumeSnapshot API and a snapshot class (`BSOD_DET__SNAPSHOT__CLASS`, default
   `ocs-storagecluster-rbdplugin-snapclass`) whose driver matches the system disk's provisioner.
 - **Host tools**: `bash`, `oc` (logged in to the cluster), `jq`, `python3`, `timeout`, `setsid`, `findmnt`,
@@ -191,9 +199,7 @@ It needs `bats` (bats-core), `jq`, `python3` 3.9 or later, `timeout`, `setsid`, 
 
 ## Related
 
-- [`../host/README.md`](../host/README.md): preflight, watcher, bridge and extraction details.
-- [`../../../test/Pytest/docs/guide--BSODdet.md`](../../../test/Pytest/docs/guide--BSODdet.md): `fxtBSODdet`, the opt-in
-  pytest fixture that runs this script in watch mode for one authorized target VM, and the
-  [watch-fixture sequence](../../../test/Pytest/docs/guide--BSODdet.md#sequence).
+- [`../host/README.md`](../host/README.md): preflight, watcher, bridge and extraction details, and the
+  [run sequence](../host/README.md#execution-flow-passive-watch).
 - [`../guest/README.md`](../guest/README.md): guest configuration scripts.
 - [`../../../README.md`](../../../README.md): evidence format and analysis.
