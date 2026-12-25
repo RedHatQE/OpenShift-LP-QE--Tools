@@ -178,6 +178,16 @@ script, which prepares the checkout-local virtualenv (see [Setup](#setup)); this
 checkout. Not carried over: its CLI, VM, Krkn and ODF fixture, Krkn setup, roadmap and repository documentation
 changes, which are unrelated to this tool.
 
+Ownership: the cases in the *Here* column above test this tool's `fxtBSODdet` (`fixtures/BSODdet.py`), which the
+live watch in `live/` also uses. `test--unit/fixtures/test_BSODdet.py` is the only test file that runs the fixture's
+real `Watch()` offline (`test--live-watch.py` drives the live test with a stand-in), and none of its cases duplicates an
+lp-chaos test. The fixture of public redhat-chaos/lp-chaos pull request #19, which builds on commit `5631973`, has a
+different contract: it runs the watcher of an installed detector, `src/scripts/host/bsod-watcher.sh`, directly
+through its own `CmdExec` instead of `bsod-runner.sh`, has no `BSOD_DET__FXT__WATCH_TARGET` opt-in, and returns a
+`NamedDict` with `summary` and `summaryErr` but no `isPassed`. Its own unit and offline contract tests in that
+repository (`src/PyTest/test--unit/fixtures/test_BSODdet.py` and the `fxtBSODdet` contract tests in
+`src/PyTest/test--contract/`) own that contract. The table above maps only the cases of commit `5631973`.
+
 ## Isolation
 
 The rules live in [`../bsod_fixture/libs/isolation.py`](../bsod_fixture/libs/isolation.py). They are checks against
