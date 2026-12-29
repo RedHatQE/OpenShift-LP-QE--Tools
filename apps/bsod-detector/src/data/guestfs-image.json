@@ -1,0 +1,11 @@
+{
+  "_comment": "Default guestfs image of a run, pinned by digest. preflight-rhov.sh probes it (bash, guestfish and a tiny compressed-archive round trip with the extractor's archive tools) and records it as recoveryImage; bsod-watcher.sh hands that recorded image to extract--guest-os--crash-info.sh, which runs it with virtctl guestfs --image. A digest-pinned BSOD_DET__GUEST_FS__CTR_IMG replaces it. image must be source.repository@source.digest, the digest of source.tag as the registry reported it; update all three together.",
+  "image": "quay.io/kubevirt/libguestfs-tools@sha256:409132560f8effdad2640c8cb978ac0441351d7d402638873bc550dd87c270b3",
+  "source": {
+    "repository": "quay.io/kubevirt/libguestfs-tools",
+    "tag": "20261112_5c3989e66e",
+    "digest": "sha256:409132560f8effdad2640c8cb978ac0441351d7d402638873bc550dd87c270b3",
+    "mediaType": "application/vnd.oci.image.index.v1+json",
+    "platforms": ["linux/amd64", "linux/arm64/v8", "linux/s390x"]
+  }
+}

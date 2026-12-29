@@ -1,0 +1,30 @@
+# Build artifacts
+*.sys
+*.exe
+*.o
+*.a
+src/test-driver/libntoskrnl.a
+
+# Runtime output
+output/
+evidence/
+
+# Checkout-local virtualenv of the offline pytest suite, made by test/Pytest/setup--fxt--BSODdet.sh.0
+/test/Pytest/.venv/
+
+# Guestfish/libguestfs and kernel cache files (temporary VM image section objects)
+# Created during offline snapshot inspection and NTFS operations
+# Examples: file.0xd3066f4c1bb0.0xd30674f369a0.ImageSectionObject.*.img
+#           file.0xd3066f4c1bb0.0xd30674f369a0.DataSectionObject.*.dat
+#           file.0xd3066f4c1bb0.0xd30674f369a0.SharedCacheMap.*.vacb
+file.0x*.img
+file.0x*.dat
+file.0x*.vacb
+file.0x*
+
+# Secrets
+.env
+.ssh/
+
+# Override root .gitignore *.xml exclusion for the libvirt domain definition
+!vm/bsod-test.domain.xml

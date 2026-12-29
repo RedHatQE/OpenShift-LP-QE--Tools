@@ -1,0 +1,68 @@
+#!/bin/bash
+# Checkout-local setup of the offline pytest suite: a virtualenv `.venv` next to this script with
+#   requirements--pytest.txt installed, then a collection-only listing of the suite through run-tests--pytest.sh. The
+#   detector itself is not installed: the suite uses the scripts of this checkout.
+# The name, `.0` suffix included, is that of the setup script in public redhat-chaos/lp-chaos pull request #16 (commit
+#   5631973), whose setup.sh runs only `setup--fxt--*.sh` files: the suffix keeps this script out of such a loop, so it
+#   runs only when called by name.
+# It deletes nothing, writes in the checkout only inside .venv, contacts no cluster, starts neither bsod-runner.sh nor
+#   the watcher, and needs no root. See "Setup" in README.md next to this script.
+typeset _useMsg=''; read -rd '' _useMsg 0<<'_useMsg-EOF'
+Set up the offline pytest suite of the BSOD detector in this checkout.
+Usage:
+    bash setup--fxt--BSODdet.sh.0 [-h | --help]
+Steps:
+    1. Create the virtualenv .venv next to this script with python3 (3.10 or later), or reuse a complete one that
+       is already there.
+    2. Install requirements--pytest.txt into it with pip, from the configured package index.
+    3. List each test file of the suite with its number of tests, with run-tests--pytest.sh --collect-only -qq run by
+       the virtualenv's Python and without PYTEST_ADDOPTS, PYTEST_PLUGINS or BASH_ENV; no test runs.
+Nothing is deleted, and in the checkout only .venv is written (pip also uses its usual cache and temporary files). A
+.venv that is a symlink or not a complete virtualenv (pyvenv.cfg, bin/python and bin/activate) is refused and left
+as it is; delete it yourself to start over. No cluster is contacted, and neither bsod-runner.sh nor the watcher is
+started.
+Then, from the repository root:
+    . apps/bsod-detector/test/Pytest/.venv/bin/activate
+    bash apps/bsod-detector/test/Pytest/run-tests--pytest.sh
+_useMsg-EOF
+set -euxo pipefail; shopt -s inherit_errexit
+
+# The usage is printed with xtrace off, so it does not appear a second time as a trace line.
+case "$#:${1:-}" in
+  (0:)              ;;
+  (1:-h|1:--help)   set +x; echo "${_useMsg}"; exit 0;;
+  (*)               set +x; echo "${_useMsg}" 1>&2; exit 1;;
+esac
+
+typeset suiteDir=''; suiteDir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+typeset venvDir="${suiteDir}/.venv"
+typeset reqFile="${suiteDir}/requirements--pytest.txt"
+typeset suiteRunner="${suiteDir}/run-tests--pytest.sh"
+
+if ! [ -f "${reqFile}" ] || ! [ -f "${suiteRunner}" ]; then
+    echo "ERROR: ${suiteDir} lacks requirements--pytest.txt or run-tests--pytest.sh;" \
+        'run this script from its place in the checkout' 1>&2
+    exit 1
+fi
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
+    { echo 'ERROR: the suite needs Python 3.10 or later as python3' 1>&2; exit 1; }
+
+# Reuse only a complete virtualenv (venv writes bin/activate last, after pip); refuse anything else at that path and
+#   leave it untouched.
+if [ -L "${venvDir}" ] || { [ -e "${venvDir}" ] && ! {
+    [ -f "${venvDir}/pyvenv.cfg" ] && [ -x "${venvDir}/bin/python" ] && [ -f "${venvDir}/bin/activate" ]; }; }; then
+    echo "ERROR: ${venvDir} is a symlink or not a complete virtualenv; it is left as it is" \
+        '(delete it yourself to start over)' 1>&2
+    exit 1
+fi
+[ -e "${venvDir}" ] || python3 -m venv "${venvDir}"
+"${venvDir}/bin/python" -m pip install -r "${reqFile}"
+
+# Discovery: the existing runner, with the virtualenv's python3 first on PATH, lists the suite's files without running
+#   a test (it also writes no cache or bytecode into the checkout). Ambient pytest options and plugins are dropped
+#   first: a PYTEST_ADDOPTS (for example `--noconftest` or another `-o testpaths=`) or a PYTEST_PLUGINS would change
+#   what the listing collects or loads. BASH_ENV goes too, as a file it names could export them again for the runner.
+unset PYTEST_ADDOPTS PYTEST_PLUGINS BASH_ENV
+PATH="${venvDir}/bin:${PATH}" bash "${suiteRunner}" --collect-only -qq
+
+true
